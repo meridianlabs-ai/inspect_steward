@@ -125,14 +125,6 @@ def error_class(message: str | None, traceback: str | None) -> str:
     return f"error:{parsed.type}@{parsed.frame}"
 
 
-def fed_error_class(message: str | None, traceback: str | None) -> str:
-    """The class key for one errored sample of a task fed through a handle: `error_class`'s, under the kind `fed`.
-
-    A kind of its own because its answers are different (`_anomaly.model.honest`).
-    """
-    return "fed:" + error_class(message, traceback).removeprefix("error:")
-
-
 def task_error_class(message: str | None, traceback: str | None) -> str:
     """The class key for a task whose log finished `status="error"`.
 

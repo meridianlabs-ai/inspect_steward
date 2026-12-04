@@ -28,7 +28,6 @@ from .classify import (
     OPERATOR_LIMIT,
     cancelled,
     error_class,
-    fed_error_class,
     kind_of,
     substrate,
 )
@@ -314,7 +313,7 @@ def _running(attempt: LogAttempt, cache: ClassedCache) -> list[Instance]:
 def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]:
     """One summary's instance, if it is one, and whether the classification is whole.
 
-    A sample of a fed task classes on its error alone, under the kind that says what it is (`classify.fed_error_class`). One an operator ended is not an instance: that class asks what the residue left in the results is worth, and a fed sample's row is in nobody's results.
+    A sample of a fed task classes on its error alone, as the same key under the kind `fed`, whose answers are different (`_anomaly.model.honest`). One an operator ended is not an instance: that class asks what the residue left in the results is worth, and a fed sample's row is in nobody's results.
     """
     error = summary.error
     if isinstance(error, str) and error:
@@ -327,7 +326,7 @@ def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]
                 attempt,
                 summary,
                 class_key=(
-                    fed_error_class(message, traceback)
+                    "fed:" + error_class(message, traceback).removeprefix("error:")
                     if attempt.fed
                     else error_class(message, traceback)
                 ),
