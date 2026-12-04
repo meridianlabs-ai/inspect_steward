@@ -1,11 +1,13 @@
 """Reading a log directory as structured state.
 
-Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
+Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, fed, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
 
 The work splits at the filesystem boundary rather than at the manifest:
 
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
+
+**A task fed through a handle is in no definition, and its log is still the run's.** A running task can add a task whose samples it sends one at a time (`samples_from_handle()`), and reads each result back: a search and the task that runs its rollouts. No manifest names the added task, so its identifier pairs with nothing — but inspect marks its log, and every log one `eval()` writes carries that eval's `run_id`. So the log of a fed task belongs with the logs its run wrote for the tasks the definition does name, and is `FED` rather than `ORPHANED` for as long as one of those is in the directory. Only a fed task is recognised: a task added during a run with its own dataset leaves a log nothing tells apart from a stray one, which is why `eval_set()` wants `log_dir_allow_dirty` for it and why it is still an orphan here.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -22,6 +24,10 @@ from typing import TYPE_CHECKING, Any, cast
 # task_identifier is the pairing mechanism eval_set() itself uses; it is
 # versioned rather than public, which is why the manifest records its version
 from inspect_ai._eval.evalset import task_identifier
+
+# the dataset name inspect gives a task fed through a handle, and the mark its
+# own `eval_set()` reads to leave such a log out of results and retries
+from inspect_ai._eval.task.sample_source import HANDLE_DATASET_NAME
 
 # the same per-task narrowing `eval_run` applies before a log records what ran
 from inspect_ai._eval.task.util import resolve_task_sample_ids
@@ -138,6 +144,15 @@ class LogAttempt:
     Beside `error` because the two answer different questions: the message is display, the traceback is identity — a task that finished `status="error"` classes on its exception's type and raising frame (`classify.task_error_class`) with no read beyond the header this record already came from.
     """
 
+    run_id: str = ""
+    """The `eval()` that wrote this log, from `eval.run_id`. Every log one worker writes carries the same one, which is the only thing a fed task's log has in common with the logs of the tasks that fed it."""
+
+    fed: bool = False
+    """Whether this is the log of a task fed through a handle: its dataset is `samples_from_handle()`.
+
+    Such a task has no samples of its own. The task that added it sends each one and is handed its result, so nothing but that task can run one again, and how many there will be is not known until the handle closes.
+    """
+
     @property
     def errored_samples(self) -> int:
         """Samples that ran and failed.
@@ -235,6 +250,9 @@ class TaskState(StrEnum):
     MISSING = "missing"
     """No log at all. Spawn it fresh."""
 
+    FED = "fed"
+    """The log of a task fed through a handle by a task of this run. Leave it alone: it is not the definition's to schedule, and it stays for as long as the logs of the run that wrote it do."""
+
     ORPHANED = "orphaned"
     """A log whose identifier is not in the current definition. Archive it."""
 
@@ -286,7 +304,7 @@ class TaskObservation:
     state: TaskState
 
     task: ManifestTask | None
-    """The manifest row, or `None` for an orphan."""
+    """The manifest row, or `None` for a fed task and for an orphan."""
 
     reason: IncompleteReason | None = None
 
@@ -294,11 +312,17 @@ class TaskObservation:
     superseded: list[LogAttempt] = field(default_factory=list[LogAttempt])
 
     required_samples: int | None = None
-    """Samples × epochs the manifest calls for (`None` for an orphan)."""
+    """Samples × epochs the manifest calls for (`None` for a fed task and for an orphan)."""
+
+    fed_by: tuple[str, ...] = ()
+    """For the log of a fed task, the identifiers of the tasks whose logs the same run wrote: the tasks that can have fed it. Empty for every other log.
+
+    Carried whatever the state, because an orphan needs it as much as a `FED` log does: a worker still running a task the definition dropped is still writing the logs of the tasks that task feeds, and those must not be archived from under it (`reconcile`).
+    """
 
     @property
     def key(self) -> str:
-        """Human-facing display key, falling back to the log's task name for an orphan."""
+        """Human-facing display key, falling back to the log's task name where there is no manifest row."""
         if self.task is not None:
             return self.task.key
         return self.current.task if self.current is not None else self.identifier
@@ -317,7 +341,7 @@ class ObservedTasks:
     """A manifest read against a log directory."""
 
     tasks: list[TaskObservation]
-    """One per manifest task, in manifest order, followed by orphans."""
+    """One per manifest task, in manifest order, followed by the fed tasks and the orphans."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -422,19 +446,51 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    tasks.extend(
-        TaskObservation(
-            identifier=identifier,
-            state=TaskState.ORPHANED,
-            task=None,
-            current=logs.current(identifier),
-            superseded=logs.superseded(identifier),
+    fed = feeders(logs)
+    for identifier in sorted(logs.attempts):
+        if identifier in named:
+            continue
+        fed_by = fed.get(identifier, ())
+        tasks.append(
+            TaskObservation(
+                identifier=identifier,
+                state=(
+                    TaskState.FED
+                    if any(feeder in named for feeder in fed_by)
+                    else TaskState.ORPHANED
+                ),
+                task=None,
+                current=logs.current(identifier),
+                superseded=logs.superseded(identifier),
+                fed_by=fed_by,
+            )
         )
-        for identifier in sorted(logs.attempts)
-        if identifier not in named
-    )
 
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
+
+
+def feeders(logs: ObservedLogs) -> dict[str, tuple[str, ...]]:
+    """Per fed task in a directory, the tasks that can have fed it.
+
+    A fed task's log names nothing but its own task, so what pairs it is the `run_id` it shares with every other log its `eval()` wrote. Any attempt of those counts, superseded ones included: a task that was killed and resumed is a new run, and the tasks its first attempt fed belong with that attempt for as long as it is kept.
+
+    Args:
+        logs: The log directory, as `observe_logs` read it.
+
+    Returns:
+        Fed task identifier to the sorted identifiers of the tasks, themselves not fed, that its run wrote a log for. A fed task whose run left no other log in the directory maps to nothing.
+    """
+    runs: dict[str, set[str]] = {}
+    for identifier, attempts in logs.attempts.items():
+        for attempt in attempts:
+            if not attempt.fed:
+                runs.setdefault(attempt.run_id, set()).add(identifier)
+    return {
+        identifier: tuple(sorted(runs.get(attempt.run_id, ())))
+        for identifier, attempts in logs.attempts.items()
+        for attempt in attempts
+        if attempt.fed
+    }
 
 
 def _observe_task(
@@ -682,6 +738,8 @@ def _attempt(location: str, mtime: float | None, header: EvalLog) -> LogAttempt:
         sandbox=_sandbox(header),
         model_base_url=header.eval.model_base_url,
         limits=_limits(header),
+        run_id=header.eval.run_id,
+        fed=header.eval.dataset.name == HANDLE_DATASET_NAME,
     )
 
 

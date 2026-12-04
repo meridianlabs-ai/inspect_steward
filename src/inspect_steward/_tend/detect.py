@@ -2,9 +2,10 @@
 
 This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) diffs what this module returns against the journal, so `detect()` recomputes **everything observable** every turn, idempotently, and never writes. A `status` runs it and journals nothing; losing the cache re-derives the same census.
 
-Six signatures, each read at the cheapest tier that can answer it:
+Seven signatures, each read at the cheapest tier that can answer it:
 
 - `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
+- `fed:{type}@{frame}` — an errored sample of a task fed through a handle, from the same reads. The one signature such a task's log contributes: its own failure, its worker's death and what a scanner flags in it are the business of the task that fed it, whose log says what became of the run.
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -110,7 +111,7 @@ def detect(
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
     """The run's log attempts keyed the way a scan row names them (`_scan.findings.log_key`).
 
-    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first.
+    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first. A fed task's rows are dropped the same way: a finding is ruled on as a row of the results, with a re-run or a mark among its answers, and a fed sample is neither.
 
     **Every attempt, superseded ones included**, which is what `classed_instances` does with a superseded log's errored samples and what `_task_failures` does with its header. The census is the run's whole failure history and the narrowing to *what is in the results* happens exactly once, at the reporting layer (`rulings.affected_refs`) — so a finding on an attempt a re-run replaced still asks for a ruling, exactly as that attempt's errors do, and neither is counted into the denominators.
     """
@@ -118,6 +119,7 @@ def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogA
         log_key(attempt.location): attempt
         for attempts in _tracked(observed, logs).attempts.values()
         for attempt in attempts
+        if not attempt.fed
     }
 
 
@@ -198,6 +200,11 @@ def _task_failures(
     instances: list[Instance] = []
     for identifier, attempts in logs.attempts.items():
         for attempt in attempts:
+            if attempt.fed:
+                # a fed task ends when the task feeding it does, by any exit:
+                # how that went is in the feeder's log, and a second class for
+                # the same death would ask for a second ruling on it
+                continue
             if attempt.status == "error" and not cancelled(attempt.error):
                 parsed = parse_error(attempt.error, attempt.error_traceback)
                 instances.append(

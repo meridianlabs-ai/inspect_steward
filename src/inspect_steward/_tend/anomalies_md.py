@@ -264,8 +264,9 @@ def _what(group: _Group, affected: int) -> str:
             f"no verdict either way — the sample{plural} ran normally"
         )
     else:
+        fed = " sent through a handle" if anomaly.kind == "fed" else ""
         line = (
-            f"{affected} sample{plural} errored the same way "
+            f"{affected} sample{plural}{fed} errored the same way "
             f"({anomaly_name(anomaly.class_key)})"
         )
     if group.absorbed > affected and anomaly.kind in SAMPLE_SHAPED:

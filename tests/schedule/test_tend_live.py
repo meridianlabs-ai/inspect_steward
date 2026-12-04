@@ -33,7 +33,10 @@ from pathlib import Path
 
 import pytest
 from inspect_ai.log import list_eval_logs, read_eval_log
+from inspect_steward._evalset.observe import TaskState
 from inspect_steward._launch import Change, Launch, launch
+from inspect_steward._tend import TendResult
+from inspect_steward._tend.progress import TaskProgress
 from inspect_steward._workspace import (
     Workspace,
     create_workspace,
@@ -41,6 +44,7 @@ from inspect_steward._workspace import (
     read_launched,
 )
 
+from .._fault import until
 from ..timer._fake import fake_cron
 from .test_tend import settle, turn
 
@@ -154,6 +158,53 @@ def test_a_run_converges_and_then_stays_converged(
     assert relaunched.turn is not None
     assert (relaunched.turn.spawned, relaunched.turn.archived) == ([], [])
     assert len(list_eval_logs(str(workspace.logs))) == 2
+
+
+def test_a_task_fed_through_a_handle_is_kept_beside_the_task_feeding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task added at runtime with `enqueue_task()`, whose samples a solver sends it.
+
+    What no synthesized log can show is that Inspect and Steward agree about such a task: that its log carries the mark and the run id observation pairs it by, and that the row its worker reports names its log the way observation does. One launch, one worker.
+    """
+    fake_cron(monkeypatch)
+    create_workspace(tmp_path, git=False)
+    workspace = Workspace.at(tmp_path)
+    definition = workspace.root / "evalset.py"
+    shutil.copy(FIXTURES / "fed_evalset.py", definition)
+
+    def rows(result: TendResult) -> dict[TaskState, TaskProgress]:
+        return {row.state: row for row in result.progress.rows}
+
+    started = launch(workspace, definition)
+    assert isinstance(started, Launch), f"refused by {started}"
+    # the fed samples are held until this has been seen: both tasks running
+    # in the one worker, each read off it under its own name
+    until(
+        "the task and the one it feeds to both be live",
+        lambda: [row.live for row in rows(turn(workspace)).values()] == [True, True],
+    )
+    running = turn(workspace)
+    (workspace.root / "release").touch()
+    settle(workspace)
+    finished = turn(workspace)
+
+    # mid-run the fed log is the run's: counted apart from the one task the
+    # definition names, and left where its worker is writing it
+    assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.FED}
+    assert running.summary.tasks == 1
+    assert rows(running)[TaskState.FED].running == 3
+    assert running.archived == []
+
+    # and it stays once the worker is gone, with nothing spawned to run it
+    assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.FED}
+    assert (finished.spawned, finished.archived) == ([], [])
+    assert len(list_eval_logs(str(workspace.logs))) == 2
+    fed = rows(finished)[TaskState.FED]
+    assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
+
+    # the sample that errored is raised, as the kind only its sender can re-run
+    assert [one.kind for one in finished.anomalies.open] == ["fed"]
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

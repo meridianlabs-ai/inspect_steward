@@ -604,11 +604,14 @@ def _archiving(observed: ObservedTasks, running: set[str]) -> list[ArchiveLog]:
     """Every log of every orphan, except the orphans something is still running.
 
     All of an orphan's attempts rather than only its current one: the identifier has left the definition entirely, so there is no attempt history left to reason about and leaving the superseded ones behind would defeat the point, which is that `logs/` holds the current definition's results and nothing else.
+
+    **A fed task's log is running while a task that feeds it is.** No worker is ever spawned for a fed task, so its own identifier is in nobody's in-flight record; the process writing its log is the one running the task that added it. A worker still running a task the definition has dropped is therefore still writing the logs of the tasks that task feeds, and those wait for it exactly as its own log does.
     """
     return [
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
-        if task.state == TaskState.ORPHANED and task.identifier not in running
+        if task.state == TaskState.ORPHANED
+        and running.isdisjoint((task.identifier, *task.fed_by))
         for attempt in _attempts(task)
     ]
 
@@ -1044,7 +1047,7 @@ def _summarize(
             orphans.append(task.identifier)
 
     return Summary(
-        tasks=sum(1 for task in observed.tasks if task.state != TaskState.ORPHANED),
+        tasks=sum(1 for task in observed.tasks if task.task is not None),
         states=states,
         reasons=reasons,
         running=len(running),

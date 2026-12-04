@@ -391,6 +391,16 @@ The directory is "eval-set conforming" throughout — it has the same files with
 
 A task can end up with more than one log: a first attempt that failed, then a resumed attempt. That is the same situation `eval_set()` produces on retry, and Steward resolves it the same way — the latest successful log for an identifier wins, and the final sweep clears superseded failed logs to the archive rather than deleting them. Steward keeps them in place until then, because the attempt history is exactly the diagnostic material it exists to reason about.
 
+### 5.9 A task fed through a handle
+
+A solver can add a task to the eval it is running in (`enqueue_task()`) and send it samples one at a time through the handle (`samples_from_handle()`), each coming back to the solver as a logged sample. The definition never names such a task, so capture cannot either: its identifier ends in the task id of the one eval that ran it, and no other run will ever produce it. Read as any other unnamed identifier it is an orphan, and a tend would move its log to the archive while its worker was still writing it.
+
+So observation pairs it with its run instead of with the manifest. Inspect marks the log (its dataset is named `samples_from_handle`) and gives it the `run_id` of the eval that added it; a fed log whose run also wrote a log for a task the manifest names is that run's, in a state of its own (`fed`). It is never archived and never scheduled, it is not counted among the run's tasks, and a relaunch that drops the feeding task orphans both. This is `eval_set()`'s own rule read from the other side: Inspect leaves a fed log out of an eval set's results, retries and directory check for the same reason, that the task that fed it re-creates it.
+
+**Every fed log of every attempt stays, and the signature covers them.** A retry of the feeding task reuses the samples that finished, and what those samples sent is in the earlier attempt's fed log, so there is no attempt of a fed log that is safely superseded.
+
+**An errored fed sample is its own kind of anomaly, `fed:{type}@{frame}`.** The solver that sent it received the error and decided what to do, so the failure is not a hole in the results the way an `error:` class is, and none of the four answers of §6.8 can be carried out: nothing but the sender can send the sample again, and its row is in nobody's results. What remains is whether the failures change what the run reports, which `accept` (with its effect) and `dismiss` answer. A fed log contributes nothing else to the census: how it ended follows from how its feeder ended, and its scan rows are not findings on the run's results.
+
 ## 6. Recovery: one automatic tier, then adjudication
 
 The model rests on **`fail_on_error=False`**: sample errors never mark a task failed, so a task that reaches the end of its dataset finishes `status="success"` whatever residue of errored samples it carries. Because the whole design depends on it, worker mode **hard-codes it** rather than routing it through configuration — a definition asking for fail-fast is asking for a completion decision that belongs to the runner. `continue_on_fail` needs no override at all: it is moot once `fail_on_error` is `False` (`_should_eval_fail` returns `False`, so the mid-run abort it guards can never fire).

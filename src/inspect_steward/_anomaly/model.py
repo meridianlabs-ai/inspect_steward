@@ -69,7 +69,7 @@ class Outcome(StrEnum):
 SAMPLE_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO, Disposition.SCORE})
 """The dispositions that mark per-sample data — meaningful only where the residue is sample-shaped."""
 
-SAMPLE_SHAPED = frozenset({"error", "limit", "scan", "scanerror"})
+SAMPLE_SHAPED = frozenset({"error", "fed", "limit", "scan", "scanerror"})
 """The kinds whose population is per-sample, rather than per task attempt.
 
 What reads it: `anomalies_md` twice — whether an entry names *samples* or *attempts*, and whether the re-run overcount line applies — and `_members`, which joins a window's refs against the census rather than falling back to logs. The question it answers is only *is there a sample behind each instance*.
@@ -114,8 +114,10 @@ def honest(kind: str, disposition: Disposition) -> bool:
 
     Three rows. `accept` on an `error:` class is silent exclusion wearing a decision's clothes. The three sample marks mean nothing where the residue is not a sample's data (`SAMPLE_MARKED`) — a `scanerror:` class has a sample behind every instance and still nothing to exclude, because what it left behind is a missing verdict rather than a wrong one. And `rerun` on a `scanerror:` class is a decision that cannot be carried out: the eval is fine and only the scan failed, so there are no samples to requeue, and the retry a re-scan would need is scout's resume rather than a respawn — a mechanism Steward has no verb for (execution.md §13 item 9).
 
+    A `fed:` class takes the last two rows for a reason of its own. Its samples were sent through a handle by a running task and went back to it with their errors, so only that task can send one again — a requeue would run a sample whose result nobody is waiting for — and its rows are not the run's results, so there is nothing a mark would move. `accept` and `dismiss` are what is left: the failures matter to what the run reports, or they do not.
+
     Args:
-        kind: The class key's first segment — `error`, `limit`, `task`, `score`, `scan`, or `scanerror`.
+        kind: The class key's first segment — `error`, `fed`, `limit`, `task`, `score`, `scan`, or `scanerror`.
         disposition: The answer being considered.
 
     Returns:
@@ -126,7 +128,7 @@ def honest(kind: str, disposition: Disposition) -> bool:
     if disposition in SAMPLE_MARKS:
         return kind in SAMPLE_MARKED
     if disposition is Disposition.RERUN:
-        return kind != "scanerror"
+        return kind not in ("scanerror", "fed")
     return True
 
 

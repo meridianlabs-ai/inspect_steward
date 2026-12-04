@@ -248,11 +248,14 @@ class LiveTarget:
     pid: int
     socket: Path
 
+    fed: frozenset[str] = frozenset()
+    """The tasks this worker's tasks feed through a handle, by identifier. The worker reports a row for each beside its own, and nothing spawned it for them, so they are named here rather than in `identifiers`."""
+
     @property
     def only(self) -> str | None:
-        """The one task this worker is running, or `None` where it is running several.
+        """The one task this worker was given, or `None` where it was given several.
 
-        What lets a worker at the default width skip correlation entirely: with one task there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
+        What lets a worker at the default width skip correlation for its own task: with one there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
         """
         return self.identifiers[0] if len(self.identifiers) == 1 else None
 
@@ -420,8 +423,7 @@ async def _read(
 
     live: list[LiveTask] = []
     claimed = frozenset(model for row in rows if (model := _text(row.get("model"))))
-    for row in rows:
-        identifier = _identify(row, target, locations)
+    for row, identifier in zip(rows, _identify(rows, target, locations), strict=True):
         if identifier is None:
             # a row this worker is running that nothing can name. Dropped
             # rather than guessed at: the cost is one row's live columns for
@@ -463,17 +465,31 @@ async def _read(
 
 
 def _identify(
-    row: dict[str, object], target: LiveTarget, locations: Mapping[str, str]
-) -> str | None:
-    """Which of a worker's tasks this row is.
+    rows: list[dict[str, object]], target: LiveTarget, locations: Mapping[str, str]
+) -> list[str | None]:
+    """Which task each of a worker's rows is, or `None` for a row nothing can name.
 
-    A worker holding one task needs no correlation and gets none, which keeps the default width free of a lookup that can fail. Beyond that the log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold.
+    The log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold: a row is one of the worker's own tasks, or one of the tasks those feed, when its log is that task's.
+
+    A worker given one task needs no correlation for it and gets none, which keeps the default width free of a lookup that can fail: where no row's log names that task, it is the first row nothing else named. A row that is writing a log goes before one that is not, because a task that feeds another is running by the time it adds it, while the task it added is listed from that moment and has no log until its first sample arrives — and its row must not be taken for the worker's own.
     """
-    if (only := target.only) is not None:
-        return only
-    location = _text(row.get("log_location"))
-    identifier = locations.get(location) if location else None
-    return identifier if identifier in target.identifiers else None
+    named: list[str | None] = []
+    for row in rows:
+        location = _text(row.get("log_location"))
+        identifier = locations.get(location) if location else None
+        named.append(
+            identifier
+            if identifier in target.identifiers or identifier in target.fed
+            else None
+        )
+    if (only := target.only) is not None and only not in named:
+        spare = sorted(
+            (n for n, identifier in enumerate(named) if identifier is None),
+            key=lambda n: not _text(rows[n].get("log_location")),
+        )
+        if spare:
+            named[spare[0]] = only
+    return named
 
 
 async def _get(client: httpx.AsyncClient, path: str) -> object:

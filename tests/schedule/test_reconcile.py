@@ -1188,6 +1188,60 @@ def test_an_orphan_with_a_live_worker_is_left_entirely_alone(tmp_path: Path) -> 
     assert result.summary.archiving == 0
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A task fed through a handle by a task of the run, which no manifest names."""
+
+
+def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
+    """It is the run's log and not the definition's task: it stays where its feeder's log is, and nothing schedules it.
+
+    Whatever state it ended in. The task that fed it is the only thing that can send its samples, so an errored or unfinished fed log is not work for a worker.
+    """
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="boom", run_id="run-1")
+
+    result = reconcile(
+        manifest, InFlight(), observe_tasks(manifest, observe_logs(tmp_path)), pool=POOL
+    )
+
+    assert result.actions == []
+    assert result.summary.tasks == 1
+    assert result.summary.orphans == []
+    assert result.summary.states["fed"] == 1
+
+
+@pytest.mark.parametrize(
+    ("running", "archived"),
+    [
+        pytest.param(True, set[str](), id="its_feeder_s_worker_is_alive"),
+        pytest.param(False, {"removed", "rollouts"}, id="its_feeder_s_worker_is_gone"),
+    ],
+)
+def test_a_fed_log_leaves_with_its_feeder_and_not_before(
+    tmp_path: Path, running: bool, archived: set[str]
+) -> None:
+    """A worker still running a task the definition dropped is still writing the logs of the tasks that task feeds.
+
+    No worker is ever spawned for a fed task, so its identifier is in nobody's in-flight record and only its feeder's says the file is open.
+    """
+    removed = SynthTask("removed")
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, removed, status="started", run_id="run-1")
+    write_log(tmp_path, FED, status="started", run_id="run-1")
+
+    observed = observe_tasks(manifest, observe_logs(tmp_path))
+    result = reconcile(
+        manifest,
+        InFlight(running=[live(removed.identifier)] if running else []),
+        observed,
+        pool=POOL,
+    )
+
+    names = {task.identifier: task.key for task in observed.tasks}
+    assert {names[action.identifier] for action in archives(result)} == archived
+
+
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:
     # reaping frees a slot the spawn may want, and archiving clears the
     # directory before anything new lands in it
@@ -1250,6 +1304,7 @@ def test_the_summary_counts_what_a_status_line_needs(tmp_path: Path) -> None:
         "complete": 1,
         "incomplete": 2,
         "missing": 1,
+        "fed": 0,
         "orphaned": 1,
     }
     assert result.summary.reasons["short"] == 1

@@ -20,7 +20,7 @@ from inspect_steward._workspace import Workspace, create_workspace, read_journal
 from .._logs import SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
-from ..schedule.test_tend import turn
+from ..schedule.test_tend import prepared, turn
 from .test_signoff import TASK, done, logs, ruling, sign
 
 OTHER = SynthTask("second", samples=2)
@@ -204,6 +204,28 @@ class TestOnlyWhatTheSignatureCovers:
         assert result.published.count == 1
         assert [one.name for one in store.iterdir() if one.is_file()] == [
             Path(logs(workspace)[0]).name
+        ]
+
+    def test_a_fed_log_is_signed_over_and_not_published(self, tmp_path: Path) -> None:
+        # the samples a task sent through a handle are how its result was
+        # produced, so their log stays beside it under the signature; the store
+        # holds results, found by an identifier no other run could ask for
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [TASK])
+        result_log = write_log(workspace.logs, TASK, run_id="r1")
+        fed = write_log(
+            workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="r1"
+        )
+        store = tmp_path / "store"
+        configured(workspace, store)
+
+        result = sign(workspace, publish=True)
+
+        assert result.signature is not None
+        assert result.curated is not None and not result.curated.moved
+        assert fed.exists()
+        assert [one.name for one in store.iterdir() if one.is_file()] == [
+            result_log.name
         ]
 
     def test_a_failed_withdrawal_does_not_erase_a_publication_that_worked(

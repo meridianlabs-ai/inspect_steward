@@ -28,6 +28,7 @@ from .classify import (
     OPERATOR_LIMIT,
     cancelled,
     error_class,
+    fed_error_class,
     kind_of,
     substrate,
 )
@@ -311,7 +312,10 @@ def _running(attempt: LogAttempt, cache: ClassedCache) -> list[Instance]:
 
 
 def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]:
-    """One summary's instance, if it is one, and whether the classification is whole."""
+    """One summary's instance, if it is one, and whether the classification is whole.
+
+    A sample of a fed task classes on its error alone, under the kind that says what it is (`classify.fed_error_class`). One an operator ended is not an instance: that class asks what the residue left in the results is worth, and a fed sample's row is in nobody's results.
+    """
     error = summary.error
     if isinstance(error, str) and error:
         if cancelled(error):
@@ -322,13 +326,17 @@ def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]
             _instance(
                 attempt,
                 summary,
-                class_key=error_class(message, traceback),
+                class_key=(
+                    fed_error_class(message, traceback)
+                    if attempt.fed
+                    else error_class(message, traceback)
+                ),
                 message=message,
                 flagged=substrate(parsed, message),
             ),
             whole,
         )
-    if summary.limit == "operator":
+    if summary.limit == "operator" and not attempt.fed:
         reason = summary.limit_reason if isinstance(summary.limit_reason, str) else ""
         return (
             _instance(

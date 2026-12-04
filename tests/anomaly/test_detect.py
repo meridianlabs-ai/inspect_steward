@@ -16,6 +16,7 @@ from inspect_steward._schedule.reconcile import (
     InFlight,
     RunningWorker,
 )
+from inspect_steward._tend.coverage import coverage
 from inspect_steward._tend.detect import (
     UNIFORM_ZERO_MIN,
     detect,
@@ -524,3 +525,76 @@ class TestScanAttempts:
 
         wanted = SynthTask("wanted")
         assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
+
+
+class TestFed:
+    """A task fed through a handle: its errored samples are a class of their own, and nothing else about it is."""
+
+    FEEDER = SynthTask("search", samples=1)
+    FED = SynthTask("rollouts", fed=True)
+
+    def test_an_errored_fed_sample_is_its_own_kind(self, tmp_path: Path) -> None:
+        """The same failure in a sample the definition asks for and in one a task sent are two questions, so they are two classes."""
+        samples = [
+            SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
+            SynthSample(2, limit="operator", limit_reason="taking too long"),
+            SynthSample(3, score=1.0),
+        ]
+        write_log(tmp_path, self.FEEDER, run_id="run-1", samples=samples[:1], total=1)
+        write_log(tmp_path, self.FED, run_id="run-1", samples=samples, total=3)
+
+        detection = run(tmp_path, [self.FEEDER])
+
+        assert {
+            batch.class_key: [(one.task, one.sample_id) for one in batch.instances]
+            for batch in detection.batches
+        } == {
+            "error:evals.scorer.ScorerError@evals/scorer.py:score": [
+                (self.FEEDER.identifier, "1")
+            ],
+            "fed:evals.scorer.ScorerError@evals/scorer.py:score": [
+                (self.FED.identifier, "1")
+            ],
+        }
+
+    def test_how_a_fed_task_ended_is_its_feeder_s_to_say(self, tmp_path: Path) -> None:
+        """Its own failure and its worker's death are already in the log of the task that fed it."""
+        write_log(tmp_path, self.FEEDER, run_id="run-1")
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            error="ScorerError('no grade')",
+            error_traceback=SCORER_TRACEBACK,
+        )
+        write_log(
+            tmp_path,
+            SynthTask("rollouts", args={"n": 2}, fed=True),
+            run_id="run-1",
+            status="started",
+        )
+
+        assert census(tmp_path, [self.FEEDER]) == []
+
+    def test_a_scan_row_on_a_fed_log_is_dropped(self, tmp_path: Path) -> None:
+        write_log(tmp_path, self.FEEDER, run_id="run-1")
+        fed = write_log(tmp_path, self.FED, run_id="run-1")
+
+        logs = observe_logs(tmp_path)
+        attempts = scan_attempts(
+            observe_tasks(synth_manifest([self.FEEDER]), logs), logs
+        )
+
+        assert log_key(str(fed)) not in attempts
+        assert len(attempts) == 1
+
+    def test_a_fed_log_s_samples_are_not_owed_a_scan(self, tmp_path: Path) -> None:
+        """Their rows are dropped, so counting them as landed would report a gap that never closes."""
+        write_log(tmp_path, self.FEEDER, run_id="run-1")
+        write_log(tmp_path, self.FED, run_id="run-1")
+
+        observed = observe_tasks(synth_manifest([self.FEEDER]), observe_logs(tmp_path))
+        covered = coverage(observed, {}, reused={}, scanning=True)
+
+        assert list(covered.by_task) == [self.FEEDER.identifier]
+        assert covered.landed == self.FEEDER.required_samples

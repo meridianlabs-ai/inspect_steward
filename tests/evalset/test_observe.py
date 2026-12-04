@@ -178,6 +178,70 @@ def test_an_orphan_keeps_its_attempts(tmp_path: Path) -> None:
     assert orphan.current is not None and len(orphan.superseded) == 1
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A task fed through a handle: no manifest names it, and the task that added it sends its samples."""
+
+
+@pytest.mark.parametrize(
+    ("feeder", "feeder_run", "fed", "expected", "fed_by"),
+    [
+        pytest.param(TASK, "run-1", FED, TaskState.FED, True, id="fed_by_a_task"),
+        pytest.param(
+            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, False, id="not_fed"
+        ),
+        pytest.param(
+            TASK, "run-2", FED, TaskState.ORPHANED, False, id="its_run_left_no_log"
+        ),
+        pytest.param(
+            SynthTask("removed"),
+            "run-1",
+            FED,
+            TaskState.ORPHANED,
+            True,
+            id="its_feeder_left_the_definition",
+        ),
+    ],
+)
+def test_a_fed_log_is_the_run_s_while_a_task_of_its_run_is_in_the_definition(
+    tmp_path: Path,
+    feeder: SynthTask,
+    feeder_run: str,
+    fed: SynthTask,
+    expected: TaskState,
+    fed_by: bool,
+) -> None:
+    """A fed task's log names no task of the definition, so the `run_id` it shares with its feeder's log is what pairs it.
+
+    Only the mark inspect gives a fed log counts: a task added during a run with a dataset of its own shares the run just the same and is still an orphan.
+    """
+    write_log(tmp_path, feeder, run_id=feeder_run)
+    write_log(tmp_path, fed, run_id="run-1")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+    added = next(task for task in observed.tasks if task.identifier == fed.identifier)
+
+    assert added.state is expected
+    assert added.task is None and added.required_samples is None
+    assert added.fed_by == ((feeder.identifier,) if fed_by else ())
+
+
+def test_a_fed_log_stays_with_the_attempt_that_fed_it(tmp_path: Path) -> None:
+    """A task killed and resumed is a new run, and each attempt keeps the tasks it fed for as long as it is kept."""
+    write_log(tmp_path, TASK, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, TASK, created=LATER, run_id="run-2")
+    again = SynthTask("rollouts", args={"n": 2}, fed=True)
+    write_log(tmp_path, again, created=LATER, run_id="run-2")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+
+    assert [task.state for task in observed.tasks] == [
+        TaskState.COMPLETE,
+        TaskState.FED,
+        TaskState.FED,
+    ]
+
+
 def test_an_unreadable_log_costs_one_log(tmp_path: Path) -> None:
     # the journal's rule, applied to the other thing Steward reads on a
     # schedule: a tend that raised on a half-written file is a tend that never

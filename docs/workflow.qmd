@@ -129,6 +129,8 @@ Logs are written to `logs/` inside the workspace. Two things can change this:
 
 If you want your logs to be durable then we recommend setting `STEWARD_LOG_ROOT` to an S3 bucket or other permanent storage and letting Steward create subdirectories within it for each workspace.
 
+A task that a solver adds while it runs and feeds through a handle (`enqueue_task()` with `samples_from_handle()`) writes a log of its own that the definition does not name. Steward keeps that log in the log directory with the run, shows it as its own row (`↳`), and raises the samples in it that errored for a decision. See [Errors](errors.qmd#surface).
+
 ### Log Store {#log-store}
 
 A log store lets several workspaces share results, so a task somebody has already run doesn't run again. Point at one with the `log_store` option or the `STEWARD_LOG_STORE` environment variable:
