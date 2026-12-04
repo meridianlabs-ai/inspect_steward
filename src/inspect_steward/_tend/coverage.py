@@ -88,10 +88,10 @@ def coverage(
     for task in observed.tasks:
         if task.current is None or task.current.total_samples <= 0:
             continue
-        if task.current.fed:
-            # a fed task's scan rows are not this run's findings (`detect.
-            # scan_attempts` drops them), so counting its samples as landed
-            # would report a gap nothing here can ever close
+        if task.task is None:
+            # a log the manifest does not name has no scan rows this run reads
+            # (`detect.scan_attempts`), so counting its samples as landed would
+            # report a gap nothing here can ever close
             continue
         landed = task.current.total_samples
         answered = recorded.get(task.identifier, frozenset())

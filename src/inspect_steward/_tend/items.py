@@ -1596,11 +1596,6 @@ def class_summary(
             f"{'they carry' if count != 1 else 'it carries'} no verdict either "
             f"way ({_scan_failure(class_key)})"
         )
-    if kind == "fed":
-        return (
-            f"{count} sample{plural} sent through a handle{where} errored the "
-            f"same way ({name})"
-        )
     return f"{count} sample{plural}{where} errored the same way ({name})"
 
 
@@ -1623,8 +1618,6 @@ def finding_label(class_key: str) -> str:
         return "samples an operator terminated"
     if kind == "task":
         return f"task attempts that {_task_failure(class_key)}"
-    if kind == "fed":
-        return f"{name} errors in samples sent through a handle"
     return f"{name} errors"
 
 

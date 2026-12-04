@@ -98,7 +98,9 @@ def detect(
 
     instances = list(classed.instances)
     context = _memory_context(memory_before)
-    instances.extend(_task_failures(tracked, inflight, context))
+    instances.extend(
+        _task_failures(_tracked(observed, logs, fed=False), inflight, context)
+    )
     instances.extend(
         _departed_without_logs(observed, logs, inflight, workers_dir, context)
     )
@@ -117,9 +119,8 @@ def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogA
     """
     return {
         log_key(attempt.location): attempt
-        for attempts in _tracked(observed, logs).attempts.values()
+        for attempts in _tracked(observed, logs, fed=False).attempts.values()
         for attempt in attempts
-        if not attempt.fed
     }
 
 
@@ -147,22 +148,31 @@ def task_health(observed: ObservedTasks) -> dict[str, TaskHealth]:
     return health
 
 
-def _tracked(observed: ObservedTasks, logs: ObservedLogs) -> ObservedLogs:
+def _tracked(
+    observed: ObservedTasks, logs: ObservedLogs, *, fed: bool = True
+) -> ObservedLogs:
     """The directory narrowed to the run's own identifiers.
 
     An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve.
+
+    Args:
+        observed: The manifest read against the directory, which says what each identifier is.
+        logs: The directory.
+        fed: Whether the tasks fed through a handle stay in. They do for the samples that errored in them. They do not for how a task ended or what a scanner flagged: a fed task ends when the task feeding it does, and its samples are not rows of the run's results.
     """
-    orphaned = {
-        task.identifier for task in observed.tasks if task.state is TaskState.ORPHANED
+    dropped = {
+        task.identifier
+        for task in observed.tasks
+        if task.state is TaskState.ORPHANED or (task.state is TaskState.FED and not fed)
     }
-    if not orphaned:
+    if not dropped:
         return logs
     return ObservedLogs(
         log_dir=logs.log_dir,
         attempts={
             identifier: attempts
             for identifier, attempts in logs.attempts.items()
-            if identifier not in orphaned
+            if identifier not in dropped
         },
         unreadable=logs.unreadable,
     )
@@ -200,11 +210,6 @@ def _task_failures(
     instances: list[Instance] = []
     for identifier, attempts in logs.attempts.items():
         for attempt in attempts:
-            if attempt.fed:
-                # a fed task ends when the task feeding it does, by any exit:
-                # how that went is in the feeder's log, and a second class for
-                # the same death would ask for a second ruling on it
-                continue
             if attempt.status == "error" and not cancelled(attempt.error):
                 parsed = parse_error(attempt.error, attempt.error_traceback)
                 instances.append(

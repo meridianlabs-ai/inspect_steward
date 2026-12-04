@@ -248,9 +248,6 @@ class LiveTarget:
     pid: int
     socket: Path
 
-    fed: frozenset[str] = frozenset()
-    """The tasks this worker's tasks feed through a handle, by identifier. The worker reports a row for each beside its own, and nothing spawned it for them, so they are named here rather than in `identifiers`."""
-
     @property
     def only(self) -> str | None:
         """The one task this worker was given, or `None` where it was given several.
@@ -469,19 +466,14 @@ def _identify(
 ) -> list[str | None]:
     """Which task each of a worker's rows is, or `None` for a row nothing can name.
 
-    The log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold: a row is one of the worker's own tasks, or one of the tasks those feed, when its log is that task's.
+    The log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold. That names the worker's own tasks, and a task one of them feeds through a handle, which the worker reports as a row beside its own.
 
     A worker given one task needs no correlation for it and gets none, which keeps the default width free of a lookup that can fail: where no row's log names that task, it is the first row nothing else named. A row that is writing a log goes before one that is not, because a task that feeds another is running by the time it adds it, while the task it added is listed from that moment and has no log until its first sample arrives — and its row must not be taken for the worker's own.
     """
     named: list[str | None] = []
     for row in rows:
         location = _text(row.get("log_location"))
-        identifier = locations.get(location) if location else None
-        named.append(
-            identifier
-            if identifier in target.identifiers or identifier in target.fed
-            else None
-        )
+        named.append(locations.get(location) if location else None)
     if (only := target.only) is not None and only not in named:
         spare = sorted(
             (n for n, identifier in enumerate(named) if identifier is None),

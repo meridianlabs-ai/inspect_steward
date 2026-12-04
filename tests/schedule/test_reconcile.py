@@ -1211,35 +1211,21 @@ def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
     assert result.summary.states["fed"] == 1
 
 
-@pytest.mark.parametrize(
-    ("running", "archived"),
-    [
-        pytest.param(True, set[str](), id="its_feeder_s_worker_is_alive"),
-        pytest.param(False, {"removed", "rollouts"}, id="its_feeder_s_worker_is_gone"),
-    ],
-)
-def test_a_fed_log_leaves_with_its_feeder_and_not_before(
-    tmp_path: Path, running: bool, archived: set[str]
-) -> None:
-    """A worker still running a task the definition dropped is still writing the logs of the tasks that task feeds.
-
-    No worker is ever spawned for a fed task, so its identifier is in nobody's in-flight record and only its feeder's says the file is open.
-    """
+def test_a_fed_log_leaves_with_the_task_that_fed_it(tmp_path: Path) -> None:
+    """Once the definition drops the task that fed it, a fed log is an orphan like that task's own."""
     removed = SynthTask("removed")
     manifest = synth_manifest([TASK])
-    write_log(tmp_path, removed, status="started", run_id="run-1")
-    write_log(tmp_path, FED, status="started", run_id="run-1")
+    write_log(tmp_path, removed, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1")
 
     observed = observe_tasks(manifest, observe_logs(tmp_path))
-    result = reconcile(
-        manifest,
-        InFlight(running=[live(removed.identifier)] if running else []),
-        observed,
-        pool=POOL,
-    )
+    result = reconcile(manifest, InFlight(), observed, pool=POOL)
 
     names = {task.identifier: task.key for task in observed.tasks}
-    assert {names[action.identifier] for action in archives(result)} == archived
+    assert {names[action.identifier] for action in archives(result)} == {
+        "removed",
+        "rollouts",
+    }
 
 
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:

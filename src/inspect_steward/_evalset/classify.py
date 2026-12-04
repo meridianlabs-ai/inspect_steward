@@ -126,9 +126,9 @@ def error_class(message: str | None, traceback: str | None) -> str:
 
 
 def fed_error_class(message: str | None, traceback: str | None) -> str:
-    """The class key for one errored sample of a task fed through a handle: `fed:{type}@{frame}`.
+    """The class key for one errored sample of a task fed through a handle: `error_class`'s, under the kind `fed`.
 
-    A kind of its own rather than `error:`, because the question is a different one. An errored sample of a task the definition names is a hole in the results that somebody has to decide about, and running it again is one of the answers. A sample that was sent through a handle went back to the task that sent it with its error, and that task has already done whatever it does with one: sent it again, gone on without it, or failed. Nothing but that task can run it again, and its row is not one the run reports a score over. What is left to decide is whether the failures mean something, which is why the class is still raised, and why its only answers are `accept` and `dismiss` (`_anomaly.model.honest`).
+    A kind of its own because its answers are different (`_anomaly.model.honest`).
     """
     return "fed:" + error_class(message, traceback).removeprefix("error:")
 

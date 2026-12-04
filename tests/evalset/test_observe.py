@@ -183,21 +183,18 @@ FED = SynthTask("rollouts", fed=True)
 
 
 @pytest.mark.parametrize(
-    ("feeder", "feeder_run", "fed", "expected", "fed_by"),
+    ("feeder", "feeder_run", "fed", "expected"),
     [
-        pytest.param(TASK, "run-1", FED, TaskState.FED, True, id="fed_by_a_task"),
+        pytest.param(TASK, "run-1", FED, TaskState.FED, id="fed_by_a_task"),
         pytest.param(
-            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, False, id="not_fed"
+            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, id="not_fed"
         ),
-        pytest.param(
-            TASK, "run-2", FED, TaskState.ORPHANED, False, id="its_run_left_no_log"
-        ),
+        pytest.param(TASK, "run-2", FED, TaskState.ORPHANED, id="its_run_left_no_log"),
         pytest.param(
             SynthTask("removed"),
             "run-1",
             FED,
             TaskState.ORPHANED,
-            True,
             id="its_feeder_left_the_definition",
         ),
     ],
@@ -208,7 +205,6 @@ def test_a_fed_log_is_the_run_s_while_a_task_of_its_run_is_in_the_definition(
     feeder_run: str,
     fed: SynthTask,
     expected: TaskState,
-    fed_by: bool,
 ) -> None:
     """A fed task's log names no task of the definition, so the `run_id` it shares with its feeder's log is what pairs it.
 
@@ -222,7 +218,6 @@ def test_a_fed_log_is_the_run_s_while_a_task_of_its_run_is_in_the_definition(
 
     assert added.state is expected
     assert added.task is None and added.required_samples is None
-    assert added.fed_by == ((feeder.identifier,) if fed_by else ())
 
 
 def test_a_fed_log_stays_with_the_attempt_that_fed_it(tmp_path: Path) -> None:

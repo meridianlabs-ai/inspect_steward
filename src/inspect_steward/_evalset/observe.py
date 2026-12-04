@@ -314,12 +314,6 @@ class TaskObservation:
     required_samples: int | None = None
     """Samples × epochs the manifest calls for (`None` for a fed task and for an orphan)."""
 
-    fed_by: tuple[str, ...] = ()
-    """For the log of a fed task, the identifiers of the tasks whose logs the same run wrote: the tasks that can have fed it. Empty for every other log.
-
-    Carried whatever the state, because an orphan needs it as much as a `FED` log does: a worker still running a task the definition dropped is still writing the logs of the tasks that task feeds, and those must not be archived from under it (`reconcile`).
-    """
-
     @property
     def key(self) -> str:
         """Human-facing display key, falling back to the log's task name where there is no manifest row."""
@@ -446,51 +440,30 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    fed = feeders(logs)
-    for identifier in sorted(logs.attempts):
-        if identifier in named:
-            continue
-        fed_by = fed.get(identifier, ())
-        tasks.append(
-            TaskObservation(
-                identifier=identifier,
-                state=(
-                    TaskState.FED
-                    if any(feeder in named for feeder in fed_by)
-                    else TaskState.ORPHANED
-                ),
-                task=None,
-                current=logs.current(identifier),
-                superseded=logs.superseded(identifier),
-                fed_by=fed_by,
-            )
+    # the runs that wrote a log for a task the definition names: a fed log is
+    # the run's when one of them wrote it too
+    runs = {
+        attempt.run_id
+        for identifier in named
+        for attempt in logs.attempts.get(identifier, ())
+    }
+    tasks.extend(
+        TaskObservation(
+            identifier=identifier,
+            state=(
+                TaskState.FED
+                if any(a.fed and a.run_id in runs for a in logs.attempts[identifier])
+                else TaskState.ORPHANED
+            ),
+            task=None,
+            current=logs.current(identifier),
+            superseded=logs.superseded(identifier),
         )
+        for identifier in sorted(logs.attempts)
+        if identifier not in named
+    )
 
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
-
-
-def feeders(logs: ObservedLogs) -> dict[str, tuple[str, ...]]:
-    """Per fed task in a directory, the tasks that can have fed it.
-
-    A fed task's log names nothing but its own task, so what pairs it is the `run_id` it shares with every other log its `eval()` wrote. Any attempt of those counts, superseded ones included: a task that was killed and resumed is a new run, and the tasks its first attempt fed belong with that attempt for as long as it is kept.
-
-    Args:
-        logs: The log directory, as `observe_logs` read it.
-
-    Returns:
-        Fed task identifier to the sorted identifiers of the tasks, themselves not fed, that its run wrote a log for. A fed task whose run left no other log in the directory maps to nothing.
-    """
-    runs: dict[str, set[str]] = {}
-    for identifier, attempts in logs.attempts.items():
-        for attempt in attempts:
-            if not attempt.fed:
-                runs.setdefault(attempt.run_id, set()).add(identifier)
-    return {
-        identifier: tuple(sorted(runs.get(attempt.run_id, ())))
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-        if attempt.fed
-    }
 
 
 def _observe_task(

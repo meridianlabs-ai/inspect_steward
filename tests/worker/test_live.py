@@ -655,13 +655,8 @@ def test_a_task_a_worker_feeds_is_a_row_of_its_own(
     The worker's own row still needs no correlation: where no log names it, it is the row nothing else named.
     """
     with worker(sockets / "w.sock", PACKED) as target:
-        fed = LiveTarget(
-            identifiers=("task-1",),
-            pid=1,
-            socket=target.socket,
-            fed=frozenset({"fed-1"}),
-        )
-        fleet = read_fleet([fed], locations)
+        feeder = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
+        fleet = read_fleet([feeder], locations)
 
     assert {
         identifier: task.total_tokens for identifier, task in fleet.tasks.items()

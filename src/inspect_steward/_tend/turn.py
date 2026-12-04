@@ -52,7 +52,6 @@ from .._evalset.observe import (
     ObservedTasks,
     TaskState,
     UnreadableLog,
-    feeders,
     observe_logs,
     observe_tasks,
 )
@@ -2477,20 +2476,10 @@ def _live(
 
     **Only the ones that are running, and only when some are.** The in-flight record already answers *is anything alive* for free, so a finished campaign — the common shape late on — pays nothing at all for the live columns. A worker that has not yet bound its control socket has no entry here either; it is in the window before its `eval_set()` boundary, where there is genuinely nothing to ask.
 
-    The observation comes along because a packed worker reports a row per task and names each one only by the log it is writing. That mapping is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary; without it every row of a packed worker is unnameable, and each of its tasks reads `finished` while it is still running. The same read says which tasks a worker's own tasks feed through a handle, whose rows the worker reports beside its own.
+    The observation comes along because a packed worker reports a row per task and names each one only by the log it is writing. That mapping is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary; without it every row of a packed worker is unnameable, and each of its tasks reads `finished` while it is still running.
     """
-    fed = feeders(logs)
     targets = [
-        LiveTarget(
-            identifiers=worker.identifiers,
-            pid=worker.pid,
-            socket=worker.socket,
-            fed=frozenset(
-                identifier
-                for identifier, fed_by in fed.items()
-                if not set(fed_by).isdisjoint(worker.identifiers)
-            ),
-        )
+        LiveTarget(identifiers=worker.identifiers, pid=worker.pid, socket=worker.socket)
         for worker in inflight.running
         if worker.socket is not None
     ]
