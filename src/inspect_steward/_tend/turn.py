@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from inspect_ai._util.file import local_path
+
 from .._anomaly.applied import read_applied
 from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
 from .._anomaly.model import Anomalies
@@ -1258,7 +1260,12 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    policy, declined = policy_rulings(anomalies, settings.preauthorized, affected)
+    dynamic_tasks = {
+        task.identifier for task in observed.tasks if task.state is TaskState.DYNAMIC
+    }
+    policy, declined = policy_rulings(
+        anomalies, settings.preauthorized, dynamic_tasks, affected
+    )
     if policy:
         anomalies = read_anomalies(
             [
@@ -2711,9 +2718,11 @@ def _locations(logs: ObservedLogs) -> dict[str, str]:
     """Log location to task identifier, for naming a packed worker's rows.
 
     Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none.
+
+    Keys are log locations as a worker reports them: a bare path for a local log (`local_path`), where the observation holds a `file://` URI.
     """
     return {
-        attempt.location: identifier
+        local_path(attempt.location): identifier
         for identifier, attempts in logs.attempts.items()
         for attempt in attempts
     }

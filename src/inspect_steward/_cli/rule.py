@@ -16,6 +16,7 @@ import click
 
 from .._anomaly.model import (
     AGENT,
+    NEEDS_MANIFEST_TASK,
     Anomalies,
     Anomaly,
     AnomalyState,
@@ -36,6 +37,7 @@ from .anomalies import (
     persist_windows,
     precedent_lines,
     refuse_dishonest,
+    refuse_for_dynamic_tasks,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, decided_by, find_workspace
@@ -121,6 +123,8 @@ def rule_command(
         ]
         _refuse_agent(decider, decided, keys)
         refuse_dishonest(keys, decided)
+        if decided in NEEDS_MANIFEST_TASK:
+            refuse_for_dynamic_tasks(anomalies, result.progress, keys, decided)
         effects.update(
             _effects(anomalies, keys, decided, effect, result.dispositions.affected)
         )

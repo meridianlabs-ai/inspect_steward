@@ -19,10 +19,13 @@ from .._anomaly.model import (
     Anomaly,
     Disposition,
     Ruling,
+    dynamic_tasks_of,
     honest,
 )
 from .._evalset.classify import kind_of, matching_keys
+from .._evalset.observe import TaskState
 from .._tend.items import finding_label, precedent_line
+from .._tend.progress import Progress, display_keys
 from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
@@ -59,6 +62,50 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
         f"behind {kinds} — rerun, accept (with --effect), "
         f"and dismiss are the answers that fit"
     )
+
+
+def refuse_for_dynamic_tasks(
+    anomalies: Anomalies, progress: Progress, targets: list[str], decided: Disposition
+) -> None:
+    """Refuse a disposition that Steward cannot carry out for a dynamic task.
+
+    Called for the dispositions in `NEEDS_MANIFEST_TASK` (`rerun` and `zero`). `refuse_dishonest` checks a disposition against the kind of the class; this checks it against the tasks the samples of the class are in.
+
+    Args:
+        anomalies: The run's anomalies.
+        progress: The run's task rows, which say which tasks are dynamic.
+        targets: The class keys the disposition is about to be recorded for.
+        decided: The disposition, one of `NEEDS_MANIFEST_TASK`.
+
+    Raises:
+        click.ClickException: Naming the first class that has samples in a dynamic task, and those tasks.
+    """
+    dynamic_tasks = {
+        row.identifier for row in progress.rows if row.state is TaskState.DYNAMIC
+    }
+    display = display_keys(progress)
+    cannot = (
+        "re-run samples"
+        if decided is Disposition.RERUN
+        else "run the scorer for a zero"
+    )
+    for anomaly in anomalies.open:
+        if anomaly.class_key not in targets:
+            continue
+        dynamic = dynamic_tasks_of(anomaly, dynamic_tasks)
+        if dynamic:
+            # two dynamic tasks can have one display key, so say each once
+            tasks = ", ".join(
+                dict.fromkeys(display.get(task, task) for task in dynamic)
+            )
+            raise click.ClickException(
+                f"{decided.value} is refused for {anomaly.class_key}: its "
+                f"samples are in a dynamic task ({tasks}), which was added "
+                f"while the run was running and is not in the run's "
+                f"definition, and Steward can only {cannot} of a task in the "
+                f"definition — score and dismiss are the answers that fit, "
+                f"and exclude if the task has a scorer"
+            )
 
 
 def persist_windows(

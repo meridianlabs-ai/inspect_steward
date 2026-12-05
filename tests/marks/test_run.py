@@ -449,6 +449,33 @@ def test_a_task_with_a_live_worker_defers_the_run(tmp_path: Path) -> None:
     assert read_runs(workspace.marks_runs) == {}
 
 
+def test_a_log_still_being_written_defers_the_run(tmp_path: Path) -> None:
+    """A dynamic task is never among the running manifest tasks, so its log's status is what says a worker is still writing it. A runner started now would finish without writing and count as a spent attempt."""
+    workspace = workspace_at(tmp_path)
+    sample = inst("s1")
+    writing = ObservedTasks(
+        tasks=[
+            TaskObservation(
+                identifier=IDENT,
+                state=TaskState.DYNAMIC,
+                task=None,
+                current=replace(attempt(), status="started"),
+            )
+        ]
+    )
+
+    apply(
+        workspace,
+        census(sample),
+        anomalies=excluded(sample),
+        running=(),
+        observed=writing,
+    )
+
+    assert read_runs(workspace.marks_runs) == {}
+    assert "its log is still being written" in workspace.log.read_text(encoding="utf-8")
+
+
 def test_a_task_just_spawned_for_defers_the_run(tmp_path: Path) -> None:
     workspace = workspace_at(tmp_path)
     sample = inst("s1")
