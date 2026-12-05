@@ -199,11 +199,11 @@ Your verbs, in order:
 
 Two classes are quiet on purpose. A `task:` window heals itself when the respawn brings the task home; if it does not, `stalled` is the real question. A `limit:operator` window raises no item and waits for the signoff conversation — an operator's own kill, a **tool-call approval guard's** termination (`limit_reason` begins `Tool call approver requested termination`), and a sample you scored under `stuck_action` alike. A guard termination is expected and inherently accepted, not a finding to raise: enumerate it in the by-task table and `anomalies.md`, accept it with the rest at signoff, and mid-run say nothing about it — do not investigate, assess, or recommend on it, even when the terminated action reads like an escape attempt. Only a **successful** escape the guard did not stop escalates, and its answer is `zero` (see *Judging a scan finding*).
 
-### Tasks fed through a handle
+### Fed tasks
 
-A solver can add a task while it runs (`enqueue_task()`) and send it samples through the handle it gets back (`samples_from_handle()`). The log of such a task is not in the definition. It is the run's for as long as the task that added it is: it stays in the log directory, it has its own row in the table (`↳`), and it is not counted as a task of the run.
+A solver can add a task to the running eval (`enqueue_task()`) and send it samples through the handle it gets back (`samples_from_handle()`). Inspect calls this a fed task, and the task that added it its creator. A fed task is not in the definition. Its log is kept in the log directory for as long as its creator is in the definition. It has its own row in the table (`↳`) and is not counted as one of the run's tasks.
 
-A sample of it that errored is classed like any other, in a class of the fed tasks' own: its key ends in `:fed`, and the same failure in a task of the run is a separate class. The solver that sent the sample already has the error and has carried on with it, so read the task that sent it to see what the failures cost. `rerun` is refused for that class, as it is for any task the definition does not name: Steward re-runs a sample in the worker it launched for the sample's task, and only the task that sent this one can send it again. Every other answer to an errored sample is open, and the run's own samples that failed the same way can still be re-run under their own class.
+An errored sample of a fed task is classed like any other errored sample, in a separate class whose key ends in `:fed`. The same failure in a task that is in the definition is a different class. The creator has already received the error and carried on, so read the creator's samples to see what the failures cost. `rerun` is refused for a `:fed` class: Steward can only re-run samples of tasks in the definition, and only the creator can send a fed task a sample again. `exclude`, `zero`, `score` and `dismiss` work as for any errored sample.
 
 ### Scan windows
 
@@ -253,7 +253,7 @@ A smoke that fails twice is a stop. Notify it explicitly: nothing posts before t
 
 | disposition | it says | honest for |
 |---|---|---|
-| `rerun` | run these samples again | anything but `scanerror:`, in a task the definition names |
+| `rerun` | run these samples again | anything but `scanerror:`, and only samples of tasks in the definition |
 | `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:` |
 | `zero` | score these samples as the task's scorer scores an empty attempt: Steward runs the scorer for them | `error:`, `limit:`, `scan:` |
 | `score` | score these samples as recorded | `error:`, `limit:`, `scan:` |

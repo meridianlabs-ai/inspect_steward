@@ -354,9 +354,9 @@ class TestRule:
     @pytest.mark.parametrize(
         ("verb", "disposition", "refused"),
         [
-            # nothing Steward launches runs such a sample, so the one answer
-            # that asks it to is refused, to whoever asks; the error itself is
-            # an ordinary class and every other answer to one is open
+            # Steward cannot re-run a sample of a task that is not in the
+            # manifest, so `rerun` is refused by both commands. The class is
+            # an ordinary error class, so the other dispositions are recorded
             ("rule", "rerun", True),
             ("propose", "rerun", True),
             ("rule", "exclude", False),
@@ -364,17 +364,17 @@ class TestRule:
             ("propose", "exclude", False),
         ],
     )
-    def test_a_sample_of_a_task_the_definition_does_not_name_cannot_be_re_run(
+    def test_rerun_is_refused_for_a_task_that_is_not_in_the_manifest(
         self, verb: str, disposition: str, refused: bool, workspace: Workspace
     ) -> None:
         rollouts = SynthTask("rollouts", fed=True)
         write_log(workspace.logs, rollouts)
-        sent = "error:ValueError@evals/rollouts.py:solve:fed"
-        opened(workspace, sent, count=2, tasks=[rollouts.identifier])
+        fed_class = "error:ValueError@evals/rollouts.py:solve:fed"
+        opened(workspace, fed_class, count=2, tasks=[rollouts.identifier])
 
         code, output = run(
             verb,
-            sent,
+            fed_class,
             *(
                 ["--disposition", disposition, "--by", "kaia"]
                 if verb == "rule"
@@ -391,7 +391,7 @@ class TestRule:
         ]
         if refused:
             assert code != 0
-            assert "rollouts, which it does not" in " ".join(output.split())
+            assert "it has samples in rollouts" in " ".join(output.split())
             assert recorded == []
         else:
             assert code == 0, output

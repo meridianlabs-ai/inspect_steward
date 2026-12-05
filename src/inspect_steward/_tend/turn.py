@@ -1260,9 +1260,11 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    defined = {task.identifier for task in observed.tasks if task.task is not None}
+    manifest_tasks = {
+        task.identifier for task in observed.tasks if task.task is not None
+    }
     policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, defined, affected
+        anomalies, settings.preauthorized, manifest_tasks, affected
     )
     if policy:
         anomalies = read_anomalies(
@@ -2717,7 +2719,7 @@ def _locations(logs: ObservedLogs) -> dict[str, str]:
 
     Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none.
 
-    Keyed the way a worker names a log, which for a local one is its bare path (`local_path`) where the observation holds a `file://` URI.
+    Keys are log locations as a worker reports them: a bare path for a local log (`local_path`), where the observation holds a `file://` URI.
     """
     return {
         local_path(attempt.location): identifier

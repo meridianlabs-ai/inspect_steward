@@ -7,7 +7,7 @@ The work splits at the filesystem boundary rather than at the manifest:
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
 
-**A task fed through a handle is in no definition, and its log is still the run's.** A running task can add a task whose samples it sends one at a time (`samples_from_handle()`), and reads each result back: a search and the task that runs its rollouts. No manifest names the added task, so its identifier pairs with nothing — but inspect marks its log, and every log one `eval()` writes carries that eval's `run_id`. So the log of a fed task belongs with the logs its run wrote for the tasks the definition does name, and is `FED` rather than `ORPHANED` for as long as one of those is in the directory. Only a fed task is recognised: a task added during a run with its own dataset leaves a log nothing tells apart from a stray one, which is why `eval_set()` wants `log_dir_allow_dirty` for it and why it is still an orphan here.
+**A fed task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`) and send it samples one at a time through a handle (`samples_from_handle()`), reading each result back: for example a search and the task that runs its rollouts. Inspect calls the second a fed task and the first its creator. The fed task's log matches no manifest task. Inspect writes it with the reserved dataset name `samples_from_handle`, and with the same `eval.run_id` as every other log written by the same `eval()` call. So a fed log whose `run_id` matches a log of a manifest task is `FED`, not `ORPHANED`. A fed task is the only kind of added task that can be recognised: a task added with a dataset of its own has no marker in its log, so its log cannot be told apart from a stray one and is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -25,8 +25,8 @@ from typing import TYPE_CHECKING, Any, cast
 # versioned rather than public, which is why the manifest records its version
 from inspect_ai._eval.evalset import task_identifier
 
-# the dataset name inspect gives a task fed through a handle, and the mark its
-# own `eval_set()` reads to leave such a log out of results and retries
+# the dataset name Inspect gives a fed task. Inspect's own `eval_set()` uses
+# the same check to keep fed logs out of results and retries
 from inspect_ai._eval.task.sample_source import HANDLE_DATASET_NAME
 
 # the same per-task narrowing `eval_run` applies before a log records what ran
@@ -145,12 +145,12 @@ class LogAttempt:
     """
 
     run_id: str = ""
-    """The `eval()` that wrote this log, from `eval.run_id`. Every log one worker writes carries the same one, which is the only thing a fed task's log has in common with the logs of the tasks that fed it."""
+    """The `eval()` call that wrote this log (`eval.run_id`). A fed task's log has the same `run_id` as its creator's log, which is how the two are matched."""
 
     fed: bool = False
-    """Whether this is the log of a task fed through a handle: its dataset is `samples_from_handle()`.
+    """Whether this is the log of a fed task: its dataset name is `samples_from_handle`.
 
-    Such a task has no samples of its own. The task that added it sends each one and is handed its result, so nothing but that task can run one again, and how many there will be is not known until the handle closes.
+    A fed task is added to a running eval by another task, its creator, which sends it each sample through a handle and receives the result. Only the creator can run one of its samples again, and the number of samples is not known in advance. It is the one kind of added task Inspect marks in the log.
     """
 
     @property
@@ -251,7 +251,7 @@ class TaskState(StrEnum):
     """No log at all. Spawn it fresh."""
 
     FED = "fed"
-    """The log of a task fed through a handle by a task of this run. Leave it alone: it is not the definition's to schedule, and it stays for as long as the logs of the run that wrote it do."""
+    """The log of a fed task whose creator is a manifest task of this run. Keep it: it is never scheduled and never archived while its creator's log is in the directory."""
 
     ORPHANED = "orphaned"
     """A log whose identifier is not in the current definition. Archive it."""
@@ -440,9 +440,9 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    # the runs that wrote a log for a task the definition names: a fed log is
-    # the run's when one of them wrote it too
-    runs = {
+    # the `run_id` of every log of a manifest task. A fed log with one of these
+    # was written by the same `eval()` call, so its creator is a manifest task
+    manifest_run_ids = {
         attempt.run_id
         for identifier in named
         for attempt in logs.attempts.get(identifier, ())
@@ -452,7 +452,10 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
             identifier=identifier,
             state=(
                 TaskState.FED
-                if any(a.fed and a.run_id in runs for a in logs.attempts[identifier])
+                if any(
+                    attempt.fed and attempt.run_id in manifest_run_ids
+                    for attempt in logs.attempts[identifier]
+                )
                 else TaskState.ORPHANED
             ),
             task=None,

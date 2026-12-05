@@ -287,19 +287,21 @@ class Anomaly:
         return self.state not in TERMINAL
 
 
-def outside_definition(anomaly: Anomaly, defined: Set[str]) -> list[str]:
-    """The tasks behind a window that the definition does not name — whose samples a `rerun` cannot reach.
+def tasks_not_in_manifest(anomaly: Anomaly, manifest_tasks: Set[str]) -> list[str]:
+    """The tasks an anomaly's samples are in that are not in the manifest.
 
-    Asked wherever a `rerun` is about to be recorded (`steward rule`, `propose`, a pre-authorized pattern), beside `honest`: that one says what a kind of class can carry, and this one what Steward can carry out. A re-run is Steward running a sample again in the worker it launched for the sample's task, and it launches workers only for the tasks the definition names. A sample of any other task was started by something else — a task fed through a handle takes every sample from the task feeding it — and only that can start it again to any effect. Its error is still a finding, classed as it would be anywhere; what differs is the answers left for it. A window holding one such task is refused whole, since a ruling covers the class, and a `rerun` recorded for it would wait on a re-run that never happens. Detection keeps that from costing the run's own samples their re-run: an errored sample of such a task is in a class apart from the same failure in the definition's tasks (`_tend.detect`).
+    A `rerun` must not be recorded for an anomaly that has any such task, so `steward rule`, `steward propose` and pre-authorized patterns all call this before recording one. Steward re-runs a sample through the worker it launched for the sample's task, and it only launches workers for tasks in the manifest. A fed task (one created at runtime with `enqueue_task()`) is not in the manifest: its creator sends it each sample, and only the creator can send one again. If a `rerun` were recorded for such a sample, Steward would invalidate the sample in its log and then wait for a new result that never arrives.
+
+    Detection puts the errored samples of tasks that are not in the manifest in their own class (`_tend.detect`), so refusing the `rerun` does not block a re-run of samples of manifest tasks that failed the same way.
 
     Args:
-        anomaly: The window a `rerun` would be recorded against.
-        defined: Identifiers of the tasks the definition names.
+        anomaly: The anomaly a `rerun` would be recorded against.
+        manifest_tasks: Identifiers of the tasks in the manifest.
 
     Returns:
-        The window's tasks that are not among them, in evidence order.
+        Identifiers of the anomaly's tasks that are not in the manifest, in evidence order.
     """
-    return [task for task in anomaly.evidence.tasks if task not in defined]
+    return [task for task in anomaly.evidence.tasks if task not in manifest_tasks]
 
 
 @dataclass(frozen=True)
@@ -421,5 +423,5 @@ __all__ = [
     "Ruling",
     "composed_effect",
     "honest",
-    "outside_definition",
+    "tasks_not_in_manifest",
 ]

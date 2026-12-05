@@ -89,9 +89,9 @@ def coverage(
         if task.current is None or task.current.total_samples <= 0:
             continue
         if task.task is None:
-            # a log the manifest does not name has no scan rows this run reads
-            # (`detect.scan_attempts`), so counting its samples as landed would
-            # report a gap nothing here can ever close
+            # a task that is not in the manifest gets no scan findings
+            # (`detect.scan_attempts` drops its rows), so its samples are not
+            # counted as needing a scan
             continue
         landed = task.current.total_samples
         answered = recorded.get(task.identifier, frozenset())

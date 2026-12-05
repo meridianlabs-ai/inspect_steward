@@ -160,12 +160,12 @@ def test_a_run_converges_and_then_stays_converged(
     assert len(list_eval_logs(str(workspace.logs))) == 2
 
 
-def test_a_task_fed_through_a_handle_is_kept_beside_the_task_feeding_it(
+def test_a_fed_task_is_kept_with_the_run_and_shown_on_its_own_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A task added at runtime with `enqueue_task()`, whose samples a solver sends it.
+    """A real run where one task adds a fed task with `enqueue_task()` and sends it samples.
 
-    What no synthesized log can show is that Inspect and Steward agree about such a task: that its log carries the mark and the run id observation pairs it by, and that the row its worker reports names its log the way observation does. One launch, one worker.
+    A synthesized log cannot show that Inspect and Steward agree about a fed task: that Inspect writes the dataset name and `run_id` that observation matches on, and that the worker reports the fed task's log location the way observation records it. One launch, one worker.
     """
     fake_cron(monkeypatch)
     create_workspace(tmp_path, git=False)
@@ -178,10 +178,10 @@ def test_a_task_fed_through_a_handle_is_kept_beside_the_task_feeding_it(
 
     started = launch(workspace, definition)
     assert isinstance(started, Launch), f"refused by {started}"
-    # the fed samples are held until this has been seen: both tasks running
-    # in the one worker, each read off it under its own name
+    # the fixture holds the fed samples until this is seen: both tasks running
+    # in one worker, each reported on its own row
     until(
-        "the task and the one it feeds to both be live",
+        "the creator and its fed task to both be live",
         lambda: [row.live for row in rows(turn(workspace)).values()] == [True, True],
     )
     running = turn(workspace)
@@ -189,22 +189,21 @@ def test_a_task_fed_through_a_handle_is_kept_beside_the_task_feeding_it(
     settle(workspace)
     finished = turn(workspace)
 
-    # mid-run the fed log is the run's: counted apart from the one task the
-    # definition names, and left where its worker is writing it
+    # mid-run the fed task is not counted as one of the run's tasks, and its
+    # log is left where its worker is writing it
     assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.FED}
     assert running.summary.tasks == 1
     assert rows(running)[TaskState.FED].running == 3
     assert running.archived == []
 
-    # and it stays once the worker is gone, with nothing spawned to run it
+    # the log stays after the worker exits, and no worker is spawned for it
     assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.FED}
     assert (finished.spawned, finished.archived) == ([], [])
     assert len(list_eval_logs(str(workspace.logs))) == 2
     fed = rows(finished)[TaskState.FED]
     assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
 
-    # the sample that errored is raised as any task's would be, in a class of
-    # the fed task's own
+    # the errored sample is raised like any task's, in a separate `:fed` class
     (raised,) = finished.anomalies.open
     assert raised.kind == "error"
     assert raised.class_key.endswith(":fed")

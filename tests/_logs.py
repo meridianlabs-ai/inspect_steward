@@ -94,11 +94,11 @@ class SynthTask:
     """
 
     fed: bool = False
-    """Whether the task is fed through a handle (`samples_from_handle()`).
+    """Whether the task is a fed task (its dataset is `samples_from_handle()`).
 
-    A running task added it and sends its samples, so it is never a manifest
-    row; its logs are paired with their feeder's by the `run_id` they are
-    written with.
+    A fed task is added to a running eval by its creator, which sends it its
+    samples. It is never in the manifest. Its log is matched to its creator's
+    log by the `run_id` both are written with.
     """
 
     @property
@@ -328,7 +328,7 @@ def write_log(
         samples: Sample records to embed, for readers that go below the header — anomaly classification's summaries and single-sample reads.
         error_traceback: Traceback for `error`, when a test cares what it parses to.
         scorers: Scorer names the log declares in its header, for a reader that recomputes its metrics. Defaults to the names in `scores`, or to `exact` — the one name `SynthSample` scores under — so a synthetic log declares a scorer the way a real one does; an empty sequence declares none.
-        run_id: The `eval()` that wrote the log, which is what a fed task's log shares with its feeder's.
+        run_id: The `eval()` call that wrote the log. A fed task's log has the same one as its creator's log.
 
     Returns:
         Path the log was written to.

@@ -27,7 +27,7 @@ from .anomalies import (
     persist_windows,
     precedent_lines,
     refuse_dishonest,
-    refuse_outside_definition,
+    refuse_rerun_not_in_manifest,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
@@ -175,11 +175,11 @@ def _refused(
 ) -> None:
     """What may not even be proposed.
 
-    The same disposition matrix `rule` applies, and the same refusal of a `rerun` for samples in a task the definition does not name — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
+    The same disposition matrix `rule` applies, and the same refusal of a `rerun` for samples in a task that is not in the manifest — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
     """
     refuse_dishonest(targets, decided)
     if decided is Disposition.RERUN:
-        refuse_outside_definition(anomalies, progress, targets)
+        refuse_rerun_not_in_manifest(anomalies, progress, targets)
         flagged = sorted(
             {
                 anomaly.class_key

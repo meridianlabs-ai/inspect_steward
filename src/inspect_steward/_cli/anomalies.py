@@ -20,7 +20,7 @@ from .._anomaly.model import (
     Disposition,
     Ruling,
     honest,
-    outside_definition,
+    tasks_not_in_manifest,
 )
 from .._evalset.classify import kind_of, matching_keys
 from .._tend.items import finding_label, precedent_line
@@ -63,30 +63,37 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     )
 
 
-def refuse_outside_definition(
+def refuse_rerun_not_in_manifest(
     anomalies: Anomalies, progress: Progress, targets: list[str]
 ) -> None:
-    """Refuse a `rerun` of samples in a task the definition does not name.
+    """Refuse a `rerun` of a class that has samples in a task that is not in the manifest.
 
-    The other half of what `refuse_dishonest` asks of a `rerun`, and asked of the window rather than of its kind (`_anomaly.model.outside_definition`): the errors are an ordinary class, and the task they are in is what takes this one answer away.
+    Steward cannot re-run such samples (`_anomaly.model.tasks_not_in_manifest`). `refuse_dishonest` checks a disposition against the kind of the class; this checks a `rerun` against the tasks the samples of the class are in.
+
+    Args:
+        anomalies: The run's anomalies.
+        progress: The run's task rows, which say which tasks are in the manifest.
+        targets: The class keys a `rerun` is about to be recorded for.
 
     Raises:
-        click.ClickException: Naming the class and the tasks Steward cannot re-run.
+        click.ClickException: Naming the first such class and its tasks that are not in the manifest.
     """
-    # a row with no name is a log the definition does not name (`progress._row`)
-    defined = {row.identifier for row in progress.rows if row.name is not None}
-    named = display_keys(progress)
+    # `TaskProgress.name` is `None` exactly when the task is not in the manifest
+    manifest_tasks = {row.identifier for row in progress.rows if row.name is not None}
+    display = display_keys(progress)
     for anomaly in anomalies.open:
         if anomaly.class_key not in targets:
             continue
-        outside = outside_definition(anomaly, defined)
-        if outside:
-            tasks = ", ".join(named.get(task, task) for task in outside)
+        missing = tasks_not_in_manifest(anomaly, manifest_tasks)
+        if missing:
+            tasks = ", ".join(display.get(task, task) for task in missing)
             raise click.ClickException(
-                f"rerun re-runs samples of a task the definition names, and "
-                f"{anomaly.class_key} has samples in {tasks}, which it does not "
-                f"— only what sent those samples can send them again — exclude, "
-                f"zero, score, and dismiss are the answers that fit"
+                f"rerun is refused for {anomaly.class_key}: it has samples in "
+                f"{tasks}, and Steward can only re-run samples of a task in "
+                f"the run's definition — a task created while the run was "
+                f"running gets its samples from the task that created it, and "
+                f"only that task can send them again — exclude, zero, score, "
+                f"and dismiss are the answers that fit"
             )
 
 

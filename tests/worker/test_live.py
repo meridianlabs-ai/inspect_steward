@@ -647,26 +647,26 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
         pytest.param({}, {"task-1": 4096}, id="neither_log_read_yet"),
     ],
 )
-def test_a_task_a_worker_feeds_is_a_row_of_its_own(
+def test_a_fed_task_is_reported_on_its_own_row(
     sockets: Path, locations: dict[str, str], named: dict[str, int]
 ) -> None:
-    """A worker given one task reports a second row for a task that one feeds through a handle, and it is not the worker's task.
+    """A worker given one task reports a second row for a fed task that task created, and that row is not taken for the worker's own task.
 
-    The worker's own row still needs no correlation: where no log names it, it is the row nothing else named.
+    The worker's own task still needs no matching log: if no row's log matches it, it is the first row that matched nothing.
     """
     with worker(sockets / "w.sock", PACKED) as target:
-        feeder = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
-        fleet = read_fleet([feeder], locations)
+        creator = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
+        fleet = read_fleet([creator], locations)
 
     assert {
         identifier: task.total_tokens for identifier, task in fleet.tasks.items()
     } == named
 
 
-def test_a_fed_task_with_no_log_yet_is_not_taken_for_its_feeder(sockets: Path) -> None:
+def test_a_fed_task_with_no_log_yet_is_not_taken_for_its_creator(sockets: Path) -> None:
     """A fed task is listed from the moment it is added and writes no log until its first sample arrives.
 
-    Listed first here, which is where a row with no start time of its own can sort: the worker's task is the one that is writing a log.
+    The fed task's row is listed first here, which can happen because it has no start time yet. The row that is writing a log is still the one taken for the worker's own task.
     """
     queued = {**TASK, "eval_id": "E2", "task_id": "T2", "log_location": ""}
     rows = [{**queued, "total_tokens": 0}, {**TASK, "log_location": "logs/one.eval"}]

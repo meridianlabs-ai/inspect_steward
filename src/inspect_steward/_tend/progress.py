@@ -404,7 +404,7 @@ def _queued(
 
     **Derived where no worker is answering, rather than left at zero.** A worker reports its own queue and is the better source while there is one, but most of a sweep is not running at any moment — and a table where the queue column appears only for the tasks that happen to have a live worker is a column that comes and goes between one post and the next. What a reader wants from it is the same either way: how much of this is still to come.
 
-    A task nothing will run has no queue. That is a finished task, and a log with no manifest row asking for it: an orphan, or a task fed through a handle.
+    A task nothing will run has no queue. That is a finished task, or a task that is not in the manifest (an orphan or a fed task).
     """
     if live is not None:
         return live.samples.queued

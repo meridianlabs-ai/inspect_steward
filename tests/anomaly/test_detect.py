@@ -528,30 +528,30 @@ class TestScanAttempts:
 
 
 class TestFed:
-    """A task fed through a handle: its errored samples are classed, and nothing else about it is."""
+    """A fed task: its errored samples are classed, and nothing else about its log is reported."""
 
-    FEEDER = SynthTask("search", samples=1)
+    CREATOR = SynthTask("search", samples=1)
     FED = SynthTask("rollouts", fed=True)
 
-    def test_an_errored_fed_sample_is_classed_apart_from_the_run_s_own(
+    def test_an_errored_fed_sample_gets_a_separate_class_from_a_manifest_task_s(
         self, tmp_path: Path
     ) -> None:
-        """The same failure in a sample the definition asks for and in one a task sent is two classes: only the first can be re-run, and a ruling covers a whole class."""
+        """The same failure in a sample of a manifest task and in a sample of a fed task is two classes: only the first can be re-run, and a ruling applies to a whole class."""
         samples = [
             SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
             SynthSample(2, score=1.0),
         ]
-        write_log(tmp_path, self.FEEDER, run_id="run-1", samples=samples[:1], total=1)
+        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=samples[:1], total=1)
         write_log(tmp_path, self.FED, run_id="run-1", samples=samples, total=2)
 
-        detection = run(tmp_path, [self.FEEDER])
+        detection = run(tmp_path, [self.CREATOR])
 
         assert {
             batch.class_key: {(one.task, one.sample_id) for one in batch.instances}
             for batch in detection.batches
         } == {
             "error:evals.scorer.ScorerError@evals/scorer.py:score": {
-                (self.FEEDER.identifier, "1"),
+                (self.CREATOR.identifier, "1"),
             },
             "error:evals.scorer.ScorerError@evals/scorer.py:score:fed": {
                 (self.FED.identifier, "1"),
@@ -559,9 +559,11 @@ class TestFed:
         }
         assert {batch.kind for batch in detection.batches} == {"error"}
 
-    def test_how_a_fed_task_ended_is_its_feeder_s_to_say(self, tmp_path: Path) -> None:
-        """Its own failure and its worker's death are already in the log of the task that fed it."""
-        write_log(tmp_path, self.FEEDER, run_id="run-1")
+    def test_a_task_level_failure_of_a_fed_task_is_not_reported(
+        self, tmp_path: Path
+    ) -> None:
+        """A fed log that ended in an error, and one whose worker is gone, open no class: a fed task is started and stopped by its creator, and Steward cannot relaunch it."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
         write_log(
             tmp_path,
             self.FED,
@@ -576,27 +578,29 @@ class TestFed:
             status="started",
         )
 
-        assert census(tmp_path, [self.FEEDER]) == []
+        assert census(tmp_path, [self.CREATOR]) == []
 
     def test_a_scan_row_on_a_fed_log_is_dropped(self, tmp_path: Path) -> None:
-        write_log(tmp_path, self.FEEDER, run_id="run-1")
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
         fed = write_log(tmp_path, self.FED, run_id="run-1")
 
         logs = observe_logs(tmp_path)
         attempts = scan_attempts(
-            observe_tasks(synth_manifest([self.FEEDER]), logs), logs
+            observe_tasks(synth_manifest([self.CREATOR]), logs), logs
         )
 
         assert log_key(str(fed)) not in attempts
         assert len(attempts) == 1
 
-    def test_a_fed_log_s_samples_are_not_owed_a_scan(self, tmp_path: Path) -> None:
-        """Their rows are dropped, so counting them as landed would report a gap that never closes."""
-        write_log(tmp_path, self.FEEDER, run_id="run-1")
+    def test_scan_coverage_does_not_count_a_fed_log_s_samples(
+        self, tmp_path: Path
+    ) -> None:
+        """Scan rows on a fed log are dropped, so counting its samples as needing a scan would report a gap that never closes."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
         write_log(tmp_path, self.FED, run_id="run-1")
 
-        observed = observe_tasks(synth_manifest([self.FEEDER]), observe_logs(tmp_path))
+        observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
         covered = coverage(observed, {}, reused={}, scanning=True)
 
-        assert list(covered.by_task) == [self.FEEDER.identifier]
-        assert covered.landed == self.FEEDER.required_samples
+        assert list(covered.by_task) == [self.CREATOR.identifier]
+        assert covered.landed == self.CREATOR.required_samples

@@ -541,14 +541,15 @@ def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
 @pytest.mark.parametrize(
     ("action", "granted"),
     [
-        # nothing Steward launches runs a sample of a task the definition does
-        # not name, so the grant would wait on a re-run that never happens --
-        # and one such task in the class is enough, since a ruling covers it all
+        # Steward cannot re-run a sample of a task that is not in the manifest,
+        # so a recorded rerun would wait for a result that never arrives. One
+        # such task is enough to decline, because a ruling applies to the
+        # whole class
         ("rerun", False),
         ("exclude", True),
     ],
 )
-def test_a_standing_grant_never_reruns_a_task_the_definition_does_not_name(
+def test_a_standing_grant_never_reruns_a_task_that_is_not_in_the_manifest(
     action: str, granted: bool
 ) -> None:
     pending, notes = policy_rulings(

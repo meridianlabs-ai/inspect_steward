@@ -207,9 +207,10 @@ class TestOnlyWhatTheSignatureCovers:
         ]
 
     def test_a_fed_log_is_signed_over_and_not_published(self, tmp_path: Path) -> None:
-        # the samples a task sent through a handle are how its result was
-        # produced, so their log stays beside it under the signature; the store
-        # holds results, found by an identifier no other run could ask for
+        # a fed log records how its creator's result was produced, so it stays
+        # in the log directory and the signature covers it. It is not
+        # published: the store holds results looked up by task identifier, and
+        # a fed task's identifier is unique to the eval that ran it
         create_workspace(tmp_path, git=False)
         workspace, _ = prepared(tmp_path, [TASK])
         result_log = write_log(workspace.logs, TASK, run_id="r1")

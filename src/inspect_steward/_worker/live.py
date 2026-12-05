@@ -464,24 +464,24 @@ async def _read(
 def _identify(
     rows: list[dict[str, object]], target: LiveTarget, locations: Mapping[str, str]
 ) -> list[str | None]:
-    """Which task each of a worker's rows is, or `None` for a row nothing can name.
+    """The task identifier for each of a worker's rows, or `None` for a row that cannot be matched.
 
-    The log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold. That names the worker's own tasks, and a task one of them feeds through a handle, which the worker reports as a row beside its own.
+    A row is matched by the log it is writing, because the log location is the only field that both the control channel and Steward's own observation have. This matches the worker's own tasks, and also a fed task that one of them created, which the worker reports as a separate row.
 
-    A worker given one task needs no correlation for it and gets none, which keeps the default width free of a lookup that can fail: where no row's log names that task, it is the first row nothing else named. A row that is writing a log goes before one that is not, because a task that feeds another is running by the time it adds it, while the task it added is listed from that moment and has no log until its first sample arrives — and its row must not be taken for the worker's own.
+    A worker that was given one task may report it before its log is in the observation. If no row matched that task, the first unmatched row is taken to be it, which keeps the default width free of a lookup that can fail. A row that has a log location is preferred: a creator is already running, and so has a log, by the time it adds a fed task, while the fed task is listed from that moment and has no log until its first sample arrives. This keeps the fed task's row from being taken for the worker's own task.
     """
-    named: list[str | None] = []
+    identifiers: list[str | None] = []
     for row in rows:
         location = _text(row.get("log_location"))
-        named.append(locations.get(location) if location else None)
-    if (only := target.only) is not None and only not in named:
-        spare = sorted(
-            (n for n, identifier in enumerate(named) if identifier is None),
+        identifiers.append(locations.get(location) if location else None)
+    if (only := target.only) is not None and only not in identifiers:
+        unmatched = sorted(
+            (n for n, identifier in enumerate(identifiers) if identifier is None),
             key=lambda n: not _text(rows[n].get("log_location")),
         )
-        if spare:
-            named[spare[0]] = only
-    return named
+        if unmatched:
+            identifiers[unmatched[0]] = only
+    return identifiers
 
 
 async def _get(client: httpx.AsyncClient, path: str) -> object:

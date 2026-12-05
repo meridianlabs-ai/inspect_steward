@@ -1189,13 +1189,13 @@ def test_an_orphan_with_a_live_worker_is_left_entirely_alone(tmp_path: Path) -> 
 
 
 FED = SynthTask("rollouts", fed=True)
-"""A task fed through a handle by a task of the run, which no manifest names."""
+"""A fed task whose creator is a manifest task."""
 
 
 def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
-    """It is the run's log and not the definition's task: it stays where its feeder's log is, and nothing schedules it.
+    """A fed log stays in the log directory beside its creator's log, and no worker is launched for it.
 
-    Whatever state it ended in. The task that fed it is the only thing that can send its samples, so an errored or unfinished fed log is not work for a worker.
+    This holds whatever state the fed log ended in. Only its creator can send it samples, so an errored or unfinished fed log is not work for a worker.
     """
     manifest = synth_manifest([TASK])
     write_log(tmp_path, TASK, run_id="run-1")
@@ -1211,8 +1211,10 @@ def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
     assert result.summary.states["fed"] == 1
 
 
-def test_a_fed_log_leaves_with_the_task_that_fed_it(tmp_path: Path) -> None:
-    """Once the definition drops the task that fed it, a fed log is an orphan like that task's own."""
+def test_a_fed_log_is_an_orphan_once_its_creator_leaves_the_manifest(
+    tmp_path: Path,
+) -> None:
+    """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log."""
     removed = SynthTask("removed")
     manifest = synth_manifest([TASK])
     write_log(tmp_path, removed, run_id="run-1")

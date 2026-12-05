@@ -1,4 +1,4 @@
-"""A task that feeds another its samples through a handle, one of which errors.
+"""A task that adds a fed task and sends it three samples through its handle, one of which errors.
 
 The fed samples wait for a `release` file beside this one, so a test can read the run while both tasks are running.
 """
@@ -32,13 +32,13 @@ def rollouts() -> Task:
 
 
 @solver
-def feed() -> Solver:
+def send_rollouts() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         [handle] = enqueue_task(rollouts())
-        async with handle as fed, anyio.create_task_group() as tg:
+        async with handle as sender, anyio.create_task_group() as tg:
             for fails in (False, False, True):
                 tg.start_soon(
-                    fed.enqueue_sample,
+                    sender.enqueue_sample,
                     Sample(input="seed", metadata={"fails": fails}),
                 )
         return state
@@ -50,7 +50,7 @@ def feed() -> Solver:
 def search() -> Task:
     return Task(
         dataset=[Sample(input="1+1", target="2")],
-        solver=[feed(), generate()],
+        solver=[send_rollouts(), generate()],
         scorer=exact(),
     )
 

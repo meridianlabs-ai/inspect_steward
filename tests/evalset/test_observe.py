@@ -179,38 +179,40 @@ def test_an_orphan_keeps_its_attempts(tmp_path: Path) -> None:
 
 
 FED = SynthTask("rollouts", fed=True)
-"""A task fed through a handle: no manifest names it, and the task that added it sends its samples."""
+"""A fed task: it is not in the manifest, and its creator sends it its samples."""
 
 
 @pytest.mark.parametrize(
-    ("feeder", "feeder_run", "fed", "expected"),
+    ("creator", "creator_run", "fed", "expected"),
     [
-        pytest.param(TASK, "run-1", FED, TaskState.FED, id="fed_by_a_task"),
+        pytest.param(TASK, "run-1", FED, TaskState.FED, id="creator_in_the_manifest"),
         pytest.param(
             TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, id="not_fed"
         ),
-        pytest.param(TASK, "run-2", FED, TaskState.ORPHANED, id="its_run_left_no_log"),
+        pytest.param(
+            TASK, "run-2", FED, TaskState.ORPHANED, id="no_manifest_log_with_its_run_id"
+        ),
         pytest.param(
             SynthTask("removed"),
             "run-1",
             FED,
             TaskState.ORPHANED,
-            id="its_feeder_left_the_definition",
+            id="creator_not_in_the_manifest",
         ),
     ],
 )
-def test_a_fed_log_is_the_run_s_while_a_task_of_its_run_is_in_the_definition(
+def test_a_fed_log_is_fed_only_while_its_creator_is_in_the_manifest(
     tmp_path: Path,
-    feeder: SynthTask,
-    feeder_run: str,
+    creator: SynthTask,
+    creator_run: str,
     fed: SynthTask,
     expected: TaskState,
 ) -> None:
-    """A fed task's log names no task of the definition, so the `run_id` it shares with its feeder's log is what pairs it.
+    """A fed task's log matches no manifest task, so it is matched to its creator's log by the `run_id` they share.
 
-    Only the mark inspect gives a fed log counts: a task added during a run with a dataset of its own shares the run just the same and is still an orphan.
+    The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
     """
-    write_log(tmp_path, feeder, run_id=feeder_run)
+    write_log(tmp_path, creator, run_id=creator_run)
     write_log(tmp_path, fed, run_id="run-1")
 
     observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
@@ -220,8 +222,8 @@ def test_a_fed_log_is_the_run_s_while_a_task_of_its_run_is_in_the_definition(
     assert added.task is None and added.required_samples is None
 
 
-def test_a_fed_log_stays_with_the_attempt_that_fed_it(tmp_path: Path) -> None:
-    """A task killed and resumed is a new run, and each attempt keeps the tasks it fed for as long as it is kept."""
+def test_each_attempt_of_the_creator_keeps_its_own_fed_logs(tmp_path: Path) -> None:
+    """A task killed and resumed gets a new `run_id`, and the fed logs of each attempt stay `FED` for as long as that attempt's log is in the directory."""
     write_log(tmp_path, TASK, status="error", error="killed", run_id="run-1")
     write_log(tmp_path, FED, status="error", error="killed", run_id="run-1")
     write_log(tmp_path, TASK, created=LATER, run_id="run-2")

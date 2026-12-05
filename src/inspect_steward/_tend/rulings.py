@@ -35,7 +35,7 @@ from .._anomaly.model import (
     Ruling,
     composed_effect,
     honest,
-    outside_definition,
+    tasks_not_in_manifest,
 )
 from .._evalset.classify import OPERATOR_LIMIT, task_error_class
 from .._evalset.instances import Instance, InstanceBatch, in_results
@@ -142,14 +142,14 @@ def affected_refs(
 def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
-    defined: Set[str],
+    manifest_tasks: Set[str],
     affected: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of samples in a task that is not among `defined`, the tasks the definition names, which an operator could not type either (`outside_definition`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of a class with samples in a task that is not in `manifest_tasks` (the identifiers of the tasks in the manifest), because Steward cannot re-run those samples (`tasks_not_in_manifest`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -186,13 +186,13 @@ def policy_rulings(
             )
             continue
         if decided is Disposition.RERUN:
-            outside = outside_definition(anomaly, defined)
-            if outside:
+            missing = tasks_not_in_manifest(anomaly, manifest_tasks)
+            if missing:
                 notes.append(
                     f"preauthorized pattern '{pattern}' grants rerun, and {key} "
-                    f"has samples in {', '.join(outside)}, which the definition "
-                    f"does not name — only what sent those samples can send "
-                    f"them again (skipped)"
+                    f"has samples in tasks that are not in the run's definition "
+                    f"({', '.join(missing)}), which Steward cannot re-run "
+                    f"(skipped)"
                 )
                 continue
             if anomaly.substrate:
