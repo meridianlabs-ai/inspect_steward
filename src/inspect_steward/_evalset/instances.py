@@ -311,10 +311,7 @@ def _running(attempt: LogAttempt, cache: ClassedCache) -> list[Instance]:
 
 
 def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]:
-    """One summary's instance, if it is one, and whether the classification is whole.
-
-    A sample of a fed task classes on its error alone, as the same key under the kind `fed`, whose answers are different (`_anomaly.model.honest`). One an operator ended is not an instance: that class asks what the residue left in the results is worth, and a fed sample's row is in nobody's results.
-    """
+    """One summary's instance, if it is one, and whether the classification is whole."""
     error = summary.error
     if isinstance(error, str) and error:
         if cancelled(error):
@@ -325,17 +322,13 @@ def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]
             _instance(
                 attempt,
                 summary,
-                class_key=(
-                    "fed:" + error_class(message, traceback).removeprefix("error:")
-                    if attempt.fed
-                    else error_class(message, traceback)
-                ),
+                class_key=error_class(message, traceback),
                 message=message,
                 flagged=substrate(parsed, message),
             ),
             whole,
         )
-    if summary.limit == "operator" and not attempt.fed:
+    if summary.limit == "operator":
         reason = summary.limit_reason if isinstance(summary.limit_reason, str) else ""
         return (
             _instance(

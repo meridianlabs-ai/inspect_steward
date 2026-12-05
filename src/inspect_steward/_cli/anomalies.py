@@ -34,7 +34,7 @@ DOCTRINE = (
 def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     """The disposition-kind pairings refused rather than recorded.
 
-    The matrix itself is `_anomaly.model.honest` — shared with the tend's policy rulings, so a pattern cannot grant what an operator could not type. Three rows. `accept` on an `error:` class would leave errored samples in the data with a caveat saying so — silent exclusion wearing a decision's clothes, precisely what the four answers exist to prevent. The three sample marks (`exclude`, `zero`, `score`) mean nothing where the residue is not a sample's data: a `task:` or `score:` class has no sample population to mark at all, and a `scanerror:` class has one and still nothing to mark, since what it left behind is a missing verdict rather than a wrong row. And `rerun` on a `scanerror:` class names an act nothing can carry out — the eval is fine and only the reading of it failed, so there are no samples to requeue. A `fed:` class is refused the marks and `rerun` both, and told why in its own words: its samples were sent through a handle by another task, which is the only thing that can send one again, and they are not rows of the run's results.
+    The matrix itself is `_anomaly.model.honest` — shared with the tend's policy rulings, so a pattern cannot grant what an operator could not type. Three rows. `accept` on an `error:` class would leave errored samples in the data with a caveat saying so — silent exclusion wearing a decision's clothes, precisely what the four answers exist to prevent. The three sample marks (`exclude`, `zero`, `score`) mean nothing where the residue is not a sample's data: a `task:` or `score:` class has no sample population to mark at all, and a `scanerror:` class has one and still nothing to mark, since what it left behind is a missing verdict rather than a wrong row. And `rerun` on a `scanerror:` class names an act nothing can carry out — the eval is fine and only the reading of it failed, so there are no samples to requeue.
 
     Raises:
         click.ClickException: Naming each refused class and its kind.
@@ -47,23 +47,16 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
             f"accept is refused for {', '.join(refused)} — {DOCTRINE}"
         )
     kinds = ", ".join(f"{key} ({kind_of(key)} class)" for key in dict.fromkeys(refused))
-    fed = any(kind_of(key) == "fed" for key in refused)
     if decided is Disposition.RERUN:
         raise click.ClickException(
-            f"rerun re-runs a task's own samples, and the samples behind {kinds} "
-            f"were sent through a handle by another task — only that task can "
-            f"send one again — accept (with --effect) and dismiss are the "
-            f"answers that fit"
-            if fed
-            else f"rerun re-runs samples, and the samples behind {kinds} are fine — "
+            f"rerun re-runs samples, and the samples behind {kinds} are fine — "
             f"only the scan of them failed, and Steward has no verb that "
             f"re-scans — accept (with --effect) and dismiss are the answers "
             f"that fit"
         )
     raise click.ClickException(
         f"{decided.value} marks a sample's data, and there is nothing to mark "
-        f"behind {kinds} — "
-        f"{'accept (with --effect)' if fed else 'rerun, accept (with --effect),'} "
+        f"behind {kinds} — rerun, accept (with --effect), "
         f"and dismiss are the answers that fit"
     )
 

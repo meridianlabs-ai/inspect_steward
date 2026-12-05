@@ -268,7 +268,7 @@ def _segment(value: str) -> str:
 
 
 def kind_of(class_key: str) -> str:
-    """A class key's kind — its first segment: `error`, `fed`, `limit`, `task`, `score`, `scan`, or `scanerror`."""
+    """A class key's kind — its first segment: `error`, `limit`, `task`, `score`, `scan`, or `scanerror`."""
     return class_key.partition(":")[0]
 
 

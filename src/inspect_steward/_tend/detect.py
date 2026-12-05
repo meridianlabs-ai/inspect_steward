@@ -2,10 +2,9 @@
 
 This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) diffs what this module returns against the journal, so `detect()` recomputes **everything observable** every turn, idempotently, and never writes. A `status` runs it and journals nothing; losing the cache re-derives the same census.
 
-Seven signatures, each read at the cheapest tier that can answer it:
+Six signatures, each read at the cheapest tier that can answer it:
 
 - `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
-- `fed:{type}@{frame}` — an errored sample of a task fed through a handle, from the same reads. The one signature such a task's log contributes: its own failure, its worker's death and what a scanner flags in it are the business of the task that fed it, whose log says what became of the run.
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -158,7 +157,7 @@ def _tracked(
     Args:
         observed: The manifest read against the directory, which says what each identifier is.
         logs: The directory.
-        fed: Whether the tasks fed through a handle stay in. They do for the samples that errored in them. They do not for how a task ended or what a scanner flagged: a fed task ends when the task feeding it does, and its samples are not rows of the run's results.
+        fed: Whether the tasks fed through a handle stay in. They do for the samples that errored in them, which class as any task's do. They do not for how a task ended or what a scanner flagged: a fed task ends when the task feeding it does, so nothing would ever bring its own failure home, and its samples are not rows of the run's results.
     """
     dropped = {
         task.identifier

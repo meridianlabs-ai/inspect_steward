@@ -184,7 +184,7 @@ What a tend cannot decide becomes an item in the queue. Every item has a kind, a
 
 ### Anomalies
 
-Failures that mean the same thing share a class: an exception at a raising frame (`error:TimeoutError@openai/_client.py:post`), a task that died a particular way (`task:no-log-exit:...`), a sample that errored in a task another task feeds through a handle (`fed:ValueError@evals/search.py:solve`), samples an operator killed (`limit:operator`), a task whose every score is zero (`score:zero:...`), samples a scanner flagged (`scan:SCANNER:LABEL:TASK:HASH`), a scanner that failed (`scanerror:SCANNER`).
+Failures that mean the same thing share a class: an exception at a raising frame (`error:TimeoutError@openai/_client.py:post`), a task that died a particular way (`task:no-log-exit:...`), samples an operator killed (`limit:operator`), a task whose every score is zero (`score:zero:...`), samples a scanner flagged (`scan:SCANNER:LABEL:TASK:HASH`), a scanner that failed (`scanerror:SCANNER`).
 
 Your verbs, in order:
 
@@ -203,7 +203,7 @@ Two classes are quiet on purpose. A `task:` window heals itself when the respawn
 
 A solver can add a task while it runs (`enqueue_task()`) and send it samples through the handle it gets back (`samples_from_handle()`). The log of such a task is not in the definition. It is the run's for as long as the task that added it is: it stays in the log directory, it has its own row in the table (`↳`), and it is not counted as a task of the run.
 
-A sample of it that errored opens a `fed:` class. The solver that sent the sample already has the error and has carried on with it, so what the class asks is whether those failures change what the run reports. Read the task that sent them, then propose `accept` with the effect, or `dismiss`. `rerun` and the sample marks are refused: only the sending task can send a sample again, and a fed sample is not a row of the run's results. Nothing else about a fed task is raised: how it ended is in the log of the task that fed it, and a scanner's findings on its samples are not read.
+A sample of it that errored is classed like any other, and its row says which task it is in. The solver that sent the sample already has the error and has carried on with it, so read the task that sent it to see what the failures cost. Such a sample cannot be run again: only the task that sent it can send it again, so a `rerun` never lands for it. Answer `score` where the failures leave the results standing, or `dismiss`. Where a class also holds samples of the run's own tasks, `rerun` those first and rule `score` for what is left.
 
 ### Scan windows
 
@@ -253,7 +253,7 @@ A smoke that fails twice is a stop. Notify it explicitly: nothing posts before t
 
 | disposition | it says | honest for |
 |---|---|---|
-| `rerun` | run these samples again | anything but `scanerror:` and `fed:` |
+| `rerun` | run these samples again | anything but `scanerror:` |
 | `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:` |
 | `zero` | score these samples as the task's scorer scores an empty attempt: Steward runs the scorer for them | `error:`, `limit:`, `scan:` |
 | `score` | score these samples as recorded | `error:`, `limit:`, `scan:` |

@@ -203,8 +203,8 @@ def test_a_task_fed_through_a_handle_is_kept_beside_the_task_feeding_it(
     fed = rows(finished)[TaskState.FED]
     assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
 
-    # the sample that errored is raised, as the kind only its sender can re-run
-    assert [one.kind for one in finished.anomalies.open] == ["fed"]
+    # the sample that errored is raised, as any task's would be
+    assert [one.kind for one in finished.anomalies.open] == ["error"]
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

@@ -351,48 +351,6 @@ class TestRule:
         assert code == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == [disposition]
 
-    FED = "fed:ValueError@evals/rollouts.py:solve"
-
-    @pytest.mark.parametrize(
-        ("disposition", "refused"),
-        [
-            # the task that sent the sample is the only thing that can send it
-            # again, and its row is not one of the run's results
-            ("rerun", "only that task can send one again"),
-            ("exclude", "accept (with --effect) and dismiss are the answers"),
-            ("zero", "accept (with --effect) and dismiss are the answers"),
-            ("score", "accept (with --effect) and dismiss are the answers"),
-            ("accept", None),
-            ("dismiss", None),
-        ],
-    )
-    def test_the_answers_to_an_errored_fed_sample_are_accept_and_dismiss(
-        self, disposition: str, refused: str | None, workspace: Workspace
-    ) -> None:
-        opened(workspace, self.FED, count=2, kind="fed")
-
-        code, output = run(
-            "rule",
-            self.FED,
-            "--disposition",
-            disposition,
-            "--reason",
-            "the search went on without these two",
-            "--by",
-            "kaia",
-            *(["--effect", "2 rollouts missing"] if disposition == "accept" else []),
-        )
-
-        if refused is None:
-            assert code == 0
-            assert [entry["disposition"] for entry in rulings(workspace)] == [
-                disposition
-            ]
-        else:
-            assert code != 0
-            assert refused in output
-            assert rulings(workspace) == []
-
     def test_duplicate_arguments_land_one_ruling(self, workspace: Workspace) -> None:
         # two prefixes naming the same class are one decision, not a ruling
         # immediately superseded by its own copy
