@@ -367,17 +367,14 @@ class TestRule:
     def test_a_sample_of_a_task_the_definition_does_not_name_cannot_be_re_run(
         self, verb: str, disposition: str, refused: bool, workspace: Workspace
     ) -> None:
-        # one class over a sample of the run's own task and a sample of a task
-        # it fed through a handle: a ruling covers the class, so it is refused
-        # whole
         rollouts = SynthTask("rollouts", fed=True)
         write_log(workspace.logs, rollouts)
-        spread = "error:ValueError@evals/shared.py:call"
-        opened(workspace, spread, count=2, tasks=[DONE.identifier, rollouts.identifier])
+        sent = "error:ValueError@evals/rollouts.py:solve:fed"
+        opened(workspace, sent, count=2, tasks=[rollouts.identifier])
 
         code, output = run(
             verb,
-            spread,
+            sent,
             *(
                 ["--disposition", disposition, "--by", "kaia"]
                 if verb == "rule"

@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
+- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). A sample in a task the definition does not name is classed apart, with the task's state closing the key (`error:{type}@{frame}:fed`), because it cannot be re-run and a ruling covers a whole class (`_apart`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -14,7 +14,8 @@ Six signatures, each read at the cheapest tier that can answer it:
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 """
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .._anomaly.fold import TaskHealth
@@ -95,7 +96,7 @@ def detect(
         tracked, errored_running=_errored_running(tracked, fleet), cache=cache
     )
 
-    instances = list(classed.instances)
+    instances = _apart(classed.instances, observed)
     context = _memory_context(memory_before)
     instances.extend(
         _task_failures(_tracked(observed, logs, fed=False), inflight, context)
@@ -107,6 +108,26 @@ def detect(
     instances.extend(findings or [])
 
     return Detection(batches=_batched(instances), unreadable=classed.unreadable)
+
+
+def _apart(instances: Sequence[Instance], observed: ObservedTasks) -> list[Instance]:
+    """Class the errored samples of a task the definition does not name apart from the run's own.
+
+    A class is what a ruling covers, and the two populations are not owed the same answers: a sample of the run's own task can be re-run, and one of these cannot (`_anomaly.model.outside_definition`). One class over both would be refused the re-run whole, the run's own sample with it. So the key of such a sample's class ends in its task's state, `error:{type}@{frame}:fed`, and the same failure in the run's own tasks keeps the key it has in every run. The error is classed as it is anywhere, and its kind and its other answers are unchanged.
+
+    `limit:operator` stays the one run-wide class it is by design: an operator's kill is ruled at adjudication, where a re-run is not the question.
+    """
+    outside = {
+        task.identifier: task.state.value
+        for task in observed.tasks
+        if task.task is None
+    }
+    return [
+        replace(instance, class_key=f"{instance.class_key}:{outside[instance.task]}")
+        if instance.kind == "error" and instance.task in outside
+        else instance
+        for instance in instances
+    ]
 
 
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:

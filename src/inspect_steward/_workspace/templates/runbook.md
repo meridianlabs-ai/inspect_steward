@@ -203,7 +203,7 @@ Two classes are quiet on purpose. A `task:` window heals itself when the respawn
 
 A solver can add a task while it runs (`enqueue_task()`) and send it samples through the handle it gets back (`samples_from_handle()`). The log of such a task is not in the definition. It is the run's for as long as the task that added it is: it stays in the log directory, it has its own row in the table (`↳`), and it is not counted as a task of the run.
 
-A sample of it that errored is classed like any other, and its row says which task it is in. The solver that sent the sample already has the error and has carried on with it, so read the task that sent it to see what the failures cost. `rerun` is refused for a class with such a sample in it, as it is for any task the definition does not name: Steward re-runs a sample in the worker it launched for the sample's task, and only the task that sent this one can send it again. Every other answer to an errored sample is open.
+A sample of it that errored is classed like any other, in a class of the fed tasks' own: its key ends in `:fed`, and the same failure in a task of the run is a separate class. The solver that sent the sample already has the error and has carried on with it, so read the task that sent it to see what the failures cost. `rerun` is refused for that class, as it is for any task the definition does not name: Steward re-runs a sample in the worker it launched for the sample's task, and only the task that sent this one can send it again. Every other answer to an errored sample is open, and the run's own samples that failed the same way can still be re-run under their own class.
 
 ### Scan windows
 

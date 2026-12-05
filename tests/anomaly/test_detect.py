@@ -533,10 +533,10 @@ class TestFed:
     FEEDER = SynthTask("search", samples=1)
     FED = SynthTask("rollouts", fed=True)
 
-    def test_an_errored_fed_sample_is_classed_like_any_other(
+    def test_an_errored_fed_sample_is_classed_apart_from_the_run_s_own(
         self, tmp_path: Path
     ) -> None:
-        """The same failure in a sample the definition asks for and in one a task sent is one class, raised once."""
+        """The same failure in a sample the definition asks for and in one a task sent is two classes: only the first can be re-run, and a ruling covers a whole class."""
         samples = [
             SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
             SynthSample(2, score=1.0),
@@ -552,9 +552,12 @@ class TestFed:
         } == {
             "error:evals.scorer.ScorerError@evals/scorer.py:score": {
                 (self.FEEDER.identifier, "1"),
+            },
+            "error:evals.scorer.ScorerError@evals/scorer.py:score:fed": {
                 (self.FED.identifier, "1"),
             },
         }
+        assert {batch.kind for batch in detection.batches} == {"error"}
 
     def test_how_a_fed_task_ended_is_its_feeder_s_to_say(self, tmp_path: Path) -> None:
         """Its own failure and its worker's death are already in the log of the task that fed it."""
