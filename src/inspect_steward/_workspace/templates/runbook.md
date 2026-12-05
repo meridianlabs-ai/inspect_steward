@@ -199,11 +199,13 @@ Your verbs, in order:
 
 Two classes are quiet on purpose. A `task:` window heals itself when the respawn brings the task home; if it does not, `stalled` is the real question. A `limit:operator` window raises no item and waits for the signoff conversation — an operator's own kill, a **tool-call approval guard's** termination (`limit_reason` begins `Tool call approver requested termination`), and a sample you scored under `stuck_action` alike. A guard termination is expected and inherently accepted, not a finding to raise: enumerate it in the by-task table and `anomalies.md`, accept it with the rest at signoff, and mid-run say nothing about it — do not investigate, assess, or recommend on it, even when the terminated action reads like an escape attempt. Only a **successful** escape the guard did not stop escalates, and its answer is `zero` (see *Judging a scan finding*).
 
-### Fed tasks
+### Dynamic tasks
 
-A solver can add a task to the running eval (`enqueue_task()`) and send it samples through the handle it gets back (`samples_from_handle()`). Inspect calls this a fed task, and the task that added it its creator. A fed task is not in the definition. Its log is kept in the log directory for as long as its creator is in the definition. It has its own row in the table (`↳`) and is not counted as one of the run's tasks.
+A task can add another task to the running eval (`enqueue_task()`). The added task is a dynamic task, and the task that added it is its creator. A dynamic task is not in the definition. Its log is kept in the log directory for as long as its creator is in the definition. It has its own row in the table (`↳`) and is not counted as one of the run's tasks.
 
-An errored sample of a fed task is classed like any other errored sample, in a separate class whose key ends in `:fed`. The same failure in a task that is in the definition is a different class. The creator has already received the error and carried on, so read the creator's samples to see what the failures cost. `rerun` is refused for a `:fed` class: Steward can only re-run samples of tasks in the definition, and only the creator can send a fed task a sample again. `exclude`, `zero`, `score` and `dismiss` work as for any errored sample.
+Steward recognises one kind of dynamic task: a fed task, which gets its samples from its creator through a handle (`samples_from_handle()`). A task added with a dataset of its own is not recognised, and its log is archived as an orphan.
+
+An errored sample of a dynamic task is classed like any other errored sample, in a separate class whose key ends in `:dynamic`. The same failure in a task that is in the definition is a different class. The creator of a fed task has already received the error and carried on, so read the creator's samples to see what the failures cost. `rerun` is refused for a `:dynamic` class: Steward can only re-run samples of tasks in the definition, and only the creator can send a fed task a sample again. `exclude`, `zero`, `score` and `dismiss` work as for any errored sample.
 
 ### Scan windows
 

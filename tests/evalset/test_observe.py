@@ -179,13 +179,15 @@ def test_an_orphan_keeps_its_attempts(tmp_path: Path) -> None:
 
 
 FED = SynthTask("rollouts", fed=True)
-"""A fed task: it is not in the manifest, and its creator sends it its samples."""
+"""A fed task, the kind of dynamic task Steward recognises: it is not in the manifest, and its creator sends it its samples."""
 
 
 @pytest.mark.parametrize(
     ("creator", "creator_run", "fed", "expected"),
     [
-        pytest.param(TASK, "run-1", FED, TaskState.FED, id="creator_in_the_manifest"),
+        pytest.param(
+            TASK, "run-1", FED, TaskState.DYNAMIC, id="creator_in_the_manifest"
+        ),
         pytest.param(
             TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, id="not_fed"
         ),
@@ -201,7 +203,7 @@ FED = SynthTask("rollouts", fed=True)
         ),
     ],
 )
-def test_a_fed_log_is_fed_only_while_its_creator_is_in_the_manifest(
+def test_a_fed_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
     tmp_path: Path,
     creator: SynthTask,
     creator_run: str,
@@ -223,7 +225,7 @@ def test_a_fed_log_is_fed_only_while_its_creator_is_in_the_manifest(
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_fed_logs(tmp_path: Path) -> None:
-    """A task killed and resumed gets a new `run_id`, and the fed logs of each attempt stay `FED` for as long as that attempt's log is in the directory."""
+    """A task killed and resumed gets a new `run_id`, and the fed logs of each attempt stay `DYNAMIC` for as long as that attempt's log is in the directory."""
     write_log(tmp_path, TASK, status="error", error="killed", run_id="run-1")
     write_log(tmp_path, FED, status="error", error="killed", run_id="run-1")
     write_log(tmp_path, TASK, created=LATER, run_id="run-2")
@@ -234,8 +236,8 @@ def test_each_attempt_of_the_creator_keeps_its_own_fed_logs(tmp_path: Path) -> N
 
     assert [task.state for task in observed.tasks] == [
         TaskState.COMPLETE,
-        TaskState.FED,
-        TaskState.FED,
+        TaskState.DYNAMIC,
+        TaskState.DYNAMIC,
     ]
 
 

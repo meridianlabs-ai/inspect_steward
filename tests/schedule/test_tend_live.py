@@ -191,22 +191,22 @@ def test_a_fed_task_is_kept_with_the_run_and_shown_on_its_own_row(
 
     # mid-run the fed task is not counted as one of the run's tasks, and its
     # log is left where its worker is writing it
-    assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.FED}
+    assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.DYNAMIC}
     assert running.summary.tasks == 1
-    assert rows(running)[TaskState.FED].running == 3
+    assert rows(running)[TaskState.DYNAMIC].running == 3
     assert running.archived == []
 
     # the log stays after the worker exits, and no worker is spawned for it
-    assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.FED}
+    assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.DYNAMIC}
     assert (finished.spawned, finished.archived) == ([], [])
     assert len(list_eval_logs(str(workspace.logs))) == 2
-    fed = rows(finished)[TaskState.FED]
+    fed = rows(finished)[TaskState.DYNAMIC]
     assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
 
-    # the errored sample is raised like any task's, in a separate `:fed` class
+    # the errored sample is raised like any task's, in a separate `:dynamic` class
     (raised,) = finished.anomalies.open
     assert raised.kind == "error"
-    assert raised.class_key.endswith(":fed")
+    assert raised.class_key.endswith(":dynamic")
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

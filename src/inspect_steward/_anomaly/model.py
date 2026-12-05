@@ -290,7 +290,7 @@ class Anomaly:
 def tasks_not_in_manifest(anomaly: Anomaly, manifest_tasks: Set[str]) -> list[str]:
     """The tasks an anomaly's samples are in that are not in the manifest.
 
-    A `rerun` must not be recorded for an anomaly that has any such task, so `steward rule`, `steward propose` and pre-authorized patterns all call this before recording one. Steward re-runs a sample through the worker it launched for the sample's task, and it only launches workers for tasks in the manifest. A fed task (one created at runtime with `enqueue_task()`) is not in the manifest: its creator sends it each sample, and only the creator can send one again. If a `rerun` were recorded for such a sample, Steward would invalidate the sample in its log and then wait for a new result that never arrives.
+    A `rerun` must not be recorded for an anomaly that has any such task, so `steward rule`, `steward propose` and pre-authorized patterns all call this before recording one. Steward re-runs a sample through the worker it launched for the sample's task, and it only launches workers for tasks in the manifest. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, and Steward launches no worker for it. The dynamic tasks Steward recognises are fed tasks, whose samples are sent by their creator, so only the creator can send one again. If a `rerun` were recorded for such a sample, Steward would invalidate the sample in its log and then wait for a new result that never arrives.
 
     Detection puts the errored samples of tasks that are not in the manifest in their own class (`_tend.detect`), so refusing the `rerun` does not block a re-run of samples of manifest tasks that failed the same way.
 

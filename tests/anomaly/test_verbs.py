@@ -369,12 +369,12 @@ class TestRule:
     ) -> None:
         rollouts = SynthTask("rollouts", fed=True)
         write_log(workspace.logs, rollouts)
-        fed_class = "error:ValueError@evals/rollouts.py:solve:fed"
-        opened(workspace, fed_class, count=2, tasks=[rollouts.identifier])
+        dynamic_class = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        opened(workspace, dynamic_class, count=2, tasks=[rollouts.identifier])
 
         code, output = run(
             verb,
-            fed_class,
+            dynamic_class,
             *(
                 ["--disposition", disposition, "--by", "kaia"]
                 if verb == "rule"

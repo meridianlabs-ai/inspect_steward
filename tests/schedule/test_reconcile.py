@@ -1189,7 +1189,7 @@ def test_an_orphan_with_a_live_worker_is_left_entirely_alone(tmp_path: Path) -> 
 
 
 FED = SynthTask("rollouts", fed=True)
-"""A fed task whose creator is a manifest task."""
+"""A fed task, the kind of dynamic task Steward recognises, whose creator is a manifest task."""
 
 
 def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
@@ -1208,7 +1208,7 @@ def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
     assert result.actions == []
     assert result.summary.tasks == 1
     assert result.summary.orphans == []
-    assert result.summary.states["fed"] == 1
+    assert result.summary.states["dynamic"] == 1
 
 
 def test_a_fed_log_is_an_orphan_once_its_creator_leaves_the_manifest(
@@ -1292,7 +1292,7 @@ def test_the_summary_counts_what_a_status_line_needs(tmp_path: Path) -> None:
         "complete": 1,
         "incomplete": 2,
         "missing": 1,
-        "fed": 0,
+        "dynamic": 0,
         "orphaned": 1,
     }
     assert result.summary.reasons["short"] == 1

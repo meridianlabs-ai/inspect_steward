@@ -1,13 +1,13 @@
 """Reading a log directory as structured state.
 
-Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, fed, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
+Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, dynamic, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
 
 The work splits at the filesystem boundary rather than at the manifest:
 
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
 
-**A fed task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`) and send it samples one at a time through a handle (`samples_from_handle()`), reading each result back: for example a search and the task that runs its rollouts. Inspect calls the second a fed task and the first its creator. The fed task's log matches no manifest task. Inspect writes it with the reserved dataset name `samples_from_handle`, and with the same `eval.run_id` as every other log written by the same `eval()` call. So a fed log whose `run_id` matches a log of a manifest task is `FED`, not `ORPHANED`. A fed task is the only kind of added task that can be recognised: a task added with a dataset of its own has no marker in its log, so its log cannot be told apart from a stray one and is still an orphan.
+**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So the log of a dynamic task whose `run_id` matches a log of a manifest task is `DYNAMIC`, not `ORPHANED`. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -145,12 +145,12 @@ class LogAttempt:
     """
 
     run_id: str = ""
-    """The `eval()` call that wrote this log (`eval.run_id`). A fed task's log has the same `run_id` as its creator's log, which is how the two are matched."""
+    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as its creator's log, which is how the two are matched."""
 
-    fed: bool = False
-    """Whether this is the log of a fed task: its dataset name is `samples_from_handle`.
+    dynamic: bool = False
+    """Whether this is the log of a dynamic task: a task that was added to a running eval (`enqueue_task()`) and so is not in the definition.
 
-    A fed task is added to a running eval by another task, its creator, which sends it each sample through a handle and receives the result. Only the creator can run one of its samples again, and the number of samples is not known in advance. It is the one kind of added task Inspect marks in the log.
+    Set for fed tasks only, by the dataset name `samples_from_handle`, because a fed task is the only kind of dynamic task Inspect marks in the log. A fed task gets each sample from its creator through a handle, so only the creator can run one of its samples again, and the number of samples is not known in advance.
     """
 
     @property
@@ -250,8 +250,8 @@ class TaskState(StrEnum):
     MISSING = "missing"
     """No log at all. Spawn it fresh."""
 
-    FED = "fed"
-    """The log of a fed task whose creator is a manifest task of this run. Keep it: it is never scheduled and never archived while its creator's log is in the directory."""
+    DYNAMIC = "dynamic"
+    """The log of a dynamic task whose creator is a manifest task of this run. Keep it: it is never scheduled, and never archived while its creator's log is in the directory."""
 
     ORPHANED = "orphaned"
     """A log whose identifier is not in the current definition. Archive it."""
@@ -304,7 +304,7 @@ class TaskObservation:
     state: TaskState
 
     task: ManifestTask | None
-    """The manifest row, or `None` for a fed task and for an orphan."""
+    """The manifest row, or `None` for a dynamic task and for an orphan."""
 
     reason: IncompleteReason | None = None
 
@@ -312,7 +312,7 @@ class TaskObservation:
     superseded: list[LogAttempt] = field(default_factory=list[LogAttempt])
 
     required_samples: int | None = None
-    """Samples × epochs the manifest calls for (`None` for a fed task and for an orphan)."""
+    """Samples × epochs the manifest calls for (`None` for a dynamic task and for an orphan)."""
 
     @property
     def key(self) -> str:
@@ -335,7 +335,7 @@ class ObservedTasks:
     """A manifest read against a log directory."""
 
     tasks: list[TaskObservation]
-    """One per manifest task, in manifest order, followed by the fed tasks and the orphans."""
+    """One per manifest task, in manifest order, followed by the dynamic tasks and the orphans."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -440,8 +440,9 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    # the `run_id` of every log of a manifest task. A fed log with one of these
-    # was written by the same `eval()` call, so its creator is a manifest task
+    # the `run_id` of every log of a manifest task. A dynamic task's log with
+    # one of these was written by the same `eval()` call, so its creator is a
+    # manifest task
     manifest_run_ids = {
         attempt.run_id
         for identifier in named
@@ -451,9 +452,9 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
         TaskObservation(
             identifier=identifier,
             state=(
-                TaskState.FED
+                TaskState.DYNAMIC
                 if any(
-                    attempt.fed and attempt.run_id in manifest_run_ids
+                    attempt.dynamic and attempt.run_id in manifest_run_ids
                     for attempt in logs.attempts[identifier]
                 )
                 else TaskState.ORPHANED
@@ -715,7 +716,8 @@ def _attempt(location: str, mtime: float | None, header: EvalLog) -> LogAttempt:
         model_base_url=header.eval.model_base_url,
         limits=_limits(header),
         run_id=header.eval.run_id,
-        fed=header.eval.dataset.name == HANDLE_DATASET_NAME,
+        # a fed task is the only kind of dynamic task Inspect marks in the log
+        dynamic=header.eval.dataset.name == HANDLE_DATASET_NAME,
     )
 
 

@@ -28,7 +28,7 @@ GLYPH = {
     TaskState.COMPLETE: "✓",
     TaskState.INCOMPLETE: "⚙",
     TaskState.MISSING: "·",
-    TaskState.FED: "↳",
+    TaskState.DYNAMIC: "↳",
     TaskState.ORPHANED: "⌫",
 }
 """One character per state. `·` for a task not yet started reads as *nothing here yet* rather than as a problem, which is what it is."""

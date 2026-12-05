@@ -635,19 +635,19 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
     ("locations", "named"),
     [
         pytest.param(
-            {"logs/one.eval": "task-1", "logs/two.eval": "fed-1"},
-            {"task-1": 4096, "fed-1": 8192},
+            {"logs/one.eval": "task-1", "logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
             id="both_logs_read",
         ),
         pytest.param(
-            {"logs/two.eval": "fed-1"},
-            {"task-1": 4096, "fed-1": 8192},
+            {"logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
             id="its_own_log_not_read_yet",
         ),
         pytest.param({}, {"task-1": 4096}, id="neither_log_read_yet"),
     ],
 )
-def test_a_fed_task_is_reported_on_its_own_row(
+def test_a_dynamic_task_is_reported_on_its_own_row(
     sockets: Path, locations: dict[str, str], named: dict[str, int]
 ) -> None:
     """A worker given one task reports a second row for a fed task that task created, and that row is not taken for the worker's own task.
@@ -663,7 +663,9 @@ def test_a_fed_task_is_reported_on_its_own_row(
     } == named
 
 
-def test_a_fed_task_with_no_log_yet_is_not_taken_for_its_creator(sockets: Path) -> None:
+def test_a_dynamic_task_with_no_log_yet_is_not_taken_for_its_creator(
+    sockets: Path,
+) -> None:
     """A fed task is listed from the moment it is added and writes no log until its first sample arrives.
 
     The fed task's row is listed first here, which can happen because it has no start time yet. The row that is writing a log is still the one taken for the worker's own task.

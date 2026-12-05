@@ -466,9 +466,9 @@ def _identify(
 ) -> list[str | None]:
     """The task identifier for each of a worker's rows, or `None` for a row that cannot be matched.
 
-    A row is matched by the log it is writing, because the log location is the only field that both the control channel and Steward's own observation have. This matches the worker's own tasks, and also a fed task that one of them created, which the worker reports as a separate row.
+    A row is matched by the log it is writing, because the log location is the only field that both the control channel and Steward's own observation have. This matches the worker's own tasks, and also a dynamic task that one of them added to the eval, which the worker reports as a separate row.
 
-    A worker that was given one task may report it before its log is in the observation. If no row matched that task, the first unmatched row is taken to be it, which keeps the default width free of a lookup that can fail. A row that has a log location is preferred: a creator is already running, and so has a log, by the time it adds a fed task, while the fed task is listed from that moment and has no log until its first sample arrives. This keeps the fed task's row from being taken for the worker's own task.
+    A worker that was given one task may report it before its log is in the observation. If no row matched that task, the first unmatched row is taken to be it, which keeps the default width free of a lookup that can fail. A row that has a log location is preferred: a creator is already running, and so has a log, by the time it adds a dynamic task, while the dynamic task is listed from that moment and has no log until its first sample starts. This keeps the dynamic task's row from being taken for the worker's own task.
     """
     identifiers: list[str | None] = []
     for row in rows:

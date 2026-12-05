@@ -90,10 +90,9 @@ def refuse_rerun_not_in_manifest(
             raise click.ClickException(
                 f"rerun is refused for {anomaly.class_key}: it has samples in "
                 f"{tasks}, and Steward can only re-run samples of a task in "
-                f"the run's definition — a task created while the run was "
-                f"running gets its samples from the task that created it, and "
-                f"only that task can send them again — exclude, zero, score, "
-                f"and dismiss are the answers that fit"
+                f"the run's definition — a dynamic task is added while the "
+                f"run is running, and Steward launches no worker for it — "
+                f"exclude, zero, score, and dismiss are the answers that fit"
             )
 
 

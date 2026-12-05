@@ -527,8 +527,8 @@ class TestScanAttempts:
         assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
 
 
-class TestFed:
-    """A fed task: its errored samples are classed, and nothing else about its log is reported."""
+class TestDynamic:
+    """A dynamic task (a fed task, the kind Steward recognises): its errored samples are classed, and nothing else about its log is reported."""
 
     CREATOR = SynthTask("search", samples=1)
     FED = SynthTask("rollouts", fed=True)
@@ -553,7 +553,7 @@ class TestFed:
             "error:evals.scorer.ScorerError@evals/scorer.py:score": {
                 (self.CREATOR.identifier, "1"),
             },
-            "error:evals.scorer.ScorerError@evals/scorer.py:score:fed": {
+            "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic": {
                 (self.FED.identifier, "1"),
             },
         }
