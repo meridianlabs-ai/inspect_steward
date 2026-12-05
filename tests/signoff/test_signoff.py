@@ -416,6 +416,39 @@ def test_curation_archives_the_superseded_attempt_and_keeps_the_current_one(
     assert logs(workspace) == [current]
 
 
+def test_curation_keeps_a_superseded_attempt_a_dynamic_task_s_log_depends_on(
+    tmp_path: Path,
+) -> None:
+    """A dynamic task's log is matched to the run by the `run_id` of its creator's attempt, so that attempt stays in the signed directory with it.
+
+    Archiving the attempt would make the dynamic task's log an orphan, which the next tend archives after the signature is recorded.
+    """
+    workspace, _ = prepared(tmp_path, [TASK])
+    first = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-01-01T00:00:00Z",
+        completed=2,
+        run_id="run-1",
+    )
+    rollouts = write_log(
+        workspace.logs,
+        SynthTask("rollouts", fed=True),
+        created="2026-01-01T00:00:00Z",
+        run_id="run-1",
+    )
+    current = write_log(
+        workspace.logs, TASK, created="2026-01-02T00:00:00Z", run_id="run-2"
+    )
+
+    result = sign(workspace)
+    turn(workspace)
+
+    assert result.signature is not None
+    assert result.curated is not None and not result.curated.moved
+    assert sorted(logs(workspace)) == sorted([first, rollouts, current])
+
+
 def test_an_accepted_short_task_keeps_its_errored_current_log(
     tmp_path: Path,
 ) -> None:

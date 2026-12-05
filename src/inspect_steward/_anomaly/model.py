@@ -9,7 +9,7 @@ An errored sample is not a bug to fix, it is a question with exactly four honest
 Everything is frozen and pure: state is a fold over the journal (`fold.read_anomalies`), which is what makes crash recovery the ordinary code path and `status` an honest preview.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -287,6 +287,30 @@ class Anomaly:
         return self.state not in TERMINAL
 
 
+NEEDS_MANIFEST_TASK = frozenset({Disposition.RERUN, Disposition.ZERO})
+"""The dispositions Steward carries out by running a task from the manifest, which it cannot do for a dynamic task.
+
+A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it and cannot construct it to run its scorer. If either were recorded for a sample of a dynamic task, the ruling would stay unapplied: a `rerun` invalidates the sample and waits for a result that never arrives, and a `zero` fails every time it is tried.
+"""
+
+
+def dynamic_tasks_of(anomaly: Anomaly, dynamic_tasks: Set[str]) -> list[str]:
+    """The dynamic tasks an anomaly has samples in.
+
+    `steward rule`, `steward propose` and pre-authorized patterns call this before recording a disposition in `NEEDS_MANIFEST_TASK`, and refuse it if the result is not empty. Detection puts the errored samples of dynamic tasks in their own class (`_tend.detect`), so the refusal does not block the same disposition for samples of manifest tasks that failed the same way.
+
+    Only tasks that are dynamic now count. A task that was dropped from the definition after its samples were classed stays in an anomaly's evidence, and does not block a `rerun` of the anomaly's other tasks.
+
+    Args:
+        anomaly: The anomaly a disposition would be recorded against.
+        dynamic_tasks: Identifiers of the tasks whose state is `TaskState.DYNAMIC`.
+
+    Returns:
+        Identifiers of the anomaly's tasks that are dynamic, in evidence order.
+    """
+    return [task for task in anomaly.evidence.tasks if task in dynamic_tasks]
+
+
 @dataclass(frozen=True)
 class Anomalies:
     """Everything the journal says about this run's anomalies, folded once per turn."""
@@ -390,6 +414,7 @@ def composed_effect(
 
 __all__ = [
     "ABSORBING",
+    "NEEDS_MANIFEST_TASK",
     "SAMPLE_MARKED",
     "SAMPLE_MARKS",
     "SAMPLE_SHAPED",
@@ -406,4 +431,5 @@ __all__ = [
     "Ruling",
     "composed_effect",
     "honest",
+    "dynamic_tasks_of",
 ]

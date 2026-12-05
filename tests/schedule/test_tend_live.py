@@ -33,7 +33,10 @@ from pathlib import Path
 
 import pytest
 from inspect_ai.log import list_eval_logs, read_eval_log
+from inspect_steward._evalset.observe import TaskState
 from inspect_steward._launch import Change, Launch, launch
+from inspect_steward._tend import TendResult
+from inspect_steward._tend.progress import TaskProgress
 from inspect_steward._workspace import (
     Workspace,
     create_workspace,
@@ -41,6 +44,7 @@ from inspect_steward._workspace import (
     read_launched,
 )
 
+from .._fault import until
 from ..timer._fake import fake_cron
 from .test_tend import settle, turn
 
@@ -154,6 +158,55 @@ def test_a_run_converges_and_then_stays_converged(
     assert relaunched.turn is not None
     assert (relaunched.turn.spawned, relaunched.turn.archived) == ([], [])
     assert len(list_eval_logs(str(workspace.logs))) == 2
+
+
+def test_a_dynamic_task_is_kept_with_the_run_and_shown_on_its_own_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real run where one task adds a fed task with `enqueue_task()` and sends it samples.
+
+    A synthesized log cannot show that Inspect and Steward agree about a fed task: that Inspect writes the dataset name and `run_id` that observation matches on, and that the worker reports the fed task's log location the way observation records it. One launch, one worker.
+    """
+    fake_cron(monkeypatch)
+    create_workspace(tmp_path, git=False)
+    workspace = Workspace.at(tmp_path)
+    definition = workspace.root / "evalset.py"
+    shutil.copy(FIXTURES / "fed_evalset.py", definition)
+
+    def rows(result: TendResult) -> dict[TaskState, TaskProgress]:
+        return {row.state: row for row in result.progress.rows}
+
+    started = launch(workspace, definition)
+    assert isinstance(started, Launch), f"refused by {started}"
+    # the fixture holds the fed samples until this is seen: both tasks running
+    # in one worker, each reported on its own row
+    until(
+        "the creator and its fed task to both be live",
+        lambda: [row.live for row in rows(turn(workspace)).values()] == [True, True],
+    )
+    running = turn(workspace)
+    (workspace.root / "release").touch()
+    settle(workspace)
+    finished = turn(workspace)
+
+    # mid-run the fed task is not counted as one of the run's tasks, and its
+    # log is left where its worker is writing it
+    assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.DYNAMIC}
+    assert running.summary.tasks == 1
+    assert rows(running)[TaskState.DYNAMIC].running == 3
+    assert running.archived == []
+
+    # the log stays after the worker exits, and no worker is spawned for it
+    assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.DYNAMIC}
+    assert (finished.spawned, finished.archived) == ([], [])
+    assert len(list_eval_logs(str(workspace.logs))) == 2
+    fed = rows(finished)[TaskState.DYNAMIC]
+    assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
+
+    # the errored sample is raised like any task's, in a separate `:dynamic` class
+    (raised,) = finished.anomalies.open
+    assert raised.kind == "error"
+    assert raised.class_key.endswith(":dynamic")
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

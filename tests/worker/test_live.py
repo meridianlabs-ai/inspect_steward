@@ -631,6 +631,56 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
     assert fleet.tasks["task-2"].unavailable == "finished"
 
 
+@pytest.mark.parametrize(
+    ("locations", "named"),
+    [
+        pytest.param(
+            {"logs/one.eval": "task-1", "logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
+            id="both_logs_read",
+        ),
+        pytest.param(
+            {"logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
+            id="its_own_log_not_read_yet",
+        ),
+        pytest.param({}, {"task-1": 4096}, id="neither_log_read_yet"),
+    ],
+)
+def test_a_dynamic_task_is_reported_on_its_own_row(
+    sockets: Path, locations: dict[str, str], named: dict[str, int]
+) -> None:
+    """A worker given one task reports a second row for a fed task that task created, and that row is not taken for the worker's own task.
+
+    The worker's own task still needs no matching log: if no row's log matches it, it is the first row that matched nothing.
+    """
+    with worker(sockets / "w.sock", PACKED) as target:
+        creator = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
+        fleet = read_fleet([creator], locations)
+
+    assert {
+        identifier: task.total_tokens for identifier, task in fleet.tasks.items()
+    } == named
+
+
+def test_a_dynamic_task_with_no_log_yet_is_not_taken_for_its_creator(
+    sockets: Path,
+) -> None:
+    """A fed task is listed from the moment it is added and writes no log until its first sample arrives.
+
+    The fed task's row is listed first here, which can happen because it has no start time yet. The row that is writing a log is still the one taken for the worker's own task.
+    """
+    queued = {**TASK, "eval_id": "E2", "task_id": "T2", "log_location": ""}
+    rows = [{**queued, "total_tokens": 0}, {**TASK, "log_location": "logs/one.eval"}]
+    routes: Routes = {**PACKED, "/tasks": rows}
+    with worker(sockets / "w.sock", routes) as target:
+        fleet = read_fleet([target], {})
+
+    assert {
+        identifier: task.total_tokens for identifier, task in fleet.tasks.items()
+    } == {"task-1": 4096}
+
+
 def test_a_packed_row_reports_its_own_model_s_pool_and_not_the_process_s(
     sockets: Path,
 ) -> None:

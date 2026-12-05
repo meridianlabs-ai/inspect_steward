@@ -88,6 +88,11 @@ def coverage(
     for task in observed.tasks:
         if task.current is None or task.current.total_samples <= 0:
             continue
+        if task.task is None:
+            # a task that is not in the manifest gets no scan findings
+            # (`detect.scan_attempts` drops its rows), so its samples are not
+            # counted as needing a scan
+            continue
         landed = task.current.total_samples
         answered = recorded.get(task.identifier, frozenset())
         held = reused.get(task.identifier)

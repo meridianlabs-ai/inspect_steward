@@ -129,6 +129,8 @@ Logs are written to `logs/` inside the workspace. Two things can change this:
 
 If you want your logs to be durable then we recommend setting `STEWARD_LOG_ROOT` to an S3 bucket or other permanent storage and letting Steward create subdirectories within it for each workspace.
 
+A task can add another task to the running eval (`enqueue_task()`). Steward calls the added task a dynamic task. It writes its own log, and it is not in the definition. Steward recognises a dynamic task that gets its samples through a handle (`samples_from_handle()`, which Inspect calls a fed task): it keeps that log in the log directory with the run, shows it as its own row (`↳`), and raises its errored samples for a decision. See [Errors](errors.qmd#surface).
+
 ### Log Store {#log-store}
 
 A log store lets several workspaces share results, so a task somebody has already run doesn't run again. Point at one with the `log_store` option or the `STEWARD_LOG_STORE` environment variable:

@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -27,6 +27,7 @@ from .._anomaly.applied import RULING_APPLIED, Applied
 from .._anomaly.fold import Pending, covered_refs, unapplied
 from .._anomaly.model import (
     ABSORBING,
+    NEEDS_MANIFEST_TASK,
     SAMPLE_MARKED,
     Anomalies,
     Anomaly,
@@ -34,6 +35,7 @@ from .._anomaly.model import (
     Disposition,
     Ruling,
     composed_effect,
+    dynamic_tasks_of,
     honest,
 )
 from .._evalset.classify import OPERATOR_LIMIT, task_error_class
@@ -141,13 +143,14 @@ def affected_refs(
 def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
+    dynamic_tasks: Set[str],
     affected: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Three grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class with samples in one of `dynamic_tasks` (the identifiers of the run's dynamic tasks), because Steward cannot carry either out for a dynamic task (`NEEDS_MANIFEST_TASK`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -183,6 +186,16 @@ def policy_rulings(
                 f"which cannot mark {key} (a {anomaly.kind} class) — skipped"
             )
             continue
+        if decided in NEEDS_MANIFEST_TASK:
+            dynamic = dynamic_tasks_of(anomaly, dynamic_tasks)
+            if dynamic:
+                notes.append(
+                    f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                    f"and {key} has samples in a dynamic task "
+                    f"({', '.join(dynamic)}), for which Steward cannot carry "
+                    f"it out (skipped)"
+                )
+                continue
         if decided is Disposition.RERUN:
             if anomaly.substrate:
                 notes.append(
@@ -416,6 +429,11 @@ def _mark(
             deferred.append(_deferral(instance, "a worker was just spawned for it"))
         elif observation is None or observation.current is None:
             deferred.append(_deferral(instance, "no current attempt to write into"))
+        elif observation.current.status == "started":
+            # a dynamic task is never in `running`, which holds manifest tasks,
+            # and a runner sent to a log that is still being written finishes
+            # without writing and counts as a spent attempt
+            deferred.append(_deferral(instance, "its log is still being written"))
         else:
             targets.append(
                 Target.of(
