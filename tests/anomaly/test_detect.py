@@ -528,13 +528,15 @@ class TestScanAttempts:
 
 
 class TestFed:
-    """A task fed through a handle: its errored samples are a class, and nothing else about it is."""
+    """A task fed through a handle: its errored samples are classed, and nothing else about it is."""
 
     FEEDER = SynthTask("search", samples=1)
     FED = SynthTask("rollouts", fed=True)
 
-    def test_an_errored_fed_sample_is_classed_apart(self, tmp_path: Path) -> None:
-        """The same failure in a sample the definition asks for and in one a task sent are two classes, so the first can still be re-run."""
+    def test_an_errored_fed_sample_is_classed_like_any_other(
+        self, tmp_path: Path
+    ) -> None:
+        """The same failure in a sample the definition asks for and in one a task sent is one class, raised once."""
         samples = [
             SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
             SynthSample(2, score=1.0),
@@ -545,15 +547,13 @@ class TestFed:
         detection = run(tmp_path, [self.FEEDER])
 
         assert {
-            batch.class_key: [(one.task, one.sample_id) for one in batch.instances]
+            batch.class_key: {(one.task, one.sample_id) for one in batch.instances}
             for batch in detection.batches
         } == {
-            "error:evals.scorer.ScorerError@evals/scorer.py:score": [
-                (self.FEEDER.identifier, "1")
-            ],
-            "fed:evals.scorer.ScorerError@evals/scorer.py:score": [
-                (self.FED.identifier, "1")
-            ],
+            "error:evals.scorer.ScorerError@evals/scorer.py:score": {
+                (self.FEEDER.identifier, "1"),
+                (self.FED.identifier, "1"),
+            },
         }
 
     def test_how_a_fed_task_ended_is_its_feeder_s_to_say(self, tmp_path: Path) -> None:

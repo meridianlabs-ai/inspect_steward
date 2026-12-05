@@ -20,9 +20,11 @@ from .._anomaly.model import (
     Disposition,
     Ruling,
     honest,
+    outside_definition,
 )
 from .._evalset.classify import kind_of, matching_keys
 from .._tend.items import finding_label, precedent_line
+from .._tend.progress import Progress, display_keys
 from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
@@ -34,7 +36,7 @@ DOCTRINE = (
 def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     """The disposition-kind pairings refused rather than recorded.
 
-    The matrix itself is `_anomaly.model.honest` — shared with the tend's policy rulings, so a pattern cannot grant what an operator could not type. Three rows. `accept` on an `error:` class would leave errored samples in the data with a caveat saying so — silent exclusion wearing a decision's clothes, precisely what the four answers exist to prevent. The three sample marks (`exclude`, `zero`, `score`) mean nothing where the residue is not a sample's data: a `task:` or `score:` class has no sample population to mark at all, and a `scanerror:` class has one and still nothing to mark, since what it left behind is a missing verdict rather than a wrong row. And `rerun` on a `scanerror:` class names an act nothing can carry out — the eval is fine and only the reading of it failed, so there are no samples to requeue. It is refused on a `fed:` class too, for a reason the message gives: only the task that sent such a sample can send it again.
+    The matrix itself is `_anomaly.model.honest` — shared with the tend's policy rulings, so a pattern cannot grant what an operator could not type. Three rows. `accept` on an `error:` class would leave errored samples in the data with a caveat saying so — silent exclusion wearing a decision's clothes, precisely what the four answers exist to prevent. The three sample marks (`exclude`, `zero`, `score`) mean nothing where the residue is not a sample's data: a `task:` or `score:` class has no sample population to mark at all, and a `scanerror:` class has one and still nothing to mark, since what it left behind is a missing verdict rather than a wrong row. And `rerun` on a `scanerror:` class names an act nothing can carry out — the eval is fine and only the reading of it failed, so there are no samples to requeue.
 
     Raises:
         click.ClickException: Naming each refused class and its kind.
@@ -47,13 +49,6 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
             f"accept is refused for {', '.join(refused)} — {DOCTRINE}"
         )
     kinds = ", ".join(f"{key} ({kind_of(key)} class)" for key in dict.fromkeys(refused))
-    if decided is Disposition.RERUN and any(kind_of(key) == "fed" for key in refused):
-        raise click.ClickException(
-            f"rerun re-runs a task's own samples, and the samples behind {kinds} "
-            f"were sent through a handle by another task — only that task can "
-            f"send one again — exclude, zero, score, accept (with --effect), "
-            f"and dismiss are the answers that fit"
-        )
     if decided is Disposition.RERUN:
         raise click.ClickException(
             f"rerun re-runs samples, and the samples behind {kinds} are fine — "
@@ -66,6 +61,33 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
         f"behind {kinds} — rerun, accept (with --effect), "
         f"and dismiss are the answers that fit"
     )
+
+
+def refuse_outside_definition(
+    anomalies: Anomalies, progress: Progress, targets: list[str]
+) -> None:
+    """Refuse a `rerun` of samples in a task the definition does not name.
+
+    The other half of what `refuse_dishonest` asks of a `rerun`, and asked of the window rather than of its kind (`_anomaly.model.outside_definition`): the errors are an ordinary class, and the task they are in is what takes this one answer away.
+
+    Raises:
+        click.ClickException: Naming the class and the tasks Steward cannot re-run.
+    """
+    # a row with no name is a log the definition does not name (`progress._row`)
+    defined = {row.identifier for row in progress.rows if row.name is not None}
+    named = display_keys(progress)
+    for anomaly in anomalies.open:
+        if anomaly.class_key not in targets:
+            continue
+        outside = outside_definition(anomaly, defined)
+        if outside:
+            tasks = ", ".join(named.get(task, task) for task in outside)
+            raise click.ClickException(
+                f"rerun re-runs samples of a task the definition names, and "
+                f"{anomaly.class_key} has samples in {tasks}, which it does not "
+                f"— only what sent those samples can send them again — exclude, "
+                f"zero, score, and dismiss are the answers that fit"
+            )
 
 
 def persist_windows(

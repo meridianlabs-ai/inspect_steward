@@ -9,7 +9,7 @@ An errored sample is not a bug to fix, it is a question with exactly four honest
 Everything is frozen and pure: state is a fold over the journal (`fold.read_anomalies`), which is what makes crash recovery the ordinary code path and `status` an honest preview.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -69,7 +69,7 @@ class Outcome(StrEnum):
 SAMPLE_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO, Disposition.SCORE})
 """The dispositions that mark per-sample data — meaningful only where the residue is sample-shaped."""
 
-SAMPLE_SHAPED = frozenset({"error", "fed", "limit", "scan", "scanerror"})
+SAMPLE_SHAPED = frozenset({"error", "limit", "scan", "scanerror"})
 """The kinds whose population is per-sample, rather than per task attempt.
 
 What reads it: `anomalies_md` twice — whether an entry names *samples* or *attempts*, and whether the re-run overcount line applies — and `_members`, which joins a window's refs against the census rather than falling back to logs. The question it answers is only *is there a sample behind each instance*.
@@ -77,7 +77,7 @@ What reads it: `anomalies_md` twice — whether an entry names *samples* or *att
 **Not the same question as whether a sample mark is honest**, which is `SAMPLE_MARKED`, and `scanerror` is exactly the kind that separates them: it has one instance per transcript and so a sample population, while its residue is a verdict that is *absent* rather than a row that is wrong — nothing to exclude, nothing to zero. The two were one constant while every kind answered both the same way; a kind that does not is what forced them apart.
 """
 
-SAMPLE_MARKED = frozenset({"error", "fed", "limit", "scan"})
+SAMPLE_MARKED = frozenset({"error", "limit", "scan"})
 """The kinds a sample mark can honestly be recorded against.
 
 `scan` belongs here for the reason the other two do: a flagged sample is one row in the results, and a confirmed reward hack is a score that should be excluded or zeroed (workflow.md §12.6.1's validity route). Refusing the marks would leave `accept` and `dismiss` as the only answers to a sample whose score is known to be wrong — accepting a bad number or pretending nobody looked.
@@ -114,10 +114,8 @@ def honest(kind: str, disposition: Disposition) -> bool:
 
     Three rows. `accept` on an `error:` class is silent exclusion wearing a decision's clothes. The three sample marks mean nothing where the residue is not a sample's data (`SAMPLE_MARKED`) — a `scanerror:` class has a sample behind every instance and still nothing to exclude, because what it left behind is a missing verdict rather than a wrong one. And `rerun` on a `scanerror:` class is a decision that cannot be carried out: the eval is fine and only the scan failed, so there are no samples to requeue, and the retry a re-scan would need is scout's resume rather than a respawn — a mechanism Steward has no verb for (execution.md §13 item 9).
 
-    A `fed:` class is an errored sample of a task fed through a handle, and is an `error:` class in everything but one answer: `rerun`. Only the task that sent the sample can send it again, and it has already been handed the error, so a re-run would run a sample whose result nobody is waiting for.
-
     Args:
-        kind: The class key's first segment — `error`, `fed`, `limit`, `task`, `score`, `scan`, or `scanerror`.
+        kind: The class key's first segment — `error`, `limit`, `task`, `score`, `scan`, or `scanerror`.
         disposition: The answer being considered.
 
     Returns:
@@ -128,7 +126,7 @@ def honest(kind: str, disposition: Disposition) -> bool:
     if disposition in SAMPLE_MARKS:
         return kind in SAMPLE_MARKED
     if disposition is Disposition.RERUN:
-        return kind not in ("scanerror", "fed")
+        return kind != "scanerror"
     return True
 
 
@@ -289,6 +287,21 @@ class Anomaly:
         return self.state not in TERMINAL
 
 
+def outside_definition(anomaly: Anomaly, defined: Set[str]) -> list[str]:
+    """The tasks behind a window that the definition does not name — whose samples a `rerun` cannot reach.
+
+    Asked wherever a `rerun` is about to be recorded (`steward rule`, `propose`, a pre-authorized pattern), beside `honest`: that one says what a kind of class can carry, and this one what Steward can carry out. A re-run is Steward running a sample again in the worker it launched for the sample's task, and it launches workers only for the tasks the definition names. A sample of any other task was started by something else — a task fed through a handle takes every sample from the task feeding it — and only that can start it again to any effect. Its error is still a finding, classed as it would be anywhere; what differs is the answers left for it. A window holding one such task is refused whole, since a ruling covers the class, and a `rerun` recorded for it would wait on a re-run that never happens.
+
+    Args:
+        anomaly: The window a `rerun` would be recorded against.
+        defined: Identifiers of the tasks the definition names.
+
+    Returns:
+        The window's tasks that are not among them, in evidence order.
+    """
+    return [task for task in anomaly.evidence.tasks if task not in defined]
+
+
 @dataclass(frozen=True)
 class Anomalies:
     """Everything the journal says about this run's anomalies, folded once per turn."""
@@ -408,4 +421,5 @@ __all__ = [
     "Ruling",
     "composed_effect",
     "honest",
+    "outside_definition",
 ]

@@ -311,10 +311,7 @@ def _running(attempt: LogAttempt, cache: ClassedCache) -> list[Instance]:
 
 
 def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]:
-    """One summary's instance, if it is one, and whether the classification is whole.
-
-    An errored sample of a task fed through a handle classes as any errored sample does, under the kind `fed`: the one answer that cannot be carried out for it is a re-run (`_anomaly.model.honest`), and a class of its own keeps that from standing in the way of re-running the samples the definition does ask for.
-    """
+    """One summary's instance, if it is one, and whether the classification is whole."""
     error = summary.error
     if isinstance(error, str) and error:
         if cancelled(error):
@@ -325,11 +322,7 @@ def _classify(attempt: LogAttempt, summary: Any) -> tuple[Instance | None, bool]
             _instance(
                 attempt,
                 summary,
-                class_key=(
-                    "fed:" + error_class(message, traceback).removeprefix("error:")
-                    if attempt.fed
-                    else error_class(message, traceback)
-                ),
+                class_key=error_class(message, traceback),
                 message=message,
                 flagged=substrate(parsed, message),
             ),

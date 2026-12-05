@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -35,6 +35,7 @@ from .._anomaly.model import (
     Ruling,
     composed_effect,
     honest,
+    outside_definition,
 )
 from .._evalset.classify import OPERATOR_LIMIT, task_error_class
 from .._evalset.instances import Instance, InstanceBatch, in_results
@@ -141,13 +142,14 @@ def affected_refs(
 def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
+    defined: Set[str],
     affected: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Three grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of samples in a task that is not among `defined`, the tasks the definition names, which an operator could not type either (`outside_definition`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -184,6 +186,15 @@ def policy_rulings(
             )
             continue
         if decided is Disposition.RERUN:
+            outside = outside_definition(anomaly, defined)
+            if outside:
+                notes.append(
+                    f"preauthorized pattern '{pattern}' grants rerun, and {key} "
+                    f"has samples in {', '.join(outside)}, which the definition "
+                    f"does not name — only what sent those samples can send "
+                    f"them again (skipped)"
+                )
+                continue
             if anomaly.substrate:
                 notes.append(
                     f"preauthorized pattern '{pattern}' grants rerun, and {key} "

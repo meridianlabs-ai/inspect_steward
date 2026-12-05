@@ -36,6 +36,7 @@ from .anomalies import (
     persist_windows,
     precedent_lines,
     refuse_dishonest,
+    refuse_outside_definition,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, decided_by, find_workspace
@@ -121,6 +122,8 @@ def rule_command(
         ]
         _refuse_agent(decider, decided, keys)
         refuse_dishonest(keys, decided)
+        if decided is Disposition.RERUN:
+            refuse_outside_definition(anomalies, result.progress, keys)
         effects.update(
             _effects(anomalies, keys, decided, effect, result.dispositions.affected)
         )

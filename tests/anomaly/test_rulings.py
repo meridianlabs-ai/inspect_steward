@@ -506,7 +506,7 @@ def absorbing(**kwargs: Any) -> Anomalies:
 
 
 def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
-    pending, notes = policy_rulings(absorbing(), {"error:*Timeout*": "rerun"})
+    pending, notes = policy_rulings(absorbing(), {"error:*Timeout*": "rerun"}, {IDENT})
 
     (entry,) = pending
     assert entry.type == RULING
@@ -519,7 +519,7 @@ def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
 
 def test_the_first_pattern_wins_in_file_order() -> None:
     pending, _ = policy_rulings(
-        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}
+        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, {IDENT}
     )
 
     (entry,) = pending
@@ -529,11 +529,34 @@ def test_the_first_pattern_wins_in_file_order() -> None:
 
 
 def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
-    pending, notes = policy_rulings(absorbing(substrate=True), {"error:*": "rerun"})
+    pending, notes = policy_rulings(
+        absorbing(substrate=True), {"error:*": "rerun"}, {IDENT}
+    )
 
     assert pending == []
     (note,) = notes
     assert "machinery" in note
+
+
+@pytest.mark.parametrize(
+    ("action", "granted"),
+    [
+        # nothing Steward launches runs a sample of a task the definition does
+        # not name, so the grant would wait on a re-run that never happens --
+        # and one such task in the class is enough, since a ruling covers it all
+        ("rerun", False),
+        ("exclude", True),
+    ],
+)
+def test_a_standing_grant_never_reruns_a_task_the_definition_does_not_name(
+    action: str, granted: bool
+) -> None:
+    pending, notes = policy_rulings(
+        absorbing(tasks=(IDENT, "rollouts")), {"error:*": action}, {IDENT}
+    )
+
+    assert [entry.fields["disposition"] for entry in pending] == [action] * granted
+    assert ["rollouts" in note for note in notes] == [True] * (not granted)
 
 
 def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
@@ -546,7 +569,7 @@ def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
         ),
     )
 
-    pending, notes = policy_rulings(history, {"error:*": "rerun"})
+    pending, notes = policy_rulings(history, {"error:*": "rerun"}, {IDENT})
 
     assert pending == []
     (note,) = notes
@@ -564,13 +587,15 @@ def test_a_pending_authorized_rerun_makes_the_pattern_wait_silently() -> None:
         )
     )
 
-    pending, notes = policy_rulings(both, {"error:*": "rerun"})
+    pending, notes = policy_rulings(both, {"error:*": "rerun"}, {IDENT})
 
     assert (pending, notes) == ([], [])
 
 
 def test_a_grant_the_kind_cannot_honestly_carry_is_declined() -> None:
-    pending, notes = policy_rulings(absorbing(kind="task"), {"error:*": "exclude"})
+    pending, notes = policy_rulings(
+        absorbing(kind="task"), {"error:*": "exclude"}, {IDENT}
+    )
 
     assert pending == []
     (note,) = notes

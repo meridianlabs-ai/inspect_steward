@@ -351,45 +351,54 @@ class TestRule:
         assert code == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == [disposition]
 
-    FED = "fed:ValueError@evals/rollouts.py:solve"
-
     @pytest.mark.parametrize(
-        ("disposition", "refused"),
+        ("verb", "disposition", "refused"),
         [
-            # the task that sent the sample is the only thing that can send it
-            # again; every other answer to an errored sample is open
-            ("rerun", "only that task can send one again"),
-            ("score", None),
-            ("accept", None),
-            ("dismiss", None),
+            # nothing Steward launches runs such a sample, so the one answer
+            # that asks it to is refused, to whoever asks; the error itself is
+            # an ordinary class and every other answer to one is open
+            ("rule", "rerun", True),
+            ("propose", "rerun", True),
+            ("rule", "exclude", False),
+            ("rule", "score", False),
+            ("propose", "exclude", False),
         ],
     )
-    def test_an_errored_fed_sample_cannot_be_re_run(
-        self, disposition: str, refused: str | None, workspace: Workspace
+    def test_a_sample_of_a_task_the_definition_does_not_name_cannot_be_re_run(
+        self, verb: str, disposition: str, refused: bool, workspace: Workspace
     ) -> None:
-        opened(workspace, self.FED, count=2, kind="fed")
+        # one class over a sample of the run's own task and a sample of a task
+        # it fed through a handle: a ruling covers the class, so it is refused
+        # whole
+        rollouts = SynthTask("rollouts", fed=True)
+        write_log(workspace.logs, rollouts)
+        spread = "error:ValueError@evals/shared.py:call"
+        opened(workspace, spread, count=2, tasks=[DONE.identifier, rollouts.identifier])
 
         code, output = run(
-            "rule",
-            self.FED,
-            "--disposition",
-            disposition,
+            verb,
+            spread,
+            *(
+                ["--disposition", disposition, "--by", "kaia"]
+                if verb == "rule"
+                else ["--action", disposition]
+            ),
             "--reason",
             "the search went on without these two",
-            "--by",
-            "kaia",
-            *(["--effect", "2 rollouts missing"] if disposition == "accept" else []),
         )
 
-        if refused is None:
-            assert code == 0
-            assert [entry["disposition"] for entry in rulings(workspace)] == [
-                disposition
-            ]
-        else:
+        recorded = [
+            event
+            for event in read_journal(workspace.journal).events
+            if event.type == (RULING if verb == "rule" else PROPOSAL)
+        ]
+        if refused:
             assert code != 0
-            assert refused in output
-            assert rulings(workspace) == []
+            assert "rollouts, which it does not" in " ".join(output.split())
+            assert recorded == []
+        else:
+            assert code == 0, output
+            assert len(recorded) == 1
 
     def test_duplicate_arguments_land_one_ruling(self, workspace: Workspace) -> None:
         # two prefixes naming the same class are one decision, not a ruling
