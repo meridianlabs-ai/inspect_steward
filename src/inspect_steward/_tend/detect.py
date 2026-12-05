@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
+- `error:{type}@{frame}`, `fed:{type}@{frame}` (the same, for a sample of a task fed through a handle) and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).

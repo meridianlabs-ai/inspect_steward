@@ -399,7 +399,7 @@ So observation pairs it with its run instead of with the manifest. Inspect marks
 
 **Every fed log of every attempt stays, and the signature covers them.** A retry of the feeding task reuses the samples that finished, and what those samples sent is in the earlier attempt's fed log, so there is no attempt of a fed log that is safely superseded.
 
-**An errored fed sample is classed like any other errored sample.** The babysitter learns of failing fed samples the way it learns of any failing sample, with no rule of its own. One of the four answers of §6.8 cannot be carried out for it: nothing but the sender can send the sample again, so a `rerun` never lands and the class stays open until it is ruled `score` or `dismiss`. A fed log contributes nothing else to the census: how it ended follows from how its feeder ended, and its scan rows are not findings on the run's results.
+**An errored fed sample is classed like any other errored sample, under a kind of its own, `fed:{type}@{frame}`.** The kind exists for one row of the ruling matrix: `rerun` is refused, because nothing but the sender can send the sample again and a re-run would produce a result nobody is waiting for. A class of its own also keeps the same failure in a sample the definition asks for re-runnable. A fed log contributes nothing else to the census: how it ended follows from how its feeder ended, and its scan rows are not findings on the run's results.
 
 ## 6. Recovery: one automatic tier, then adjudication
 
