@@ -48,7 +48,7 @@ To run a single test:
 uv run pytest tests/path/to/test.py::test_name -v
 ```
 
-Every PR must state that you ran the tests that cover your change, including any opt-in suites (slow, API-key, Docker) that cover it, name them, and give their results. A PR without that statement is not ready for review.
+Every PR must state that you ran the tests that cover your change, including `make test-network` if the `network`-marked Hawk tests cover it (`make test` and CI deselect them; they need network access and Python 3.13+), name them, and give their results. A PR without that statement is not ready for review.
 
 ## Code style
 
