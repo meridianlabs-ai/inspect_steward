@@ -16,6 +16,7 @@ from inspect_steward._schedule.reconcile import (
     InFlight,
     RunningWorker,
 )
+from inspect_steward._tend.coverage import coverage
 from inspect_steward._tend.detect import (
     UNIFORM_ZERO_MIN,
     detect,
@@ -524,3 +525,82 @@ class TestScanAttempts:
 
         wanted = SynthTask("wanted")
         assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
+
+
+class TestDynamic:
+    """A dynamic task (a fed task, the kind Steward recognises): its errored samples are classed, and nothing else about its log is reported."""
+
+    CREATOR = SynthTask("search", samples=1)
+    FED = SynthTask("rollouts", fed=True)
+
+    def test_an_errored_fed_sample_gets_a_separate_class_from_a_manifest_task_s(
+        self, tmp_path: Path
+    ) -> None:
+        """The same failure in a sample of a manifest task and in a sample of a fed task is two classes: only the first can be re-run, and a ruling applies to a whole class."""
+        samples = [
+            SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
+            SynthSample(2, score=1.0),
+        ]
+        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=samples[:1], total=1)
+        write_log(tmp_path, self.FED, run_id="run-1", samples=samples, total=2)
+
+        detection = run(tmp_path, [self.CREATOR])
+
+        assert {
+            batch.class_key: {(one.task, one.sample_id) for one in batch.instances}
+            for batch in detection.batches
+        } == {
+            "error:evals.scorer.ScorerError@evals/scorer.py:score": {
+                (self.CREATOR.identifier, "1"),
+            },
+            "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic": {
+                (self.FED.identifier, "1"),
+            },
+        }
+        assert {batch.kind for batch in detection.batches} == {"error"}
+
+    def test_a_task_level_failure_of_a_fed_task_is_not_reported(
+        self, tmp_path: Path
+    ) -> None:
+        """A fed log that ended in an error, and one whose worker is gone, open no class: a fed task is started and stopped by its creator, and Steward cannot relaunch it."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            error="ScorerError('no grade')",
+            error_traceback=SCORER_TRACEBACK,
+        )
+        write_log(
+            tmp_path,
+            SynthTask("rollouts", args={"n": 2}, fed=True),
+            run_id="run-1",
+            status="started",
+        )
+
+        assert census(tmp_path, [self.CREATOR]) == []
+
+    def test_a_scan_row_on_a_fed_log_is_dropped(self, tmp_path: Path) -> None:
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
+        fed = write_log(tmp_path, self.FED, run_id="run-1")
+
+        logs = observe_logs(tmp_path)
+        attempts = scan_attempts(
+            observe_tasks(synth_manifest([self.CREATOR]), logs), logs
+        )
+
+        assert log_key(str(fed)) not in attempts
+        assert len(attempts) == 1
+
+    def test_scan_coverage_does_not_count_a_fed_log_s_samples(
+        self, tmp_path: Path
+    ) -> None:
+        """Scan rows on a fed log are dropped, so counting its samples as needing a scan would report a gap that never closes."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
+        write_log(tmp_path, self.FED, run_id="run-1")
+
+        observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
+        covered = coverage(observed, {}, reused={}, scanning=True)
+
+        assert list(covered.by_task) == [self.CREATOR.identifier]
+        assert covered.landed == self.CREATOR.required_samples

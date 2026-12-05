@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`).
+- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). An errored sample of a task that is not in the manifest gets its own class, with the task's state as the last segment of the key (`error:{type}@{frame}:dynamic`), because Steward cannot re-run it and a ruling applies to a whole class (`_split_classes_by_manifest`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -14,7 +14,8 @@ Six signatures, each read at the cheapest tier that can answer it:
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 """
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .._anomaly.fold import TaskHealth
@@ -95,9 +96,13 @@ def detect(
         tracked, errored_running=_errored_running(tracked, fleet), cache=cache
     )
 
-    instances = list(classed.instances)
+    instances = _split_classes_by_manifest(classed.instances, observed)
     context = _memory_context(memory_before)
-    instances.extend(_task_failures(tracked, inflight, context))
+    instances.extend(
+        _task_failures(
+            _tracked(observed, logs, include_dynamic=False), inflight, context
+        )
+    )
     instances.extend(
         _departed_without_logs(observed, logs, inflight, workers_dir, context)
     )
@@ -107,16 +112,41 @@ def detect(
     return Detection(batches=_batched(instances), unreadable=classed.unreadable)
 
 
+def _split_classes_by_manifest(
+    instances: Sequence[Instance], observed: ObservedTasks
+) -> list[Instance]:
+    """Give the errored samples of tasks that are not in the manifest their own error classes.
+
+    A ruling applies to a whole class, and a `rerun` is refused for a class with samples in a task that is not in the manifest, because Steward cannot re-run those samples (`_anomaly.model.tasks_not_in_manifest`). If such a sample shared a class with a sample of a manifest task that failed the same way, the manifest task's sample could not be re-run either. So the class key of such a sample gets the state of its task as a last segment, for example `error:{type}@{frame}:dynamic`. The kind is still `error`, so every other disposition applies as usual.
+
+    `limit:operator` is not split, because it is deliberately one class for the whole run (`OPERATOR_LIMIT`).
+    """
+    # state of each task that is not in the manifest, by identifier
+    states = {
+        task.identifier: task.state.value
+        for task in observed.tasks
+        if task.task is None
+    }
+    return [
+        replace(instance, class_key=f"{instance.class_key}:{states[instance.task]}")
+        if instance.kind == "error" and instance.task in states
+        else instance
+        for instance in instances
+    ]
+
+
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
     """The run's log attempts keyed the way a scan row names them (`_scan.findings.log_key`).
 
-    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first.
+    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
     **Every attempt, superseded ones included**, which is what `classed_instances` does with a superseded log's errored samples and what `_task_failures` does with its header. The census is the run's whole failure history and the narrowing to *what is in the results* happens exactly once, at the reporting layer (`rulings.affected_refs`) — so a finding on an attempt a re-run replaced still asks for a ruling, exactly as that attempt's errors do, and neither is counted into the denominators.
     """
     return {
         log_key(attempt.location): attempt
-        for attempts in _tracked(observed, logs).attempts.values()
+        for attempts in _tracked(
+            observed, logs, include_dynamic=False
+        ).attempts.values()
         for attempt in attempts
     }
 
@@ -145,22 +175,32 @@ def task_health(observed: ObservedTasks) -> dict[str, TaskHealth]:
     return health
 
 
-def _tracked(observed: ObservedTasks, logs: ObservedLogs) -> ObservedLogs:
+def _tracked(
+    observed: ObservedTasks, logs: ObservedLogs, *, include_dynamic: bool = True
+) -> ObservedLogs:
     """The directory narrowed to the run's own identifiers.
 
     An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve.
+
+    Args:
+        observed: The manifest read against the directory, which says what each identifier is.
+        logs: The directory.
+        include_dynamic: Whether to keep the logs of dynamic tasks. They are kept for reading errored samples. They are dropped for task-level failures and scan findings: a dynamic task is started by its creator and Steward cannot relaunch it, so only the creator's failure is reported, and a dynamic task's samples are not part of the run's results.
     """
-    orphaned = {
-        task.identifier for task in observed.tasks if task.state is TaskState.ORPHANED
+    dropped = {
+        task.identifier
+        for task in observed.tasks
+        if task.state is TaskState.ORPHANED
+        or (task.state is TaskState.DYNAMIC and not include_dynamic)
     }
-    if not orphaned:
+    if not dropped:
         return logs
     return ObservedLogs(
         log_dir=logs.log_dir,
         attempts={
             identifier: attempts
             for identifier, attempts in logs.attempts.items()
-            if identifier not in orphaned
+            if identifier not in dropped
         },
         unreadable=logs.unreadable,
     )

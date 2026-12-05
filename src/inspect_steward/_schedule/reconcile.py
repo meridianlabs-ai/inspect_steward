@@ -1044,7 +1044,7 @@ def _summarize(
             orphans.append(task.identifier)
 
     return Summary(
-        tasks=sum(1 for task in observed.tasks if task.state != TaskState.ORPHANED),
+        tasks=sum(1 for task in observed.tasks if task.task is not None),
         states=states,
         reasons=reasons,
         running=len(running),

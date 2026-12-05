@@ -1188,6 +1188,48 @@ def test_an_orphan_with_a_live_worker_is_left_entirely_alone(tmp_path: Path) -> 
     assert result.summary.archiving == 0
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A fed task, the kind of dynamic task Steward recognises, whose creator is a manifest task."""
+
+
+def test_a_fed_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
+    """A fed log stays in the log directory beside its creator's log, and no worker is launched for it.
+
+    This holds whatever state the fed log ended in. Only its creator can send it samples, so an errored or unfinished fed log is not work for a worker.
+    """
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="boom", run_id="run-1")
+
+    result = reconcile(
+        manifest, InFlight(), observe_tasks(manifest, observe_logs(tmp_path)), pool=POOL
+    )
+
+    assert result.actions == []
+    assert result.summary.tasks == 1
+    assert result.summary.orphans == []
+    assert result.summary.states["dynamic"] == 1
+
+
+def test_a_fed_log_is_an_orphan_once_its_creator_leaves_the_manifest(
+    tmp_path: Path,
+) -> None:
+    """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log."""
+    removed = SynthTask("removed")
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, removed, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1")
+
+    observed = observe_tasks(manifest, observe_logs(tmp_path))
+    result = reconcile(manifest, InFlight(), observed, pool=POOL)
+
+    names = {task.identifier: task.key for task in observed.tasks}
+    assert {names[action.identifier] for action in archives(result)} == {
+        "removed",
+        "rollouts",
+    }
+
+
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:
     # reaping frees a slot the spawn may want, and archiving clears the
     # directory before anything new lands in it
@@ -1250,6 +1292,7 @@ def test_the_summary_counts_what_a_status_line_needs(tmp_path: Path) -> None:
         "complete": 1,
         "incomplete": 2,
         "missing": 1,
+        "dynamic": 0,
         "orphaned": 1,
     }
     assert result.summary.reasons["short"] == 1

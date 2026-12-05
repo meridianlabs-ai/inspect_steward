@@ -351,6 +351,52 @@ class TestRule:
         assert code == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == [disposition]
 
+    @pytest.mark.parametrize(
+        ("verb", "disposition", "refused"),
+        [
+            # Steward cannot re-run a sample of a task that is not in the
+            # manifest, so `rerun` is refused by both commands. The class is
+            # an ordinary error class, so the other dispositions are recorded
+            ("rule", "rerun", True),
+            ("propose", "rerun", True),
+            ("rule", "exclude", False),
+            ("rule", "score", False),
+            ("propose", "exclude", False),
+        ],
+    )
+    def test_rerun_is_refused_for_a_task_that_is_not_in_the_manifest(
+        self, verb: str, disposition: str, refused: bool, workspace: Workspace
+    ) -> None:
+        rollouts = SynthTask("rollouts", fed=True)
+        write_log(workspace.logs, rollouts)
+        dynamic_class = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        opened(workspace, dynamic_class, count=2, tasks=[rollouts.identifier])
+
+        code, output = run(
+            verb,
+            dynamic_class,
+            *(
+                ["--disposition", disposition, "--by", "kaia"]
+                if verb == "rule"
+                else ["--action", disposition]
+            ),
+            "--reason",
+            "the search went on without these two",
+        )
+
+        recorded = [
+            event
+            for event in read_journal(workspace.journal).events
+            if event.type == (RULING if verb == "rule" else PROPOSAL)
+        ]
+        if refused:
+            assert code != 0
+            assert "it has samples in rollouts" in " ".join(output.split())
+            assert recorded == []
+        else:
+            assert code == 0, output
+            assert len(recorded) == 1
+
     def test_duplicate_arguments_land_one_ruling(self, workspace: Workspace) -> None:
         # two prefixes naming the same class are one decision, not a ruling
         # immediately superseded by its own copy

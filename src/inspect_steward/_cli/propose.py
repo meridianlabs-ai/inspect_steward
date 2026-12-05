@@ -18,7 +18,7 @@ from .._tend.items import (
     finding_label,
     proposal_summary,
 )
-from .._tend.progress import display_keys
+from .._tend.progress import Progress, display_keys
 from .._workspace import PROPOSAL, append_event
 from .anomalies import (
     listed,
@@ -27,6 +27,7 @@ from .anomalies import (
     persist_windows,
     precedent_lines,
     refuse_dishonest,
+    refuse_rerun_not_in_manifest,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
@@ -80,7 +81,7 @@ def propose_command(
     # deduped, because two prefixes naming one class are one covered class --
     # and because duplicates would shift the id's digest
     targets = list(dict.fromkeys(_matched(anomalies, token) for token in classes))
-    _refused(anomalies, targets, decided)
+    _refused(anomalies, result.progress, targets, decided)
     _cautioned(targets, decided)
 
     # the generation is digest material: the same classes re-proposed after a
@@ -169,13 +170,16 @@ def _matched(anomalies: Anomalies, token: str) -> str:
     raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
 
 
-def _refused(anomalies: Anomalies, targets: list[str], decided: Disposition) -> None:
+def _refused(
+    anomalies: Anomalies, progress: Progress, targets: list[str], decided: Disposition
+) -> None:
     """What may not even be proposed.
 
-    The same disposition matrix `rule` applies — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
+    The same disposition matrix `rule` applies, and the same refusal of a `rerun` for samples in a task that is not in the manifest — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
     """
     refuse_dishonest(targets, decided)
     if decided is Disposition.RERUN:
+        refuse_rerun_not_in_manifest(anomalies, progress, targets)
         flagged = sorted(
             {
                 anomaly.class_key

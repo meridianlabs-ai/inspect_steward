@@ -20,9 +20,11 @@ from .._anomaly.model import (
     Disposition,
     Ruling,
     honest,
+    tasks_not_in_manifest,
 )
 from .._evalset.classify import kind_of, matching_keys
 from .._tend.items import finding_label, precedent_line
+from .._tend.progress import Progress, display_keys
 from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
@@ -59,6 +61,39 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
         f"behind {kinds} — rerun, accept (with --effect), "
         f"and dismiss are the answers that fit"
     )
+
+
+def refuse_rerun_not_in_manifest(
+    anomalies: Anomalies, progress: Progress, targets: list[str]
+) -> None:
+    """Refuse a `rerun` of a class that has samples in a task that is not in the manifest.
+
+    Steward cannot re-run such samples (`_anomaly.model.tasks_not_in_manifest`). `refuse_dishonest` checks a disposition against the kind of the class; this checks a `rerun` against the tasks the samples of the class are in.
+
+    Args:
+        anomalies: The run's anomalies.
+        progress: The run's task rows, which say which tasks are in the manifest.
+        targets: The class keys a `rerun` is about to be recorded for.
+
+    Raises:
+        click.ClickException: Naming the first such class and its tasks that are not in the manifest.
+    """
+    # `TaskProgress.name` is `None` exactly when the task is not in the manifest
+    manifest_tasks = {row.identifier for row in progress.rows if row.name is not None}
+    display = display_keys(progress)
+    for anomaly in anomalies.open:
+        if anomaly.class_key not in targets:
+            continue
+        missing = tasks_not_in_manifest(anomaly, manifest_tasks)
+        if missing:
+            tasks = ", ".join(display.get(task, task) for task in missing)
+            raise click.ClickException(
+                f"rerun is refused for {anomaly.class_key}: it has samples in "
+                f"{tasks}, and Steward can only re-run samples of a task in "
+                f"the run's definition — a dynamic task is added while the "
+                f"run is running, and Steward launches no worker for it — "
+                f"exclude, zero, score, and dismiss are the answers that fit"
+            )
 
 
 def persist_windows(

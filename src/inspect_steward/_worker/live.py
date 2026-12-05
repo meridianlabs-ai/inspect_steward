@@ -250,9 +250,9 @@ class LiveTarget:
 
     @property
     def only(self) -> str | None:
-        """The one task this worker is running, or `None` where it is running several.
+        """The one task this worker was given, or `None` where it was given several.
 
-        What lets a worker at the default width skip correlation entirely: with one task there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
+        What lets a worker at the default width skip correlation for its own task: with one there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
         """
         return self.identifiers[0] if len(self.identifiers) == 1 else None
 
@@ -420,8 +420,7 @@ async def _read(
 
     live: list[LiveTask] = []
     claimed = frozenset(model for row in rows if (model := _text(row.get("model"))))
-    for row in rows:
-        identifier = _identify(row, target, locations)
+    for row, identifier in zip(rows, _identify(rows, target, locations), strict=True):
         if identifier is None:
             # a row this worker is running that nothing can name. Dropped
             # rather than guessed at: the cost is one row's live columns for
@@ -463,17 +462,26 @@ async def _read(
 
 
 def _identify(
-    row: dict[str, object], target: LiveTarget, locations: Mapping[str, str]
-) -> str | None:
-    """Which of a worker's tasks this row is.
+    rows: list[dict[str, object]], target: LiveTarget, locations: Mapping[str, str]
+) -> list[str | None]:
+    """The task identifier for each of a worker's rows, or `None` for a row that cannot be matched.
 
-    A worker holding one task needs no correlation and gets none, which keeps the default width free of a lookup that can fail. Beyond that the log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold.
+    A row is matched by the log it is writing, because the log location is the only field that both the control channel and Steward's own observation have. This matches the worker's own tasks, and also a dynamic task that one of them added to the eval, which the worker reports as a separate row.
+
+    A worker that was given one task may report it before its log is in the observation. If no row matched that task, the first unmatched row is taken to be it, which keeps the default width free of a lookup that can fail. A row that has a log location is preferred: a creator is already running, and so has a log, by the time it adds a dynamic task, while the dynamic task is listed from that moment and has no log until its first sample starts. This keeps the dynamic task's row from being taken for the worker's own task.
     """
-    if (only := target.only) is not None:
-        return only
-    location = _text(row.get("log_location"))
-    identifier = locations.get(location) if location else None
-    return identifier if identifier in target.identifiers else None
+    identifiers: list[str | None] = []
+    for row in rows:
+        location = _text(row.get("log_location"))
+        identifiers.append(locations.get(location) if location else None)
+    if (only := target.only) is not None and only not in identifiers:
+        unmatched = sorted(
+            (n for n, identifier in enumerate(identifiers) if identifier is None),
+            key=lambda n: not _text(rows[n].get("log_location")),
+        )
+        if unmatched:
+            identifiers[unmatched[0]] = only
+    return identifiers
 
 
 async def _get(client: httpx.AsyncClient, path: str) -> object:
