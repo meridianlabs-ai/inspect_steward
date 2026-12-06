@@ -49,6 +49,7 @@ from .._evalset.manifest import (
 from .._evalset.observe import (
     ObservedLogs,
     ObservedTasks,
+    TaskObservation,
     TaskState,
     UnreadableLog,
     observe_logs,
@@ -287,6 +288,9 @@ class TendResult:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+
+    archived_from: list[str] = field(default_factory=list[str])
+    """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
 
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
@@ -1251,8 +1255,8 @@ def _turn(
     reused, unverified = reused_samples(observed, found)
     scanned = coverage(
         observed,
-        found.recorded,
-        by_scanner=found.answered,
+        found.answered,
+        unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
         scanning=bool(manifest.scan is not None and scan_id is not None),
@@ -1540,6 +1544,7 @@ def _turn(
             spawned=acted.spawned,
             reaped=acted.reaped,
             archived=acted.archived,
+            archived_from=acted.archived_from,
             failures=acted.failures,
         ),
         observed,
@@ -1792,6 +1797,7 @@ class _Acted:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+    archived_from: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
 
     journalled: bool = False
@@ -1885,6 +1891,7 @@ def _carry_out(
                     archived=destination,
                 )
                 acted.archived.append(destination)
+                acted.archived_from.append(action.location)
                 acted.journalled = True
     except Exception as ex:
         _failed(workspace, acted, _describe(action), ex)
@@ -2648,7 +2655,10 @@ def _findings(
     try:
         return (
             scan_findings(
-                scan_dir, scanners=scanners, attempts=scan_attempts(observed, logs)
+                scan_dir,
+                scanners=scanners,
+                attempts=scan_attempts(observed, logs),
+                beside=logs_beside_run(observed),
             ),
             folded_at,
         )
@@ -2686,32 +2696,64 @@ def _current_locations(observed: ObservedTasks) -> dict[str, str]:
     }
 
 
+def logs_beside_run(observed: ObservedTasks) -> frozenset[str]:
+    """The logs in the directory that are not a log of one of the run's tasks, keyed the way a scan row names them (`_scan.findings.log_key`).
+
+    Every log of a task that is not counted: an orphan's and a dynamic task's. The complement of `_tend.detect.scan_attempts` among the logs that read, and what `scan_findings` is told so that it can tell a row about one of these (dropped) from a row naming a log that has left the directory (`ScanFindings.unplaced`). A log that would not read is in neither set, because nothing says which task it is a log of.
+    """
+    return frozenset(
+        log_key(attempt.location)
+        for task in observed.tasks
+        if not task.counted
+        for attempt in task.attempts
+    )
+
+
 def reused_samples(
     observed: ObservedTasks, found: ScanFindings
 ) -> tuple[dict[str, frozenset[str]], frozenset[str]]:
-    """Per resumed task with scan rows, the sample uuids its current log actually holds — and the ones that would not read.
+    """Per task whose scan rows may name another log than its current one, the sample uuids its current log actually holds — and the ones that would not read.
 
-    **The one read this turn pays that no other part of it needs**, and it is gated twice so it stays a handful of logs rather than a directory. A task with **no superseded attempt** is skipped: its rows and its log name the same file, so the location test is already exact and a summaries read would buy nothing. A task with **no scan rows** is skipped for the same reason from the other side — nothing scan-shaped exists to be stranded, and its coverage is zero however it is computed.
+    A scan row is about a sample, and the sample's uuid is the only identity that survives a retry: the new log carries the samples that already succeeded under their original uuids, and their rows still name the file the scanner read them from. So whether such a row is about a sample in the results is answered by the uuids the task's current log holds, which costs one summaries read per task.
 
-    What is left is the shape the hazard actually lives in: a task that was retried, whose new log carries the samples that already succeeded under their original uuids, whose scan rows still name the file the scanner read them from. Both readers of this take it — coverage's numerator and `in_results`' narrowing — because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
+    **The one read this turn pays that no other part of it needs**, so it is paid only where a row naming another log could change the answer (`_rows_elsewhere`), which keeps it to a handful of logs rather than a directory. For every other task each row names the current log, and the count of rows is already exact.
 
-    **A log that would not read is returned separately, because the two readers owe it opposite answers.** For the narrowing, absent is right: fall back to the location test, which loses nothing that was already found. For coverage it is the one thing that must not be treated as absent — absent means *this task was never resumed, so counting the rows is exact*, and here the rows are the union across attempts and counting them can report a run as fully scanned over samples it replaced.
+    Both readers of this take it — coverage's numerator and `in_results`' narrowing — because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
+
+    **A log that would not read is returned separately, because the two readers owe it opposite answers.** For the narrowing, absent is right: fall back to the location test, which loses nothing that was already found. For coverage it is the one thing that must not be treated as absent — absent means *every row names the current log, so counting the rows is exact*, and here the rows are the union across attempts and counting them can report a run as fully scanned over samples it replaced.
 
     Returns:
-        The uuid sets that read, and the identifiers of the resumed tasks whose current log did not.
+        The uuid sets that read, and the identifiers of the tasks that needed one and whose current log did not.
     """
     reused: dict[str, frozenset[str]] = {}
     unverified: set[str] = set()
     for task in observed.counted:
-        if task.current is None or not task.superseded:
-            continue
-        if task.identifier not in found.recorded:
+        if task.current is None or not _rows_elsewhere(task, found):
             continue
         if (uuids := sample_uuids(task.current.location)) is not None:
             reused[task.identifier] = uuids
         else:
             unverified.add(task.identifier)
     return reused, frozenset(unverified)
+
+
+def _rows_elsewhere(task: TaskObservation, found: ScanFindings) -> bool:
+    """Whether a scan row that does not name this task's current log may be about a sample in it.
+
+    Two cases, and a task in neither has every one of its rows under its current log.
+
+    **An earlier attempt is in the directory and the task has rows.** The rows are filed under the task whichever of its logs they name (`ScanFindings.answered`), so they are the union across attempts: some may be about samples the current log replaced, and some about samples it reused.
+
+    **A scanner has rows naming a log that is not in the directory, and falls short of this task's samples on the rows filed under it.** A signoff archives a superseded attempt, and the rows of the samples a retry reused from it then name a log nothing in the directory accounts for (`ScanFindings.unplaced`). Any task that scanner has not fully answered for may be the one those rows are about. A task the scanner already covers in full is not asked, and neither is any task while no scanner has such rows, which is every tend of a run that has archived nothing it scanned.
+    """
+    assert task.current is not None
+    if task.superseded and task.identifier in found.recorded:
+        return True
+    landed = task.current.total_samples
+    return any(
+        found.unplaced[scanner] and len(answered.get(task.identifier, ())) < landed
+        for scanner, answered in found.answered.items()
+    )
 
 
 def scan_coverage(
@@ -2722,12 +2764,15 @@ def scan_coverage(
     For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows and prunes the rows of samples that are in no log left in the directory, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
 
     Args:
-        observed: The observation the turn before the finalize read, from before signoff's curation moved anything. A reused sample's scan row names the superseded log the scanner read it from, and this observation still says which task that log was an attempt of.
+        observed: The observation the turn before the finalize read. Signoff's curation has moved superseded attempts out of the directory since, and the count does not depend on that: the current log of each counted task is never moved, and a row naming a log that has left is counted by the uuid of its sample, the same way whether this observation still lists that log or not.
         scan_dir: The run's scan directory.
         scanners: The scanner names this run records under.
 
     Returns:
         The coverage of the run's results by the rows the scan directory holds.
+
+    Raises:
+        Exception: Whatever the storage raises where the scan directory as a whole will not read. One scanner's file that will not read costs that scanner's rows and does not raise (`scan_findings`).
     """
     found = scan_findings(
         scan_dir,
@@ -2737,12 +2782,13 @@ def scan_coverage(
             for task in observed.counted
             for attempt in task.attempts
         },
+        beside=logs_beside_run(observed),
     )
     reused, unverified = reused_samples(observed, found)
     return coverage(
         observed,
-        found.recorded,
-        by_scanner=found.answered,
+        found.answered,
+        unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
         scanning=True,

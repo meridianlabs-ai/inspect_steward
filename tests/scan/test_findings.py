@@ -326,6 +326,32 @@ def test_a_row_naming_a_log_the_run_no_longer_owns_is_dropped(
     assert findings.instances == []
 
 
+@pytest.mark.parametrize(
+    ("beside", "unplaced"),
+    [
+        # the log has left the directory: a retry may have carried its samples
+        # into a current log, so the transcript is kept for coverage to place
+        pytest.param([], {"u7"}, id="a_log_that_is_not_in_the_directory"),
+        # an orphan's or a dynamic task's log, still in the directory: its
+        # samples are in no log of the run's tasks
+        pytest.param(["gone_cybench_bbb.eval"], set[str](), id="a_log_beside_the_run"),
+    ],
+)
+def test_a_row_naming_a_log_that_is_not_the_run_s_is_filed_under_no_task(
+    tmp_path: Path, beside: list[str], unplaced: set[str]
+) -> None:
+    found = scan_findings(
+        scan_dir_with(tmp_path, [row(uuid="u7", uri="/logs/gone_cybench_bbb.eval")]),
+        scanners=SCANNERS,
+        attempts=attempts(),
+        beside=beside,
+    )
+
+    assert found.instances == []
+    assert found.answered == {"scoring_integrity": {}, "quiet": {}}
+    assert found.unplaced == {"scoring_integrity": unplaced, "quiet": set()}
+
+
 def test_the_join_survives_the_two_spellings_of_one_path(tmp_path: Path) -> None:
     # the worker records `absolute_file_path(...)` from inside the eval while
     # observation gets its location from the listing, and on a machine whose

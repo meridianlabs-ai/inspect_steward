@@ -112,12 +112,12 @@ def in_results(
 
     The ordinary answer is *its log is the task's current attempt*, and for everything read out of a log that is exact. A **scan** row is the exception, and the hazard is invisible until it costs a finding: after a retry the new log carries the samples that already succeeded, keeping their uuids, but their scan rows still name the file the scanner read them from — the superseded one. Under the location test alone a scanner's finding on a reused sample silently leaves the results, taking with it the ruling that was supposed to cover it.
 
-    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set for the tasks it was paid for — a resumed task with scan rows — and a task absent from it is one whose rows and log agree exactly, which is most of them.
+    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set for the tasks it was paid for — those whose scan rows may name another log than the current one — and a task absent from it is one whose rows and log agree exactly, which is most of them.
 
     Args:
         instance: The instance to place.
         current: Task identifier to its current attempt's log location.
-        reused: Per resumed task, the sample uuids its current log actually holds (`sample_uuids`).
+        reused: Per task it was read for, the sample uuids its current log actually holds (`sample_uuids`).
 
     Returns:
         Whether the row it describes is part of what the run reports.
@@ -248,7 +248,7 @@ def sample_uuids(location: str) -> frozenset[str] | None:
 
     **The only stable identity a resumed task has.** A retry writes a new log carrying the samples that already succeeded — same uuid, new file — beside fresh attempts at the ones that failed, and the header records neither set. So *which samples are in the results* is a question only the summaries answer, and answering it any other way is a count that is wrong by exactly the reused population (scheduling.md §4.2).
 
-    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow: the caller pays it only for a task that was actually resumed *and* has scan rows, which is a handful of logs in a run rather than a directory. `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
+    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow: the caller pays it only for a task whose scan rows may name another log than its current one (`_tend.turn.reused_samples`), which is a handful of logs in a run rather than a directory. `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
     """
     try:
         summaries = read_eval_log_sample_summaries(location)

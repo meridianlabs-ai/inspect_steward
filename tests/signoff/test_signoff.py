@@ -33,9 +33,7 @@ from inspect_steward._signoff import (
     check,
     signoff,
 )
-from inspect_steward._signoff.sign import _uncovered_exception
 from inspect_steward._tend import Verdict, collect_markdown, status
-from inspect_steward._tend.coverage import Coverage, TaskCoverage
 from inspect_steward._tend.detect import detect
 from inspect_steward._tend.items import UNREADABLE
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
@@ -665,6 +663,21 @@ def test_a_paused_run_curates_the_orphans_its_tends_left_behind(
     assert len(list(Path(archive_dir(str(workspace.logs))).iterdir())) == 1
 
 
+def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
+    tmp_path: Path,
+) -> None:
+    """The turn inside signoff archives an orphan's log after it has observed the directory, so curation is not asked to move it again."""
+    workspace = done(tmp_path)
+    orphan = write_log(workspace.logs, SynthTask("dropped", samples=5))
+
+    result = sign(workspace)
+
+    assert result.signature is not None
+    assert not orphan.exists()
+    assert result.warnings == []
+    assert result.curated is not None and result.curated.failures == []
+
+
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 
@@ -1248,6 +1261,23 @@ class TestNothingToSign:
         assert kinds(result) == [EMPTY]
         assert "not one sample" in result.blockers[0].summary
 
+    def test_samples_in_a_dynamic_task_s_log_alone_are_not_results(
+        self, tmp_path: Path
+    ) -> None:
+        # a dynamic task's log is signed over and is not a result, so its
+        # samples do not give a run whose own tasks produced none a subject
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [EMPTY_TASK])
+        write_log(workspace.logs, EMPTY_TASK, samples=[], run_id="run-1")
+        write_log(
+            workspace.logs, SynthTask("rollouts", samples=3, fed=True), run_id="run-1"
+        )
+
+        result = sign(workspace)
+
+        assert kinds(result) == [EMPTY]
+        assert "not one sample" in result.blockers[0].summary
+
     def test_a_run_that_has_not_started_is_unsettled_rather_than_empty(
         self, tmp_path: Path
     ) -> None:
@@ -1309,41 +1339,152 @@ class TestTheCoverageTheSignatureWasTakenOver:
         assert result.signature is not None
         assert result.signature.exceptions == ()
 
-    @pytest.mark.parametrize(
-        ("covered", "line"),
-        [
-            pytest.param(
-                Coverage(scanned=4, landed=4, scanners={"a": 4, "b": 4}),
-                None,
-                id="every_scanner_reached_everything",
-            ),
-            # `scanned` is 0 because no sample has both answers; the line says
-            # which scanner is the one that fell short
-            pytest.param(
-                Coverage(scanned=0, landed=4, scanners={"a": 4, "b": 0}),
-                "scan coverage: of 4 transcripts, b reviewed 0",
-                id="one_scanner_short",
-            ),
-            pytest.param(
-                Coverage(
-                    by_task={
-                        "t1": TaskCoverage(scanned=3, landed=4),
-                        "t2": TaskCoverage(scanned=0, landed=6, known=False),
-                    },
-                    scanned=3,
-                    landed=4,
-                    scanners={"a": 3},
-                ),
-                "scan coverage: of 4 transcripts, a reviewed 3; could not be "
-                "checked for 1 task whose current log would not read",
-                id="a_task_that_could_not_be_checked",
-            ),
-        ],
-    )
-    def test_the_line_names_each_scanner_that_fell_short_and_what_was_not_checked(
-        self, covered: Coverage, line: str | None
+    def reused(self, root: Path, *, scanners: tuple[str, ...] = ()) -> Workspace:
+        """A run whose first attempt was scanned in full and whose retry reused all four samples.
+
+        Each sample is in the retry's log under its own uuid, and its scan row names the first attempt, which signoff archives.
+
+        Args:
+            root: Where the workspace goes.
+            scanners: Further scanners the run records under, which answer for nothing.
+        """
+        from inspect_steward._evalset.manifest import ManifestScan
+        from inspect_steward._scan import sync_scan
+
+        from ..anomaly.test_scan_items import MATERIAL, SCAN_ID, record
+
+        create_workspace(root, git=False)
+        workspace, manifest = prepared(root, [TASK])
+        material = ManifestScan(
+            spec=None,
+            scans=None,
+            injected={
+                **(MATERIAL.injected or {}),
+                **{name: {"name": f"inspect_steward/{name}"} for name in scanners},
+            },
+        )
+        write_manifest(
+            manifest.model_copy(update={"scan": material, "eval_set_id": SCAN_ID}),
+            workspace.manifest,
+        )
+        initialize_scan(material, log_dir=str(workspace.logs), scan_id=SCAN_ID)
+        samples = [SynthSample(id=f"s{n}") for n in range(4)]
+        first = write_log(
+            workspace.logs, TASK, created="2026-01-01T00:00:00+00:00", samples=samples
+        )
+        for sample in samples:
+            record(workspace, str(first), uuid=sample.uuid, value=False, label=None)
+        write_log(
+            workspace.logs, TASK, created="2026-01-02T00:00:00+00:00", samples=samples
+        )
+        sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
+        return workspace
+
+    def test_the_line_names_the_scanner_that_fell_short(self, tmp_path: Path) -> None:
+        # no sample has both scanners' answers, so the count of fully scanned
+        # samples is zero. The line says which scanner is the one that fell short
+        workspace = self.reused(tmp_path, scanners=("thorough",))
+
+        result = sign(workspace)
+
+        assert result.signature is not None
+        assert result.signature.exceptions == (
+            "scan coverage: of 4 transcripts, thorough reviewed 0",
+        )
+
+    def test_the_line_names_a_task_whose_coverage_could_not_be_checked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert _uncovered_exception(covered) == line
+        # the retry's log will not give up its sample uuids, so whether the
+        # rows under the first attempt are about samples still in the results
+        # is not known. The task is in neither number, and the line says so
+        workspace = self.reused(tmp_path)
+
+        def unreadable(location: str) -> frozenset[str] | None:
+            return None
+
+        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
+        result = sign(workspace)
+
+        assert result.signature is not None
+        assert result.signature.exceptions == (
+            "scan coverage: could not be checked for 1 task whose current log "
+            "would not read",
+        )
+
+    def test_a_second_signature_counts_the_reused_samples_as_the_first_did(
+        self, tmp_path: Path
+    ) -> None:
+        # the first signoff archives the attempt the scan rows name. The rows
+        # are about samples the current log holds, so the turn after it and a
+        # second signature count them as the first did
+        workspace = self.reused(tmp_path)
+
+        first = sign(workspace)
+        after = status(workspace).coverage
+        second = sign(workspace, again=True)
+
+        assert first.curated is not None and len(first.curated.moved) == 1
+        assert first.signature is not None and first.signature.exceptions == ()
+        assert (after.scanned, after.landed) == (4, 4)
+        assert second.signature is not None and second.signature.exceptions == ()
+
+    def test_a_signature_after_a_refused_finalize_counts_the_reused_samples(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the refused attempt has already archived the first log, so the
+        # signoff that then signs reads a directory without it
+        import importlib
+
+        module = importlib.import_module("inspect_steward._signoff.sign")
+        workspace = self.reused(tmp_path)
+        real = module.finalize_scan
+        failing = [True]
+
+        def once(**kwargs: Any) -> Any:
+            if failing:
+                failing.clear()
+                raise OSError("the store hiccupped")
+            return real(**kwargs)
+
+        monkeypatch.setattr(module, "finalize_scan", once)
+        refused = sign(workspace)
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert refused.curated is not None and len(refused.curated.moved) == 1
+        assert signed.signature is not None and signed.signature.exceptions == ()
+
+    def test_folded_rows_that_will_not_read_back_refuse_and_the_retry_signs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count is taken after curation and the finalize, and ahead of the
+        # signature. A scan directory that will not answer then is a refusal
+        # an operator reads, nothing is signed, and the signoff run again
+        # counts the samples whose first log the refused one archived
+        import importlib
+
+        module = importlib.import_module("inspect_steward._signoff.sign")
+        workspace = self.reused(tmp_path)
+        real = module.scan_coverage
+        failing = [True]
+
+        def once(*args: Any) -> Any:
+            if failing:
+                failing.clear()
+                raise PermissionError("expired credentials listing the scan directory")
+            return real(*args)
+
+        monkeypatch.setattr(module, "scan_coverage", once)
+        refused = sign(workspace)
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert "could not be read back" in refused.blockers[0].summary
+        assert "run it again" in refused.blockers[0].remedy
+        assert refused.signature is None
+        assert refused.curated is not None and len(refused.curated.moved) == 1
+        assert signed.signature is not None and signed.signature.exceptions == ()
 
     NOTHING_REVIEWED = (
         "scan coverage: of 4 transcripts, scoring_integrity reviewed 0",

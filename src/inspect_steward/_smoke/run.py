@@ -62,7 +62,7 @@ from .._store import StoreError, satisfied, store_location
 from .._tend.coverage import coverage
 from .._tend.detect import scan_attempts
 from .._tend.notify import notify_failure
-from .._tend.turn import reused_samples
+from .._tend.turn import logs_beside_run, reused_samples
 from .._worker import Fleet, resolve_eval_set_id
 from .._worker.inflight import RunningWorker, resolve_inflight
 from .._worker.stop import StopRequest, stop_workers
@@ -564,6 +564,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
         directory,
         scanners=plan.scanners,
         attempts=scan_attempts(observed, logs),
+        beside=logs_beside_run(observed),
     )
     errors.extend(
         f"{one.what} {one.location}: {one.reason}" for one in found.unreadable
@@ -576,8 +577,8 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     reused, unverified = reused_samples(observed, found)
     reached = coverage(
         observed,
-        found.recorded,
-        by_scanner=found.answered,
+        found.answered,
+        unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
         scanning=True,

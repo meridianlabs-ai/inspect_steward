@@ -9,7 +9,7 @@ A scanner result is a *reading*, and workflow.md §12.6 is right that no thresho
 **One parquet per scanner, and one failing file costs its scanner — visibly.** A directory of them is read scanner by scanner, so a file written by a version whose schema this one does not know takes its own scanner's findings down and leaves the rest of the census intact. But it is *reported*, on `_evalset.instances`' reasoning about a log that will not read: a parquet nobody could open is indistinguishable from a scanner that flagged nothing, and swallowing it would let a run be signed on the assumption that nothing was found. So a read failure becomes an `UnreadableLog` and travels the path that already exists for one — the agent's item, the signoff blocker, and the acknowledgment that turns it into a named caveat.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,22 +63,32 @@ class ScanFindings:
     )
     """Per scanner, per task identifier, the transcripts that scanner has recorded. `recorded` is the intersection of these across scanners; coverage reads them apart to say which scanner fell short (`_tend.coverage.Coverage.scanners`). One entry per configured scanner, empty for one with no rows or with rows that would not read."""
 
+    unplaced: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
+    """Per scanner, the transcripts of its rows that name a log which is not in the log directory.
+
+    A retry copies the samples that already finished into its new log under the same uuids, and their scan rows go on naming the log the scanner read them from. Once that log has left the directory (a signoff archives a superseded attempt) nothing in the directory says which task such a row is about, so the row cannot be filed under a task in `answered`. Its transcript is the sample's uuid, and that is still enough to count it: coverage counts it for the task whose current log holds that uuid (`_tend.coverage`). No finding is composed from such a row, because an instance needs the attempt its row names.
+
+    One entry per configured scanner, as in `answered`.
+    """
+
 
 def scan_findings(
     scan_dir: str,
     *,
     scanners: tuple[str, ...],
     attempts: Mapping[str, LogAttempt],
+    beside: Collection[str] = frozenset(),
 ) -> ScanFindings:
     """Every flagged sample the scan directory holds, as anomaly instances.
 
     Args:
         scan_dir: The run's scan directory.
         scanners: The scanner names this run records under, from the committed merge — so a scanner that has recorded nothing yet is absent rather than an error.
-        attempts: The run's own log attempts, keyed by log **basename**. A row naming a log this mapping does not hold is dropped: it belongs to an orphan on its way to the archive, and an orphan's findings are not this run's. A *superseded* attempt's rows are kept, exactly as `classed_instances` keeps a superseded log's errored samples — the census carries the run's whole history and the narrowing to what is in the results happens once, at the reporting layer (`rulings.affected_refs`).
+        attempts: The run's own log attempts, keyed by log **basename**. A *superseded* attempt's rows are kept, exactly as `classed_instances` keeps a superseded log's errored samples — the census carries the run's whole history and the narrowing to what is in the results happens once, at the reporting layer (`rulings.affected_refs`).
+        beside: The basenames of the logs in the directory that are not the run's own: an orphan's, on its way to the archive, and a dynamic task's. A row naming one of them is dropped, because its sample is in no log of the run's tasks and its findings are not this run's. Naming them only saves work: a row left out of both mappings is kept in `ScanFindings.unplaced` and counted for a task only where that task's current log holds its sample, which a sample of one of these logs never is.
 
     Returns:
-        The findings, the transcripts each task has recorded, and any scanner whose parquet would not read.
+        The findings, the transcripts each task has recorded, the transcripts of rows naming a log that is in neither `attempts` nor `beside` (`ScanFindings.unplaced`), and any scanner whose parquet would not read.
     """
     root = UPath(scan_dir)
     found = ScanFindings()
@@ -93,6 +103,7 @@ def scan_findings(
             # never started. That is the added-scanner gap (exec §13 item 9)
             # and it is exactly what must stay visible
             found.answered[scanner] = {}
+            found.unplaced[scanner] = set()
             continue
         try:
             rows = read_columns(parquet, FINDING_COLUMNS)
@@ -113,27 +124,37 @@ def scan_findings(
             # unreadable file; the coverage figure simply does not claim
             # otherwise while it stands
             found.answered[scanner] = {}
+            found.unplaced[scanner] = set()
             continue
-        found.answered[scanner] = _answered(rows, attempts=attempts)
+        found.answered[scanner], found.unplaced[scanner] = _answered(
+            rows, attempts=attempts, beside=beside
+        )
         found.instances.extend(_instances(rows, scanner=scanner, attempts=attempts))
     found.recorded.update(_covered(list(found.answered.values())))
     return found
 
 
 def _answered(
-    rows: list[dict[str, Any]], *, attempts: Mapping[str, LogAttempt]
-) -> dict[str, set[str]]:
-    """One scanner's transcripts, per task — read off the rows already in hand.
+    rows: list[dict[str, Any]],
+    *,
+    attempts: Mapping[str, LogAttempt],
+    beside: Collection[str],
+) -> tuple[dict[str, set[str]], set[str]]:
+    """One scanner's transcripts — per task, and those no task can be named for — read off the rows already in hand.
 
-    Free: every row of the projection carries the log it names and the transcript it is about, and the caller's `attempts` map already turns the first into a task. A row naming a log the run does not own is dropped exactly as a finding is.
+    Free: every row of the projection carries the log it names and the transcript it is about, and the caller's `attempts` map already turns the first into a task. A row naming a log in `beside` is dropped exactly as a finding is. A row naming a log that is in neither is about a sample whose log has left the directory, and its transcript is returned apart (`ScanFindings.unplaced`).
     """
     answered: dict[str, set[str]] = {}
+    unplaced: set[str] = set()
     for row in rows:
-        attempt = attempts.get(log_key(row["transcript_source_uri"]))
-        if attempt is None:
-            continue
-        answered.setdefault(attempt.identifier, set()).add(_text(row["transcript_id"]))
-    return answered
+        key = log_key(row["transcript_source_uri"])
+        transcript = _text(row["transcript_id"])
+        attempt = attempts.get(key)
+        if attempt is not None:
+            answered.setdefault(attempt.identifier, set()).add(transcript)
+        elif key not in beside and transcript:
+            unplaced.add(transcript)
+    return answered, unplaced
 
 
 def _covered(answered: list[dict[str, set[str]]]) -> dict[str, set[str]]:
