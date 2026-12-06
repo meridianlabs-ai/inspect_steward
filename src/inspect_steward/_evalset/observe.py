@@ -340,6 +340,22 @@ class TaskObservation:
     """For a dynamic task, what `creator_logs` say about whether its log belongs to the run. `None` for any other task."""
 
     @property
+    def dynamic(self) -> bool:
+        """Whether these are the logs of a dynamic task, whatever has happened to its creator.
+
+        True of the log itself, so it does not change when a relaunch drops the creator and the state goes from `DYNAMIC` to `ORPHANED`, or when a log in the directory stops reading. It is the question to ask about how the task runs: a dynamic task is started by its creator and never given to a worker, and its `max_samples` is never Steward's to tune. Whether its samples are reported with the run is a second question (`run_dynamic`).
+        """
+        return self.run_match is not None
+
+    @property
+    def run_dynamic(self) -> bool:
+        """Whether these are the logs of a dynamic task that is known to belong to the run (`RunMatch.MATCHED`).
+
+        The one population of dynamic work that is reported: its errored samples are classed, and its samples are the ones in the dynamic clause of the totals line and in the scoring note's sentence about dynamic tasks. False for a dynamic task's log kept only because a log is unreadable, and for one whose creator left the definition.
+        """
+        return self.run_match is RunMatch.MATCHED
+
+    @property
     def counted(self) -> bool:
         """Whether this is one of the run's tasks, so that the samples of its current log are the run's results.
 

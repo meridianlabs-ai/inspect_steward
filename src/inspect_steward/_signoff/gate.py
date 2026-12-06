@@ -96,13 +96,18 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
         blockers.append(
             Blocker(
                 kind=ORPHANS,
+                # one item per task a worker was given (`_tend.items._orphans`),
+                # so the count is of tasks: several of them can be one worker's
                 summary=(
-                    f"{len(orphans)} worker{'s' if len(orphans) != 1 else ''} "
-                    f"{'are' if len(orphans) != 1 else 'is'} still running a "
-                    f"task the definition no longer names, so which logs are "
-                    f"superseded is not yet settled"
+                    f"{len(orphans)} task{'s' if len(orphans) != 1 else ''} the "
+                    f"definition no longer names "
+                    f"{'are' if len(orphans) != 1 else 'is'} still running, so "
+                    f"which logs are superseded is not yet settled"
                 ),
-                remedy="wait for them to exit, or stop them",
+                remedy=(
+                    f"wait for {'their workers' if len(orphans) != 1 else 'its worker'} "
+                    f"to exit, or stop {'them' if len(orphans) != 1 else 'it'}"
+                ),
             )
         )
     if open_windows := list(result.anomalies.open):
