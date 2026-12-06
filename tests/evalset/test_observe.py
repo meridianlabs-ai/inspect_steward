@@ -21,6 +21,7 @@ from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
 from inspect_steward._evalset.observe import (
     IncompleteReason,
     ObservedLogs,
+    RunMatch,
     TaskState,
     observe_logs,
     observe_tasks,
@@ -183,22 +184,42 @@ FED = SynthTask("rollouts", fed=True)
 
 
 @pytest.mark.parametrize(
-    ("creator", "creator_run", "fed", "expected"),
+    ("creator", "creator_run", "fed", "expected", "match", "creators"),
     [
         pytest.param(
-            TASK, "run-1", FED, TaskState.DYNAMIC, id="creator_in_the_manifest"
+            TASK,
+            "run-1",
+            FED,
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+            [TASK.identifier],
+            id="creator_in_the_manifest",
         ),
         pytest.param(
-            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, id="not_fed"
+            TASK,
+            "run-1",
+            SynthTask("added"),
+            TaskState.ORPHANED,
+            None,
+            [],
+            id="not_fed",
         ),
         pytest.param(
-            TASK, "run-2", FED, TaskState.ORPHANED, id="no_manifest_log_with_its_run_id"
+            TASK,
+            "run-2",
+            FED,
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+            [],
+            id="no_log_with_its_run_id",
         ),
         pytest.param(
             SynthTask("removed"),
             "run-1",
             FED,
             TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+            [SynthTask("removed").identifier],
             id="creator_not_in_the_manifest",
         ),
     ],
@@ -209,8 +230,12 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
     creator_run: str,
     fed: SynthTask,
     expected: TaskState,
+    match: RunMatch | None,
+    creators: list[str],
 ) -> None:
     """A fed task's log matches no manifest task, so it is matched to its creator's log by the `run_id` they share.
+
+    The observation carries the logs it was matched to and what they say. A creator that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that creator's worker is alive.
 
     The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
     """
@@ -221,21 +246,31 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
     added = next(task for task in observed.tasks if task.identifier == fed.identifier)
 
     assert added.state is expected
+    assert added.run_match is match
+    assert [log.identifier for log in added.creator_logs] == creators
     assert added.task is None and added.required_samples is None
 
 
+@pytest.mark.parametrize(
+    ("creator_run", "match"),
+    [
+        pytest.param("run-1", RunMatch.MATCHED, id="creator_s_log_was_read"),
+        pytest.param("run-2", RunMatch.UNDETERMINED, id="creator_s_log_not_found"),
+    ],
+)
 def test_a_fed_task_s_log_is_not_an_orphan_while_a_log_cannot_be_read(
-    tmp_path: Path,
+    tmp_path: Path, creator_run: str, match: RunMatch
 ) -> None:
-    """The log that cannot be read may be the creator's, and an orphan is archived."""
+    """The log that cannot be read may be the creator's, and an orphan is archived. So the fed log is kept, and it is marked as not known to belong to the run unless its creator's log was read."""
     write_unreadable(tmp_path)
+    write_log(tmp_path, TASK, run_id=creator_run)
     write_log(tmp_path, FED, run_id="run-1")
 
     observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
 
-    assert [task.state for task in observed.tasks] == [
-        TaskState.MISSING,
-        TaskState.DYNAMIC,
+    assert [(task.state, task.run_match) for task in observed.tasks] == [
+        (TaskState.COMPLETE, None),
+        (TaskState.DYNAMIC, match),
     ]
 
 
