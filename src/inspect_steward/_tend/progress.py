@@ -112,6 +112,12 @@ class TaskProgress:
     state: TaskState = TaskState.MISSING
     identifier: str = ""
 
+    counted: bool = True
+    """Whether this row's samples are the run's results (`TaskObservation.counted`).
+
+    False for a dynamic task and for an orphan. Such a row is shown in every table, and its samples are left out of every figure about the run as a whole (`Progress`).
+    """
+
     completed: int = 0
     """Samples finished without error."""
 
@@ -349,6 +355,7 @@ def _row(
         model=task.task.model if task.task is not None else None,
         state=task.state,
         identifier=task.identifier,
+        counted=task.counted,
         completed=completed,
         total=total,
         errored=errored,
@@ -404,11 +411,11 @@ def _queued(
 
     **Derived where no worker is answering, rather than left at zero.** A worker reports its own queue and is the better source while there is one, but most of a sweep is not running at any moment — and a table where the queue column appears only for the tasks that happen to have a live worker is a column that comes and goes between one post and the next. What a reader wants from it is the same either way: how much of this is still to come.
 
-    A task nothing will run has no queue. That is a finished task, or a task that is not in the manifest (an orphan or a dynamic task).
+    A task nothing will run has no queue. That is a finished task, or a task that is not counted (an orphan or a dynamic task).
     """
     if live is not None:
         return live.samples.queued
-    if task.state is TaskState.COMPLETE or task.task is None:
+    if task.state is TaskState.COMPLETE or not task.counted:
         return 0
     return max(0, total - completed - errored)
 
@@ -485,7 +492,10 @@ def _budget(attempt: LogAttempt | None, live: LiveTask | None) -> Budget | None:
 
 @dataclass(frozen=True)
 class Progress:
-    """The whole run, as rows plus the totals a header line wants."""
+    """The whole run, as rows plus the totals a header line wants.
+
+    **The rows are everything shown; the totals are over the run's results.** A row is shown for every task with a log in the directory, and only the rows of the run's own tasks (`counted`) are summed: the samples of a dynamic task are kept with the run and are not its results. A caller that wants a figure about the run reads a total here, and never sums `rows` itself.
+    """
 
     rows: list[TaskProgress] = field(default_factory=list[TaskProgress])
 
@@ -496,24 +506,34 @@ class Progress:
     """
 
     @property
+    def counted(self) -> list[TaskProgress]:
+        """The rows of the run's own tasks, which every total below is over."""
+        return [row for row in self.rows if row.counted]
+
+    @property
+    def dynamic(self) -> list[TaskProgress]:
+        """The rows of dynamic tasks, which `fleet_totals` and `marks_note` report apart from the run's totals."""
+        return [row for row in self.rows if row.state is TaskState.DYNAMIC]
+
+    @property
     def completed(self) -> int:
-        return sum(row.completed for row in self.rows)
+        return sum(row.completed for row in self.counted)
 
     @property
     def total(self) -> int:
-        return sum(row.total for row in self.rows)
+        return sum(row.total for row in self.counted)
 
     @property
     def running(self) -> int:
-        return sum(row.running for row in self.rows)
+        return sum(row.running for row in self.counted)
 
     @property
     def queued(self) -> int:
-        return sum(row.queued for row in self.rows)
+        return sum(row.queued for row in self.counted)
 
     @property
     def errored(self) -> int:
-        return sum(row.errored for row in self.rows)
+        return sum(row.errored for row in self.counted)
 
     @property
     def fraction(self) -> float:
@@ -523,9 +543,11 @@ class Progress:
 def fleet_totals(progress: Progress) -> str | None:
     """The run's samples, done, running, queued and errored as one line.
 
-    One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` for a single-task run, where the totals only restate that task's own row.
+    One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` for a run of one task, where the totals only restate that task's own row.
+
+    The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 5/6 in 1 dynamic task, 1 errored`), so the work is still summed for a reader and is not added to the run's figures.
     """
-    if len(progress.rows) < 2:
+    if len(progress.counted) < 2:
         return None
     parts = [f"{progress.completed}/{progress.total} samples"]
     if progress.total:
@@ -536,6 +558,15 @@ def fleet_totals(progress: Progress) -> str | None:
         parts.append(f"{progress.queued} queued")
     if progress.errored:
         parts.append(f"{progress.errored} errored")
+    if dynamic := progress.dynamic:
+        completed = sum(row.completed for row in dynamic)
+        total = sum(row.total for row in dynamic)
+        errored = sum(row.errored for row in dynamic)
+        parts.append(
+            f"plus {completed}/{total} in {len(dynamic)} dynamic "
+            f"task{'' if len(dynamic) == 1 else 's'}"
+            + (f", {errored} errored" if errored else "")
+        )
     return " · ".join(parts)
 
 

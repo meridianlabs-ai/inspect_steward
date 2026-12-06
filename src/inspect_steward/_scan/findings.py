@@ -58,6 +58,11 @@ class ScanFindings:
     **A transcript counts once each scanner has answered for it**, which is upstream's own resume predicate (`all(tid in s for s in scanned_per_scanner.values())`) rather than a rule invented here: a sample two of three scanners reached is a sample the third will be sent back for. An **errored** row still counts as recorded, because coverage is *recorded rows against landed samples* and a scanner that threw is its own class — counting it here as well would report one failure twice.
     """
 
+    answered: dict[str, dict[str, set[str]]] = field(
+        default_factory=dict[str, dict[str, set[str]]]
+    )
+    """Per scanner, per task identifier, the transcripts that scanner has recorded. `recorded` is the intersection of these across scanners; coverage reads them apart to say which scanner fell short (`_tend.coverage.Coverage.scanners`). One entry per configured scanner, empty for one with no rows or with rows that would not read."""
+
 
 def scan_findings(
     scan_dir: str,
@@ -77,7 +82,6 @@ def scan_findings(
     """
     root = UPath(scan_dir)
     found = ScanFindings()
-    answered: list[dict[str, set[str]]] = []
     for scanner in scanners:
         parquet = root / f"{scanner}.parquet"
         if not parquet.exists():
@@ -88,7 +92,7 @@ def scan_findings(
             # scanner that ran report the run as fully scanned while another
             # never started. That is the added-scanner gap (exec §13 item 9)
             # and it is exactly what must stay visible
-            answered.append({})
+            found.answered[scanner] = {}
             continue
         try:
             rows = read_columns(parquet, FINDING_COLUMNS)
@@ -108,11 +112,11 @@ def scan_findings(
             # be counted as answered. The run is already refused over the
             # unreadable file; the coverage figure simply does not claim
             # otherwise while it stands
-            answered.append({})
+            found.answered[scanner] = {}
             continue
-        answered.append(_answered(rows, attempts=attempts))
+        found.answered[scanner] = _answered(rows, attempts=attempts)
         found.instances.extend(_instances(rows, scanner=scanner, attempts=attempts))
-    found.recorded.update(_covered(answered))
+    found.recorded.update(_covered(list(found.answered.values())))
     return found
 
 

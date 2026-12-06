@@ -36,10 +36,12 @@ from .items import (
 )
 from .progress import (
     LIVE_ONLY,
+    TaskProgress,
     display_keys,
     fleet_totals,
     short_keys,
 )
+from .rulings import Dispositions
 from .table import (
     budget_cell,
     pipe_table,
@@ -521,18 +523,33 @@ def marks_note(result: "TendResult") -> str | None:
     Shared with `anomalies.md`, which opens on the same sentence: a reader quoting the numbers and a reader glancing at them must be given the same denominator, and two computations of it are two chances to differ.
 
     The qualification beside the number, never a recomputed number: headline scores still come off the log verbatim, and this line says what population they describe.
+
+    **One sentence for the run's own tasks, and a second for its dynamic tasks where a mark is in force there.** The samples and the marks in each sentence are counted over the same rows (`Progress.counted`, `Progress.dynamic`), so a dynamic task's samples are never in the run's denominator and a mark on one is never subtracted from it.
     """
-    excluded = result.dispositions.excluded
-    zeroed = result.dispositions.zeroed
+    progress = result.progress
+    sentences = [
+        _scored_over("Scores are", progress.counted, result.dispositions),
+        _scored_over(
+            "Scores of dynamic tasks are", progress.dynamic, result.dispositions
+        ),
+    ]
+    return " ".join(sentence for sentence in sentences if sentence) or None
+
+
+def _scored_over(
+    subject: str, rows: list[TaskProgress], dispositions: Dispositions
+) -> str | None:
+    """`{subject} over n of m samples (k excluded, j zeroed).` for these rows, or `None` where none of their samples is marked."""
+    tasks = [row.identifier for row in rows]
+    excluded = dispositions.marked("excluded", tasks)
+    zeroed = dispositions.marked("zeroed", tasks)
     if not excluded and not zeroed:
         return None
-    total = sum(row.total for row in result.progress.rows)
+    total = sum(row.total for row in rows)
     parts = [
         f"{n} {name}" for n, name in ((excluded, "excluded"), (zeroed, "zeroed")) if n
     ]
-    return (
-        f"Scores are over {total - excluded} of {total} samples ({', '.join(parts)})."
-    )
+    return f"{subject} over {total - excluded} of {total} samples ({', '.join(parts)})."
 
 
 def coverage_note(result: "TendResult") -> str | None:

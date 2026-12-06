@@ -22,7 +22,14 @@ from inspect_steward._evalset.manifest import ManifestScan, write_manifest
 from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
 from inspect_steward._schedule import SpawnTask
 from inspect_steward._signoff import OPEN_WINDOW, UNREAD, check
-from inspect_steward._tend import Level, Owner, Verdict, collect_markdown, turn_post
+from inspect_steward._tend import (
+    Level,
+    Owner,
+    TendResult,
+    Verdict,
+    collect_markdown,
+    turn_post,
+)
 from inspect_steward._tend.coverage import Coverage, TaskCoverage
 from inspect_steward._tend.items import (
     ANOMALY,
@@ -232,6 +239,13 @@ def departed(workspace: Workspace) -> None:
     record_launched(workspace.inflight, worker="w1", pid=1)
 
 
+def marked(result: TendResult, mark: str) -> int:
+    """Samples of the run's own tasks that a ruling excluded or zeroed, as the scoring note counts them."""
+    return result.dispositions.marked(
+        mark, [row.identifier for row in result.progress.counted]
+    )
+
+
 def rule(
     workspace: Workspace, disposition: str, class_key: str = CLASS, **fields: Any
 ) -> None:
@@ -428,7 +442,7 @@ def test_a_confirmed_hack_is_a_sample_the_scores_are_no_longer_over(
 
     result = turn(workspace)
 
-    assert getattr(result.dispositions, bucket) == 2
+    assert marked(result, bucket) == 2
     caveats = workspace.anomalies.read_text(encoding="utf-8")
     # the denominator moved, and the entry names them as samples rather than as
     # attempts — one flagged sample is one row out of the scores, not one log
@@ -560,7 +574,7 @@ class TestAScannerThatCouldNotScan:
         assert "- **Samples** —" in caveats
         # and nothing was marked: the residue is an absent verdict, not a bad
         # row, so no denominator moved
-        assert (result.dispositions.excluded, result.dispositions.zeroed) == (0, 0)
+        assert (marked(result, "excluded"), marked(result, "zeroed")) == (0, 0)
 
     def test_a_scanner_that_answered_every_transcript_says_nothing(
         self, tmp_path: Path
@@ -730,7 +744,7 @@ class TestCoverage:
 
         result = turn(workspace)
 
-        assert result.dispositions.excluded == 1
+        assert marked(result, "excluded") == 1
         assert len(result.dispositions.affected[CLASS]) == 1
         assert CLASS in workspace.anomalies.read_text(encoding="utf-8")
 

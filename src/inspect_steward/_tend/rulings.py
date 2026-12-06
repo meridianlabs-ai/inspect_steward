@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -944,12 +944,6 @@ class Dispositions:
     )
     """Task identifier to bucket counts, over `error:` instances — `rerunning`, `excluded`, `zeroed`, `scored`, `accepted`, `undecided`."""
 
-    excluded: int = 0
-    """Samples ruled excluded, run-wide, over error and limit instances — the "Scores are over n of m" numerator's complement."""
-
-    zeroed: int = 0
-    """Samples ruled zeroed, run-wide."""
-
     outcomes: dict[str, dict[str, int]] = field(
         default_factory=dict[str, dict[str, int]]
     )
@@ -968,6 +962,17 @@ class Dispositions:
 
     **The number a window cannot supply.** `Evidence.count` is what the window absorbed, and a sample that failed, was re-run and failed again is two instances of one row: counting it composes *6 samples excluded from scoring* over three excluded samples, three lines above a denominator line that says three. Computed here because this is the one fold that already holds both the census and the current-attempt map, and read by `composed_effect` so that an operator's ruling and a policy's compose the same sentence from the same number.
     """
+
+    def marked(self, mark: str, tasks: Iterable[str]) -> int:
+        """Samples of these tasks that a ruling excluded (`excluded`) or zeroed (`zeroed`), one per sample row.
+
+        Per task and summed by the caller's choice of tasks, because there is no one population every reader means: the "Scores are over n of m" note counts the run's own tasks, and says the marks in dynamic tasks apart (`_tend.render.marks_note`). Read off `outcomes`, where a marked row is in the cell of its strongest mark, so a row both excluded and zeroed counts once, as excluded.
+
+        Args:
+            mark: One of `MARKS`.
+            tasks: The identifiers of the tasks to count over.
+        """
+        return sum(self.outcomes.get(task, {}).get(mark, 0) for task in tasks)
 
 
 BUCKETS = {
@@ -992,7 +997,7 @@ def dispositions(
 
     Only instances **in the results** are counted (`_evalset.instances.in_results`), so the split agrees with the errored cell beside it: the cell counts the current log's samples, and a superseded attempt's instances — still in the census for the routing's sake — are not part of the results being described.
 
-    **The run-wide totals are per sample row, never per instance**, which is what stops one row being counted twice. A batch is a class, and one sample can be in two of them — a sample that errored and was flagged by a scanner, or one two scanners flagged — so summing over instances would report *4 samples excluded* over three rows and put that number three lines above a denominator that disagrees. `by_task` below is unaffected and stays per instance: it is the *errored* cell's split, and classification gives an errored sample exactly one `error:` class.
+    **`outcomes` is per sample row, never per instance**, which is what stops one row being counted twice in the exclusion and zero counts read off it (`Dispositions.marked`). A batch is a class, and one sample can be in two of them — a sample that errored and was flagged by a scanner, or one two scanners flagged — so summing over instances would report *4 samples excluded* over three rows and put that number three lines above a denominator that disagrees. `by_task` below is unaffected and stays per instance: it is the *errored* cell's split, and classification gives an errored sample exactly one `error:` class.
 
     Args:
         batches: Detection's full census.
@@ -1002,10 +1007,9 @@ def dispositions(
         applied: The applied-rulings fold, for which marks have reached their logs. `None` leaves `pending` empty.
 
     Returns:
-        Bucket counts per task over `error:` instances, the run-wide exclusion and zero totals over every sample-shaped kind, the marks not yet written, and the samples each class left in the data.
+        Bucket counts per task over `error:` instances, the per-task outcome cells over every sample-marked kind, the marks not yet written, and the samples each class left in the data.
     """
     by_task: dict[str, dict[str, int]] = {}
-    marked: dict[str, str] = {}
     outcome_of: dict[str, tuple[str, str]] = {}
     pending: dict[str, int] = {}
     for batch in batches:
@@ -1040,18 +1044,16 @@ def dispositions(
             if batch.kind == "error":
                 counts = by_task.setdefault(instance.task, {})
                 counts[bucket] = counts.get(bucket, 0) + 1
-            if bucket in MARKS:
-                marked[instance.ref] = _stronger(marked.get(instance.ref), bucket)
-                # a mark the log does not yet carry. Only a sample with a uuid
-                # can be written, and only under the ruling that marked it
-                if (
-                    applied is not None
-                    and ruled_at is not None
-                    and instance.uuid
-                    and instance.uuid
-                    not in applied.edited_uuids(batch.class_key, ruled_at)
-                ):
-                    pending[batch.class_key] = pending.get(batch.class_key, 0) + 1
+            # a mark the log does not yet carry. Only a sample with a uuid
+            # can be written, and only under the ruling that marked it
+            if (
+                bucket in MARKS
+                and applied is not None
+                and ruled_at is not None
+                and instance.uuid
+                and instance.uuid not in applied.edited_uuids(batch.class_key, ruled_at)
+            ):
+                pending[batch.class_key] = pending.get(batch.class_key, 0) + 1
             # one cell per sample row, the strongest outcome any of its
             # instances puts it in -- an errored sample a scan also flagged is
             # one row, and the ruling that moved it is what a reader is owed
@@ -1068,8 +1070,6 @@ def dispositions(
         cells[outcome] = cells.get(outcome, 0) + 1
     return Dispositions(
         by_task=by_task,
-        excluded=sum(1 for mark in marked.values() if mark == "excluded"),
-        zeroed=sum(1 for mark in marked.values() if mark == "zeroed"),
         pending=pending,
         affected=affected_refs(batches, current, reused),
         outcomes=outcomes,
@@ -1082,7 +1082,9 @@ MARKS = ("excluded", "zeroed")
 OUTCOMES = ("excluded", "zeroed", "approver", "terminated", "scored_early", "errored")
 """The cell one sample row lands in when it did not take the normal course, strongest first.
 
-`anomalies.md` opens on a table of these per task, and a row is counted once. A ruling that moved it out of the scoring population wins over whatever the sample did on its own, and exclusion over zeroing for the reason `_stronger` gives; an operator ending a sample wins over the error inspect recorded to end it. A scan finding contributes only through such a ruling — a flagged sample the ruling kept, or dismissed, changed nothing about the data. Limits the definition set never appear: a sample stopped at its own `time_limit` took the course the eval laid out for it. `approver` is the operator-limit subset a tool-call approval guard ended — always scored, since the guard fires mid-run on work already under way — split out from the manual and bridge kills because it is expected machinery an operator settles wholesale, not case by case.
+`anomalies.md` opens on a table of these per task, and a row is counted once. A ruling that moved it out of the scoring population wins over whatever the sample did on its own; an operator ending a sample wins over the error inspect recorded to end it. A scan finding contributes only through such a ruling — a flagged sample the ruling kept, or dismissed, changed nothing about the data. Limits the definition set never appear: a sample stopped at its own `time_limit` took the course the eval laid out for it. `approver` is the operator-limit subset a tool-call approval guard ended — always scored, since the guard fires mid-run on work already under way — split out from the manual and bridge kills because it is expected machinery an operator settles wholesale, not case by case.
+
+**Exclusion wins over zeroing**, and it is the only answer arithmetic admits: `marks_note` subtracts the exclusions from the denominator, so a row counted as both is a row simultaneously in and out of the population being scored. Once a decision has taken a row out of the scores there is nothing left for a second decision to zero, which makes the precedence a statement about the data rather than a tie-break. Two rulings this far apart are worth an operator's attention, and they get it where it belongs: both classes appear in `anomalies.md` with their own reasons, and the signature names both as exceptions. What is settled here is only what the one denominator line says.
 """
 
 OPERATOR_INTERRUPT = "interrupted by operator"
@@ -1109,16 +1111,6 @@ def _outcome(kind: str, bucket: str, instance: Instance) -> str | None:
             return "approver"
         return "scored_early" if instance.scored else "terminated"
     return None
-
-
-def _stronger(mark: str | None, bucket: str) -> str:
-    """Which of two marks on one sample row is the one the numbers describe.
-
-    **Exclusion wins**, and it is the only answer arithmetic admits: `marks_note` subtracts the exclusions from the denominator, so a row counted as both is a row simultaneously in and out of the population being scored. Once a decision has taken a row out of the scores there is nothing left for a second decision to zero, which makes the precedence a statement about the data rather than a tie-break.
-
-    Two rulings this far apart are worth an operator's attention, and they get it where it belongs: both classes appear in `anomalies.md` with their own reasons, and the signature names both as exceptions. What is settled here is only what the one denominator line says.
-    """
-    return "excluded" if "excluded" in (mark, bucket) else bucket
 
 
 def _window_bucket(window: Anomaly) -> str:

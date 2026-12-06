@@ -67,6 +67,7 @@ from .._scan import (
     scan_findings,
     sync_scan,
 )
+from .._scan.findings import log_key
 from .._schedule import (
     Action,
     ArchiveLog,
@@ -1243,6 +1244,7 @@ def _turn(
     scanned = coverage(
         observed,
         found.recorded,
+        by_scanner=found.answered,
         reused=reused,
         unverified=unverified,
         scanning=bool(manifest.scan is not None and scan_id is not None),
@@ -2681,7 +2683,7 @@ def reused_samples(
     """
     reused: dict[str, frozenset[str]] = {}
     unverified: set[str] = set()
-    for task in observed.tasks:
+    for task in observed.counted:
         if task.current is None or not task.superseded:
             continue
         if task.identifier not in found.recorded:
@@ -2691,6 +2693,41 @@ def reused_samples(
         else:
             unverified.add(task.identifier)
     return reused, frozenset(unverified)
+
+
+def scan_coverage(
+    observed: ObservedTasks, scan_dir: str, scanners: tuple[str, ...]
+) -> Coverage:
+    """The run's scan coverage, read from the scan directory as it stands now.
+
+    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows and prunes the rows of samples that are in no log left in the directory, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
+
+    Args:
+        observed: The observation the turn before the finalize read, from before signoff's curation moved anything. A reused sample's scan row names the superseded log the scanner read it from, and this observation still says which task that log was an attempt of.
+        scan_dir: The run's scan directory.
+        scanners: The scanner names this run records under.
+
+    Returns:
+        The coverage of the run's results by the rows the scan directory holds.
+    """
+    found = scan_findings(
+        scan_dir,
+        scanners=scanners,
+        attempts={
+            log_key(attempt.location): attempt
+            for task in observed.counted
+            for attempt in task.attempts
+        },
+    )
+    reused, unverified = reused_samples(observed, found)
+    return coverage(
+        observed,
+        found.recorded,
+        by_scanner=found.answered,
+        reused=reused,
+        unverified=unverified,
+        scanning=True,
+    )
 
 
 def _cleared(observed: ObservedTasks) -> set[str]:

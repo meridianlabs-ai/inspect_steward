@@ -42,7 +42,7 @@ def progress_table(progress: Progress, *, width: int = 0) -> list[str]:
         width: Truncate display keys to this many characters, or 0 for whatever the widest needs.
 
     Returns:
-        One string per row, plus a totals line when there is more than one row.
+        One string per row, plus a totals line when the run has more than one task.
     """
     if not progress.rows:
         return []
@@ -182,7 +182,7 @@ def _line(cells: tuple[str, ...], widths: list[int]) -> str:
 def _footer(progress: Progress, model: str | None) -> str | None:
     """The line under the table: what every row shares, then the run's totals.
 
-    **The two halves are gated separately**, because only one of them is a total. Summing one row's samples restates the row, so the totals wait for a second row — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
+    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second task of the run (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
     """
     parts: list[str] = []
     if model is not None:
@@ -191,7 +191,7 @@ def _footer(progress: Progress, model: str | None) -> str | None:
         parts.append(model)
     totals = fleet_totals(progress)
     if totals is None:
-        # a single-task run: the totals would restate its one row
+        # a run of one task: the totals would restate its row
         return f"  {parts[0]}" if parts else None
     parts.append(totals)
     return "  " + " · ".join(parts)

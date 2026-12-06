@@ -340,6 +340,19 @@ class TaskObservation:
     """For a dynamic task, what `creator_logs` say about whether its log belongs to the run. `None` for any other task."""
 
     @property
+    def counted(self) -> bool:
+        """Whether this is one of the run's tasks, so that the samples of its current log are the run's results.
+
+        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results (the task count, the sample totals, the scoring note, scan coverage, what a signature covers and what is published) asks this one question, so that a log being present in the directory is never read as its samples counting.
+        """
+        return self.task is not None
+
+    @property
+    def attempts(self) -> list[LogAttempt]:
+        """Every log of this task: the current one, then the superseded ones."""
+        return [*([self.current] if self.current is not None else []), *self.superseded]
+
+    @property
     def key(self) -> str:
         """Human-facing display key, falling back to the log's task name where there is no manifest row."""
         if self.task is not None:
@@ -366,6 +379,30 @@ class ObservedTasks:
 
     def by_state(self, state: TaskState) -> list[TaskObservation]:
         return [task for task in self.tasks if task.state == state]
+
+    @property
+    def counted(self) -> list[TaskObservation]:
+        """The run's tasks (`TaskObservation.counted`), in manifest order."""
+        return [task for task in self.tasks if task.counted]
+
+    @property
+    def results(self) -> list[LogAttempt]:
+        """The logs whose samples are the run's results: the current log of each counted task that has one."""
+        return [task.current for task in self.counted if task.current is not None]
+
+    @property
+    def beside_results(self) -> list[LogAttempt]:
+        """Every other log in the directory: superseded attempts, and every log of a task that is not counted.
+
+        These are present and are not results. Signoff moves most of them to the archive; the logs of dynamic tasks, and the superseded attempts kept with them, stay in the directory.
+        """
+        results = {attempt.location for attempt in self.results}
+        return [
+            attempt
+            for task in self.tasks
+            for attempt in task.attempts
+            if attempt.location not in results
+        ]
 
 
 async def observe_logs_async(

@@ -577,6 +577,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     reached = coverage(
         observed,
         found.recorded,
+        by_scanner=found.answered,
         reused=reused,
         unverified=unverified,
         scanning=True,
