@@ -390,20 +390,6 @@ class ObservedTasks:
         """The logs whose samples are the run's results: the current log of each counted task that has one."""
         return [task.current for task in self.counted if task.current is not None]
 
-    @property
-    def beside_results(self) -> list[LogAttempt]:
-        """Every other log in the directory: superseded attempts, and every log of a task that is not counted.
-
-        These are present and are not results. Signoff moves most of them to the archive; the logs of dynamic tasks, and the superseded attempts kept with them, stay in the directory.
-        """
-        results = {attempt.location for attempt in self.results}
-        return [
-            attempt
-            for task in self.tasks
-            for attempt in task.attempts
-            if attempt.location not in results
-        ]
-
 
 async def observe_logs_async(
     log_dir: str | Path,

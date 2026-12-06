@@ -12,16 +12,25 @@ from typing import Any
 
 import pytest
 from inspect_ai._util.file import FileSystem
-from inspect_steward._signoff.sign import WITHDRAWALS
+from inspect_steward._evalset.archive import archive_log
+from inspect_steward._evalset.manifest import read_manifest, write_manifest
+from inspect_steward._signoff import UNFINALIZED
+from inspect_steward._signoff.sign import CURATED, WITHDRAWALS, WITHDRAWN
 from inspect_steward._store import DirectoryStore, StoreError, directory
 from inspect_steward._tend.items import SIGNOFF_READY, Item
-from inspect_steward._workspace import Workspace, create_workspace, read_journal
+from inspect_steward._workspace import (
+    ACTION,
+    Workspace,
+    append_event,
+    create_workspace,
+    read_journal,
+)
 
 from .._logs import SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
 from ..schedule.test_tend import prepared, turn
-from .test_signoff import TASK, done, logs, ruling, sign
+from .test_signoff import TASK, done, kinds, logs, ruling, scanned, sign
 
 OTHER = SynthTask("second", samples=2)
 
@@ -45,13 +54,18 @@ def published_event(workspace: Workspace) -> dict[str, Any] | None:
     return None
 
 
-def withdrawals(workspace: Workspace) -> list[dict[str, Any]]:
-    """Every unpaid-withdrawal snapshot in the journal, oldest first."""
+def withdrawn(workspace: Workspace) -> list[list[str]]:
+    """The file names each `withdrawn` event in the journal names, oldest first."""
     return [
-        event.payload
+        [Path(one).name for one in event.payload["logs"]]
         for event in read_journal(workspace.journal).events
-        if event.type == "action" and event.payload.get("action") == WITHDRAWALS
+        if event.type == "action" and event.payload.get("action") == WITHDRAWN
     ]
+
+
+def served(store: Path) -> list[str]:
+    """The file names of the logs a directory store hands out."""
+    return sorted(one.name for one in store.iterdir() if one.is_file())
 
 
 def superseded(workspace: Workspace) -> Path:
@@ -430,9 +444,9 @@ class TestOnlyWhatThisProjectPublished:
 
 
 class TestAWithdrawalThatDidNotHappen:
-    """It was called *the next signoff's problem*, which was a promise with no mechanism.
+    """A withdrawal the store refuses is still owed, and the next signoff finds it without being told.
 
-    Curation has already moved the log to `logs-archive/` by the time withdrawal is attempted, and `plan` works from what `logs/` holds — so no later signoff could rediscover it and no later run would ever try again. The store would go on serving a superseded result with the only trace of it a warning that scrolled past once.
+    Curation has already moved the log to `logs-archive/` by the time withdrawal is attempted, so no later signoff sees it in `logs/`. What is owed is read off the publication ledger: the log is still recorded as published, it is still not a result, and so every later signoff tries again until a `withdrawn` event takes it off the ledger.
     """
 
     def owed(
@@ -444,15 +458,12 @@ class TestAWithdrawalThatDidNotHappen:
         sign(workspace, again=True)
         return workspace, relent
 
-    def test_the_debt_is_written_down(
+    def test_it_is_not_journalled_as_withdrawn(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         workspace, _ = self.owed(tmp_path, monkeypatch)
 
-        recorded = withdrawals(workspace)
-        assert len(recorded) == 1
-        assert recorded[0]["store"] == str(tmp_path / "store")
-        assert len(recorded[0]["logs"]) == 1
+        assert withdrawn(workspace) == []
 
     def test_and_the_warning_says_it_will_be_tried_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -468,12 +479,11 @@ class TestAWithdrawalThatDidNotHappen:
     def test_the_next_signoff_finishes_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # the whole point of writing it down: the log is in `logs-archive/` and
-        # out of every later signoff's reach, so the retry can only come from
-        # the ledger
+        # the log is in `logs-archive/` and out of every later signoff's
+        # sight, so the retry can only come from the ledger
         workspace, relent = self.owed(tmp_path, monkeypatch)
         store = tmp_path / "store"
-        name = sorted(one.name for one in store.iterdir() if one.is_file())[0]
+        name = served(store)[0]
         relent()
 
         result = sign(workspace, again=True)
@@ -485,36 +495,39 @@ class TestAWithdrawalThatDidNotHappen:
     def test_and_stops_owing_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # a paid debt is closed out with an empty snapshot, which is what ends
-        # the fold -- otherwise every later signoff would withdraw it forever
+        # a withdrawal that happened is journalled once, and that is what ends
+        # it -- otherwise every later signoff would withdraw it again
         workspace, relent = self.owed(tmp_path, monkeypatch)
+        name = served(tmp_path / "store")[0]
         relent()
 
         sign(workspace, again=True)
+        sign(workspace, again=True)
 
-        assert withdrawals(workspace)[-1]["logs"] == []
+        assert withdrawn(workspace) == [[name]]
 
-    def test_a_signoff_that_owes_nothing_writes_no_ledger_entry(
+    def test_a_signoff_that_owes_nothing_journals_no_withdrawal(
         self, tmp_path: Path
     ) -> None:
         # the ordinary signoff, whose journal an operator reads
-        workspace, _, _ = published_then_superseded(tmp_path)
+        workspace = done(tmp_path, TASK)
+        configured(workspace, tmp_path / "store")
 
-        sign(workspace, again=True)
+        sign(workspace, publish=True)
 
-        assert withdrawals(workspace) == []
+        assert withdrawn(workspace) == []
 
-    def test_a_debt_owed_to_another_store_is_not_this_ones(
+    def test_what_is_owed_to_another_store_is_not_this_ones(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # the ledger is keyed on the store, so repointing the workspace does not
-        # hand one store's debt to another. The second store deliberately holds
+        # hand one store's entry to another. The second store deliberately holds
         # a log of the *same name*, which is what a leaked ledger would reach
         # for — withdrawal matches on the filename publication wrote
         workspace, relent = self.owed(tmp_path, monkeypatch)
         relent()
         store = tmp_path / "store"
-        name = sorted(one.name for one in store.iterdir() if one.is_file())[0]
+        name = served(store)[0]
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
         shutil.copy(store / name, elsewhere / name)
@@ -524,6 +537,268 @@ class TestAWithdrawalThatDidNotHappen:
 
         assert (elsewhere / name).exists()
         assert not (elsewhere / "withdrawn").exists()
+
+
+def reshape(workspace: Workspace, limit: int) -> None:
+    """Commit a different sample slice, as a relaunch with another `--limit` does."""
+    manifest = read_manifest(workspace.manifest)
+    write_manifest(
+        manifest.model_copy(update={"options": {**manifest.options, "limit": limit}}),
+        workspace.manifest,
+    )
+
+
+def sliced(tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
+    """A published log `a` over one sample slice and an unpublished log `b` over another, both kept in `logs/`.
+
+    A dynamic task's log has the `run_id` of both, so signoff archives neither, and whichever slice the manifest asks for decides which of the two is the task's result.
+
+    Returns:
+        The workspace with the manifest asking for `b`'s slice, the store, `a` and `b`.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [TASK], limit=2)
+    a = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-01-01T00:00:00+00:00",
+        run_id="run-1",
+        selection={"limit": 2},
+    )
+    write_log(
+        workspace.logs,
+        SynthTask("rollouts", samples=2, fed=True),
+        created="2026-01-01T00:00:00+00:00",
+        run_id="run-1",
+    )
+    store = tmp_path / "store"
+    configured(workspace, store)
+    sign(workspace, publish=True)
+    reshape(workspace, 3)
+    b = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-02-01T00:00:00+00:00",
+        run_id="run-1",
+        selection={"limit": 3},
+    )
+    return workspace, store, a, b
+
+
+class TestWhatIsOwedIsTheLedgerLessTheResults:
+    """A published log is withdrawn once it is not a result, wherever it now is — and never while it is one.
+
+    What a signoff withdraws is what the journal says this workspace has in a store, less the current log of each of the run's tasks. It does not depend on the log still being in `logs/`, on which step archived it, or on a withdrawal having been tried before.
+    """
+
+    def test_a_log_whose_withdrawal_failed_and_that_is_the_result_again_stays(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the store refused the withdrawal while `b` was the result. The slice
+        # then went back, so `a` is what the signature covers: publishing it and
+        # then acting on the old failure would leave the store with nothing
+        workspace, store, a, _ = sliced(tmp_path)
+        relent = refuse_withdrawal(monkeypatch)
+        refused = sign(workspace)
+        relent()
+        reshape(workspace, 2)
+
+        result = sign(workspace, publish=True)
+
+        assert any("could not be withdrawn" in one for one in refused.warnings)
+        assert result.published is not None and result.published.count == 1
+        assert served(store) == [a.name]
+        assert withdrawn(workspace) == []
+        assert set(DirectoryStore(str(store)).search({TASK.identifier})) == {
+            TASK.identifier
+        }
+
+    def test_a_log_withdrawn_and_then_the_result_again_is_published_again(
+        self, tmp_path: Path
+    ) -> None:
+        # publish, withdraw, publish again: each signoff leaves the store
+        # holding the log that is the result then, and no other
+        workspace, store, a, b = sliced(tmp_path)
+
+        sign(workspace, publish=True)
+        second = served(store)
+        reshape(workspace, 2)
+        sign(workspace, publish=True)
+        third = served(store)
+        sign(workspace, publish=True, again=True)
+
+        assert second == [b.name]
+        assert third == [a.name]
+        assert served(store) == [a.name]
+        assert withdrawn(workspace) == [[a.name], [b.name]]
+
+    def test_a_log_archived_by_a_signoff_that_was_then_refused_is_withdrawn_by_the_next(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the refused signoff curated and stopped before it reached the store,
+        # so the log is in `logs-archive/` when the next one runs
+        import importlib
+
+        module = importlib.import_module("inspect_steward._signoff.sign")
+        workspace = scanned(tmp_path)
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        old = logs(workspace)[0]
+        write_log(workspace.logs, TASK, created="2030-01-01T00:00:00+00:00")
+        real = module.finalize_scan
+        failing = [True]
+
+        def once(**kwargs: Any) -> Any:
+            if failing:
+                failing.clear()
+                raise OSError("the store hiccupped")
+            return real(**kwargs)
+
+        monkeypatch.setattr(module, "finalize_scan", once)
+        refused = sign(workspace, again=True)
+        between = served(store)
+        result = sign(workspace, again=True)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert not old.exists()
+        assert between == [old.name]
+        assert result.signature is not None
+        assert served(store) == []
+        assert withdrawn(workspace) == [[old.name]]
+
+    def test_a_log_a_tend_archived_with_its_task_is_withdrawn(
+        self, tmp_path: Path
+    ) -> None:
+        # a relaunch drops a task whose log is published. A turn archives the
+        # log as an orphan's, so the signoff that follows never sees it
+        workspace = done(tmp_path, TASK, OTHER)
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        dropped = next(one for one in logs(workspace) if OTHER.name in one.name)
+        prepared(tmp_path, [TASK])
+        archived = turn(workspace).archived
+
+        result = sign(workspace)
+
+        assert len(archived) == 1 and not dropped.exists()
+        assert result.signature is not None
+        assert served(store) == [logs(workspace)[0].name]
+        assert (store / "withdrawn" / dropped.name).exists()
+        assert DirectoryStore(str(store)).search({OTHER.identifier}) == {}
+
+    def test_a_result_reached_by_another_path_is_not_withdrawn(
+        self, tmp_path: Path
+    ) -> None:
+        # the ledger names a log by the location it was published from. The
+        # workspace has moved since, so no result has that location, and the
+        # log is the same result under the same file name
+        root = tmp_path / "project"
+        workspace = done(root, TASK)
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        name = logs(workspace)[0].name
+        moved = Workspace.at(Path(shutil.move(root, tmp_path / "renamed")))
+
+        result = sign(moved, again=True)
+
+        assert result.signature is not None
+        assert served(store) == [name]
+        assert withdrawn(moved) == []
+
+
+class TestAJournalFromBeforeWithdrawalsWereJournalled:
+    """A journal with `published` and `curated` events and no `withdrawn` ones is read by what signoff did when it was written.
+
+    Signoff then withdrew the published logs its curation had just moved and journalled nothing for a withdrawal that worked; one the store refused was journalled as a snapshot of what was still owed (`withdrawals`). Read as a ledger with no withdrawals in it, such a journal would list every log ever published as still in the store, and the next signoff would withdraw each again by file name, from a store where that name may by then be another project's copy.
+    """
+
+    def superseded_long_ago(
+        self, tmp_path: Path, *snapshots: bool
+    ) -> tuple[Workspace, Path, str]:
+        """A workspace whose journal says, in the earlier vocabulary, that a published log was curated.
+
+        Args:
+            tmp_path: Where the workspace and the store go.
+            *snapshots: One `withdrawals` event each, in order: `True` for a snapshot that names the log as still owed, `False` for the empty one that cleared it.
+
+        Returns:
+            The workspace with a newer log as the task's result, the store, and the published log's file name. The log itself is in `logs-archive/`, and the store has not been touched since it was published.
+        """
+        workspace = done(tmp_path, TASK)
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        event = published_event(workspace)
+        assert event is not None
+        [location] = event["written"]
+        old = logs(workspace)[0]
+        write_log(workspace.logs, TASK, created="2030-01-01T00:00:00+00:00")
+        destination = archive_log(str(old), str(workspace.logs))
+        append_event(
+            workspace.journal,
+            ACTION,
+            action=CURATED,
+            logs=[{"from": location, "to": destination, "task": TASK.identifier}],
+        )
+        for owed in snapshots:
+            append_event(
+                workspace.journal,
+                ACTION,
+                action=WITHDRAWALS,
+                store=str(store),
+                logs=[location] if owed else [],
+            )
+        return workspace, store, old.name
+
+    @pytest.mark.parametrize(
+        "snapshots",
+        [
+            pytest.param((), id="a_withdrawal_that_worked_left_no_event"),
+            pytest.param((True, False), id="a_refused_withdrawal_that_was_later_paid"),
+        ],
+    )
+    def test_a_log_it_withdrew_is_not_withdrawn_again(
+        self, tmp_path: Path, snapshots: tuple[bool, ...]
+    ) -> None:
+        # the copy under that name in the store is by now somebody else's
+        workspace, store, name = self.superseded_long_ago(tmp_path, *snapshots)
+
+        result = sign(workspace, again=True)
+
+        assert result.signature is not None
+        assert result.warnings == []
+        assert served(store) == [name]
+        assert withdrawn(workspace) == []
+
+    def test_a_withdrawal_it_recorded_as_refused_is_finished(
+        self, tmp_path: Path
+    ) -> None:
+        workspace, store, name = self.superseded_long_ago(tmp_path, True)
+
+        sign(workspace, again=True)
+        sign(workspace, again=True)
+
+        assert served(store) == []
+        assert (store / "withdrawn" / name).exists()
+        assert withdrawn(workspace) == [[name]]
+
+    def test_a_withdrawal_it_recorded_as_refused_is_dropped_once_the_log_is_the_result_again(
+        self, tmp_path: Path
+    ) -> None:
+        # the newer attempt is taken away and the archived log put back, as a
+        # launch restores it. It is what the signature covers, so it stays
+        workspace, store, name = self.superseded_long_ago(tmp_path, True)
+        logs(workspace)[0].unlink()
+        shutil.move(workspace.logs_archive / name, workspace.logs / name)
+
+        result = sign(workspace, again=True)
+
+        assert result.signature is not None
+        assert served(store) == [name]
+        assert withdrawn(workspace) == []
 
 
 class TestNothingLeavesAnUnfinishedRun:
