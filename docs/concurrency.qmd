@@ -75,6 +75,8 @@ steward ramp resume
 
 Note that `max_sandboxes` is a machine-wide budget that bounds the fleet-wide sum of sample setpoints, where workers start at a share of the budget instead of at 50. The budget is your definition's `max_sandboxes` if it sets one, otherwise what the sandbox provider reports (e.g. Docker's 2 * available CPUs). Elastic providers such as k8s have no limit.
 
+A dynamic task (a task that another task adds to the running eval, see [Log Directory](workflow.qmd#log-directory)) is not part of this: Steward does not retune its `max_samples` and does not count it against the budget. It starts at its own `max_samples` if it sets one, otherwise at the level its worker started with, and its sandboxes are bounded by its worker's own sandbox limit. With several workers, the sandboxes of dynamic tasks are therefore bounded per worker and not across the machine.
+
 ## Worker Processes
 
 Steward runs each task in its own worker process. This provides two things:

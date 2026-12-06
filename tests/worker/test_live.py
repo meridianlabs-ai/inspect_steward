@@ -944,6 +944,37 @@ def test_pushback_no_row_can_claim_is_charged_to_every_row(sockets: Path) -> Non
     assert fleet.tasks["task-2"].scale_downs == (400.0,)
 
 
+def test_pushback_on_a_dynamic_task_s_own_model_is_charged_to_the_worker_s_tasks(
+    sockets: Path,
+) -> None:
+    """A dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
+
+    The worker's own tasks are the ones whose windows gate a retune, and the connection ceiling they share is the process's. A cut on the dynamic task's model is therefore charged to every one of them, as a cut on a role model is.
+    """
+    dynamic = {
+        **TASK,
+        "eval_id": "E3",
+        "task_id": "T3",
+        "log_location": "logs/three.eval",
+        "model": "openai/grader",
+    }
+    routes: Routes = {
+        **PACKED,
+        "/tasks": [*PACKED_ROWS, dynamic],
+        "/tasks/T1/config": ROLE_CUT,
+        "/tasks/T2/config": ROLE_CUT,
+        "/tasks/T3/config": ROLE_CUT,
+        "/evals/E3/samples": SAMPLES,
+    }
+    with worker(sockets / "w.sock", routes) as target:
+        fleet = read_packed(
+            target.socket, {**CORRELATION, "logs/three.eval": "dynamic-1"}
+        )
+
+    assert fleet.tasks["task-1"].scale_downs == (300.0, 400.0)
+    assert fleet.tasks["task-2"].scale_downs == (400.0,)
+
+
 def test_a_knob_the_loop_cannot_turn_is_no_level(sockets: Path) -> None:
     # the adaptive sample-concurrency path reports max_samples unadjustable, and
     # a level the loop cannot move must not be reported as one it holds

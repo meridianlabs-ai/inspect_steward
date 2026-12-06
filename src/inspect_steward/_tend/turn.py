@@ -1309,6 +1309,7 @@ def _turn(
         now=now,
         absent=inflight.running_identifiers - {task.identifier for task in answered},
         memory=memory,
+        dynamic=_dynamic_running(observed, fleet),
     )
     if history.paused is not None:
         # a paused run makes no changes to itself, and a retune is a change --
@@ -1599,14 +1600,29 @@ def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
     Only the rows a worker answered for, because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out.
+
+    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The loop steers the setpoints Steward chose, for work the manifest fixed. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes. The test is the task's state and not its absence from the manifest: a task dropped from the definition whose worker is still running keeps its place in the sum until that worker stops.
     """
     rows: list[TaskSignals] = []
     for task in observed.tasks:
+        if task.state is TaskState.DYNAMIC:
+            continue
         live = fleet.tasks.get(task.identifier)
         if live is None or live.unavailable is not None or not live.task_id:
             continue
         rows.append(signals(task.key, live))
     return rows
+
+
+def _dynamic_running(observed: ObservedTasks, fleet: LiveFleet) -> int:
+    """How many dynamic tasks a worker answered for, which the tuning block reports as left out."""
+    return sum(
+        1
+        for task in observed.tasks
+        if task.state is TaskState.DYNAMIC
+        and (live := fleet.tasks.get(task.identifier)) is not None
+        and live.unavailable is None
+    )
 
 
 def _retune(workspace: Workspace, plan: TuningPlan, acted: "_Acted") -> list[Move]:
