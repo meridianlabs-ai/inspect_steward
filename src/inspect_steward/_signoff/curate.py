@@ -46,6 +46,8 @@ def plan(observed: ObservedTasks) -> list[Superseded]:
 
     **A superseded attempt stays if it is a creator log of a dynamic task.** A dynamic task's log is kept with the run because a manifest task's log was written by the same `eval()` call (`TaskObservation.creator_logs`). Its samples are not copied into any later attempt, so it has to stay in the signed directory, and it only stays `DYNAMIC` while that manifest log is there too. Archiving the superseded attempt would turn the dynamic task's log into an orphan, and the next tend would archive it after the signature was recorded. An attempt kept this way is still superseded and is not one of the run's results (`ObservedTasks.results`): signoff withdraws it from a log store that holds it and leaves its samples out of the coverage it records.
 
+    **Every log of a dynamic task stays.** Superseded means a later attempt replaced an earlier one, and that never happens to a dynamic task: it is never retried, and a resumed creator adds a fresh dynamic task under an identifier of its own. Two logs under one dynamic identifier are therefore two copies, or two pieces, of the one log its eval wrote, which is what a move that was interrupted between its copy and its delete leaves behind. A header does not say which of them holds which samples, so neither is moved out of the directory the signature covers.
+
     Pure — no filesystem, no clock.
 
     Args:
@@ -74,9 +76,11 @@ def _leaving(task: TaskObservation, kept: set[str]) -> list[LogAttempt]:
         task: The task.
         kept: Locations of the logs that stay because a dynamic task's log goes with them.
     """
-    if task.state is not TaskState.ORPHANED:
-        return [attempt for attempt in task.superseded if attempt.location not in kept]
-    return [*task.superseded, *([task.current] if task.current is not None else [])]
+    if task.state is TaskState.ORPHANED:
+        return task.attempts
+    if task.state is TaskState.DYNAMIC:
+        return []
+    return [attempt for attempt in task.superseded if attempt.location not in kept]
 
 
 def curate(superseded: list[Superseded], log_dir: str) -> Curated:

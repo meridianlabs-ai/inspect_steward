@@ -576,6 +576,31 @@ def test_curation_keeps_a_superseded_attempt_a_dynamic_task_s_log_depends_on(
     assert sorted(logs(workspace)) == sorted([first, rollouts, current])
 
 
+def test_curation_keeps_every_log_of_a_dynamic_task(tmp_path: Path) -> None:
+    """A dynamic task is never retried, so a second log under its identifier is a copy or a piece of the one log its eval wrote, and no log of it is superseded.
+
+    Which of the two holds which samples is not in a header, so both stay in the directory the signature covers.
+    """
+    workspace, _ = prepared(tmp_path, [TASK])
+    creator = write_log(workspace.logs, TASK, run_id="run-1")
+    copies = [
+        write_log(
+            workspace.logs,
+            SynthTask("rollouts", fed=True),
+            created=created,
+            run_id="run-1",
+        )
+        for created in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z")
+    ]
+
+    result = sign(workspace)
+    turn(workspace)
+
+    assert result.signature is not None
+    assert result.curated is not None and not result.curated.moved
+    assert sorted(logs(workspace)) == sorted([creator, *copies])
+
+
 def test_an_accepted_short_task_keeps_its_errored_current_log(
     tmp_path: Path,
 ) -> None:

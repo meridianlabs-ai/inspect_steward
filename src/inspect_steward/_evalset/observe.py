@@ -272,7 +272,7 @@ class TaskState(StrEnum):
     """No log at all. Spawn it fresh."""
 
     DYNAMIC = "dynamic"
-    """The log of a dynamic task that stays with the run. Keep it: it is never scheduled and never archived. `TaskObservation.run_match` says why it stays: a manifest task's log was written by the same `eval()` call, or that cannot be told while a log in the directory is unreadable."""
+    """The logs of a dynamic task that stay with the run. Keep them: a dynamic task is never scheduled, and while it is in this state none of its logs is archived, by a tend or by signoff. A dynamic task is never retried, so where it has more than one log, none of them replaces another. `TaskObservation.run_match` says why they stay: a manifest task's log was written by the same `eval()` call, or no log of that call was found and a log in the directory is unreadable."""
 
     ORPHANED = "orphaned"
     """A log whose identifier is not in the current definition, and for a dynamic task one that no manifest task's log was written with. Archive it."""
