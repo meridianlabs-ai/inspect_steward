@@ -10,6 +10,7 @@
 - Error handling: do not use Exceptions gratuitously, unless an error is expected in a context and needs to be computed on it should be allowed to propagate.
 - Respect existing patterns
 - Before committing, run the appropriate checks for code you touched (lint, typecheck, test)
+- **Tests run.** Before opening any PR, run the tests that cover your change, including `make test-network` if the `network`-marked Hawk tests cover it (`make test` and CI deselect them; they need network access and Python 3.13+). The PR description must state that you ran them, name them, and give their results. A PR without that statement is not ready for review.
 
 ### Testing
 - Test observable behavior, not internal implementation details
