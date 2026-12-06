@@ -17,6 +17,7 @@ from upath import UPath
 
 from .._evalset.classify import MESSAGE_CAP, scan_class, scan_error_class
 from .._evalset.instances import Instance
+from .._evalset.logkey import log_key
 from .._evalset.observe import LogAttempt, UnreadableLog
 from .summary import read_columns
 
@@ -216,16 +217,6 @@ def flagged(value: Any, value_type: Any) -> bool:
     if isinstance(value, bool):
         return value
     return isinstance(value, str) and value.lower() == "true"
-
-
-def log_key(location: Any) -> str:
-    """A log location reduced to what both sides of the join can agree on.
-
-    The two spellings are composed independently — a worker records `absolute_file_path(log_location)` from inside the eval, while observation gets its location from `list_eval_logs` over the resolved log directory — and they disagree in ways that are invisible until every finding silently vanishes: a symlinked temporary directory resolved on one side only, a trailing separator, a URI against a path.
-
-    The basename is what survives all of it and is unique by construction, since a log's filename carries its timestamp, task and eval id. Scoped to one run's own log directory, which is the only place either side is looking.
-    """
-    return str(location).replace("\\", "/").rsplit("/", 1)[-1]
 
 
 def _text(value: Any) -> str:

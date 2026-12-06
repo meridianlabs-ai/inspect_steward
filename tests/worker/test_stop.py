@@ -15,6 +15,7 @@ neither depends on nor observes anything here. Everything above it is real.
 from typing import Any
 
 import pytest
+from inspect_steward._evalset.logkey import TasksByLog
 from inspect_steward._schedule import RunningWorker
 from inspect_steward._worker import Stopped, StopRequest, stop_workers
 from inspect_steward._worker.ctl import TaskRow, Unavailable
@@ -26,10 +27,18 @@ WORKER = RunningWorker(
     host="host",
 )
 
-LOCATIONS = {"logs/leaving.eval": "leaving", "logs/staying.eval": "staying"}
+
+def observed(log_dir: str = "logs") -> TasksByLog:
+    """The worker's two logs as an observation of `log_dir` holds them."""
+    return TasksByLog(
+        {
+            f"{log_dir}/{identifier}.eval": identifier
+            for identifier in WORKER.identifiers
+        }
+    )
 
 
-def rows(*identifiers: str) -> list[TaskRow]:
+def rows(*identifiers: str, log_dir: str = "logs") -> list[TaskRow]:
     """What the fleet listing reports for the worker, one row per named task."""
     return [
         TaskRow(
@@ -37,7 +46,7 @@ def rows(*identifiers: str) -> list[TaskRow]:
             task_id=f"id-{identifier}",
             task=identifier,
             status="running",
-            log_location=f"logs/{identifier}.eval",
+            log_location=f"{log_dir}/{identifier}.eval",
         )
         for identifier in identifiers
     ]
@@ -65,14 +74,36 @@ def fake_listing(
     monkeypatch.setattr("inspect_steward._worker.stop.list_tasks", list_tasks)
 
 
+@pytest.mark.parametrize(
+    ("observed_dir", "reported_dir"),
+    [
+        pytest.param("logs", "logs", id="same_string"),
+        pytest.param(
+            "file:///runs/logs", "/runs/logs", id="local_uri_against_a_bare_path"
+        ),
+        pytest.param("s3://bucket/logs", "s3://bucket/logs", id="remote"),
+        pytest.param(
+            "file:///private/var/runs/logs",
+            "/var/runs/logs",
+            id="a_symlink_resolved_on_one_side",
+        ),
+    ],
+)
 def test_a_partial_stop_cancels_only_its_own_task(
-    monkeypatch: pytest.MonkeyPatch, cancelled: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: list[str],
+    observed_dir: str,
+    reported_dir: str,
 ) -> None:
-    """The point of the whole partial path: the sibling is not touched."""
-    fake_listing(monkeypatch, rows("leaving", "staying"))
+    """The point of the whole partial path: the sibling is not touched.
+
+    However each side spells the log. Observation holds a local log as a `file://` URI and the control channel reports it as a bare path; compared as written, no task of a packed worker writing to a local log directory can be told from its siblings, so the task leaving it is never cancelled and goes on running.
+    """
+    fake_listing(monkeypatch, rows("leaving", "staying", log_dir=reported_dir))
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))],
+        logs=observed(observed_dir),
     )
 
     assert cancelled == ["id-leaving"]
@@ -114,7 +145,7 @@ def test_an_uncorrelated_partial_stop_leaves_the_process_alone_and_says_so(
     fake_listing(monkeypatch, listing)
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))], logs=observed()
     )
 
     assert cancelled == []
@@ -141,7 +172,7 @@ def test_a_refused_cancel_on_a_partial_stop_is_not_escalated(
     monkeypatch.setattr("inspect_steward._worker.stop.os.kill", kill)
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))], logs=observed()
     )
 
     assert signalled == []

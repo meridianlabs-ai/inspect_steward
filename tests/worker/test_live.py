@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from inspect_steward._evalset.logkey import TasksByLog
 from inspect_steward._worker import (
     Interim,
     InterimEntry,
@@ -33,7 +34,7 @@ from inspect_steward._worker import (
     LiveUsage,
     read_fleet,
 )
-from inspect_steward._worker.live import POLLS
+from inspect_steward._worker.live import POLLS, UnplacedRow
 
 
 @pytest.fixture
@@ -115,10 +116,10 @@ WORKER: Routes = {
 FINISHED: Routes = {**WORKER, "/tasks": []}
 """A worker whose eval ended between the scan that found its socket and the read."""
 
-NO_PACKING: dict[str, str] = {}
-"""No log locations to correlate, which is every worker holding one task.
+NO_PACKING = TasksByLog({})
+"""No logs to correlate, which is every worker holding one task.
 
-Spelled out at each call rather than defaulted, because it is exactly what a packed worker must not be given by accident: a correlation map that is missing rather than empty costs every row its identity and reports a running task as finished.
+Spelled out at each call rather than defaulted, because it is exactly what a packed worker must not be given by accident: a correlation that is missing rather than empty costs every row its identity.
 """
 
 
@@ -591,13 +592,13 @@ CORRELATION = {"logs/one.eval": "task-1", "logs/two.eval": "task-2"}
 def read_packed(socket: Path, locations: dict[str, str]) -> LiveFleet:
     """Read a worker holding both tasks."""
     target = LiveTarget(identifiers=("task-1", "task-2"), pid=1, socket=socket)
-    return read_fleet([target], locations)
+    return read_fleet([target], TasksByLog(locations))
 
 
 def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     sockets: Path,
 ) -> None:
-    """The join is the log location, which is the only field the control channel and Steward's observation both hold."""
+    """The join is the log, which is the only thing the control channel and Steward's observation both name."""
     with worker(sockets / "w.sock", PACKED) as target:
         fleet = read_packed(target.socket, CORRELATION)
 
@@ -605,19 +606,65 @@ def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     assert fleet.tasks["task-1"].total_tokens == 4096
     assert fleet.tasks["task-2"].total_tokens == 8192
     assert fleet.unavailable == []
+    assert fleet.unplaced == ()
 
 
-def test_a_packed_worker_read_without_the_correlation_reports_nothing(
+@pytest.mark.parametrize(
+    ("observed", "reported"),
+    [
+        pytest.param(
+            "file:///runs/logs", "/runs/logs", id="local_uri_against_a_bare_path"
+        ),
+        pytest.param("s3://bucket/logs", "s3://bucket/logs", id="remote"),
+        pytest.param(
+            "file:///private/var/runs/logs",
+            "/var/runs/logs",
+            id="a_symlink_resolved_on_one_side",
+        ),
+        pytest.param("file:///runs/logs/", "/runs//logs", id="separators"),
+    ],
+)
+def test_a_packed_worker_s_rows_are_named_however_each_side_spells_the_log(
+    observed: str, reported: str, sockets: Path
+) -> None:
+    """Observation holds a local log as a `file://` URI and the control channel reports it as a bare path.
+
+    Compared as written, no row of a packed worker writing to a local log directory is named, and every one of its tasks loses its live figures. The directory part may differ in other ways too, and the log is the same log.
+    """
+    rows: list[object] = [
+        {**cast(dict[str, object], row), "log_location": f"{reported}/{name}.eval"}
+        for row, name in zip(PACKED_ROWS, ("one", "two"), strict=True)
+    ]
+    with worker(sockets / "w.sock", {**PACKED, "/tasks": rows}) as target:
+        fleet = read_packed(
+            target.socket,
+            {
+                f"{observed.rstrip('/')}/one.eval": "task-1",
+                f"{observed.rstrip('/')}/two.eval": "task-2",
+            },
+        )
+
+    assert fleet.unavailable == []
+    assert fleet.unplaced == ()
+    assert fleet.tasks["task-1"].total_tokens == 4096
+    assert fleet.tasks["task-2"].total_tokens == 8192
+
+
+def test_a_packed_worker_read_without_the_correlation_says_its_rows_were_not_matched(
     sockets: Path,
 ) -> None:
-    """The failure the required argument exists to make impossible.
+    """The failure the required argument exists to make impossible, and what it looks like when it happens anyway.
 
-    Asserted rather than left implicit because the wrong answer here is a quiet one: every row is dropped, both tasks read `finished`, and a run busy generating looks converged. If `locations` is ever made optional again, this is the test that says what that costs.
+    Every row is left out, so neither task has live figures. Neither reads `finished`, which would make a run busy generating look converged: each reads `unmatched`, and the rows that could not be named are reported with the log each one said it was writing.
     """
     with worker(sockets / "w.sock", PACKED) as target:
         fleet = read_packed(target.socket, {})
 
-    assert [task.unavailable for task in fleet.unavailable] == ["finished"] * 2
+    assert [task.unavailable for task in fleet.unavailable] == ["unmatched"] * 2
+    assert fleet.unplaced == (
+        UnplacedRow(pid=1, task="", log_location="logs/one.eval"),
+        UnplacedRow(pid=1, task="", log_location="logs/two.eval"),
+    )
 
 
 def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
@@ -628,7 +675,21 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
         fleet = read_packed(target.socket, {"logs/one.eval": "task-1"})
 
     assert fleet.tasks["task-1"].unavailable is None
+    assert fleet.tasks["task-2"].unavailable == "unmatched"
+    assert [row.log_location for row in fleet.unplaced] == ["logs/two.eval"]
+
+
+def test_a_task_with_no_row_reads_finished_when_every_row_was_named(
+    sockets: Path,
+) -> None:
+    """A packed worker that has finished one task reports no row for it, and every row it does report is named — so *finished* is known of the task."""
+    one_left: Routes = {**PACKED, "/tasks": [PACKED_ROWS[0]]}
+    with worker(sockets / "w.sock", one_left) as target:
+        fleet = read_packed(target.socket, CORRELATION)
+
+    assert fleet.tasks["task-1"].unavailable is None
     assert fleet.tasks["task-2"].unavailable == "finished"
+    assert fleet.unplaced == ()
 
 
 @pytest.mark.parametrize(
@@ -656,7 +717,7 @@ def test_a_dynamic_task_is_reported_on_its_own_row(
     """
     with worker(sockets / "w.sock", PACKED) as target:
         creator = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
-        fleet = read_fleet([creator], locations)
+        fleet = read_fleet([creator], TasksByLog(locations))
 
     assert {
         identifier: task.total_tokens for identifier, task in fleet.tasks.items()
@@ -674,11 +735,12 @@ def test_a_dynamic_task_with_no_log_yet_is_not_taken_for_its_creator(
     rows = [{**queued, "total_tokens": 0}, {**TASK, "log_location": "logs/one.eval"}]
     routes: Routes = {**PACKED, "/tasks": rows}
     with worker(sockets / "w.sock", routes) as target:
-        fleet = read_fleet([target], {})
+        fleet = read_fleet([target], NO_PACKING)
 
     assert {
         identifier: task.total_tokens for identifier, task in fleet.tasks.items()
     } == {"task-1": 4096}
+    assert fleet.unplaced == (UnplacedRow(pid=1, task="", log_location=""),)
 
 
 def test_a_packed_row_reports_its_own_model_s_pool_and_not_the_process_s(
