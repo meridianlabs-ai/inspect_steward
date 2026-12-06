@@ -40,6 +40,7 @@ from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
     ObservedTasks,
+    RunMatch,
     TaskState,
     UnreadableLog,
 )
@@ -180,7 +181,7 @@ def _tracked(
 ) -> ObservedLogs:
     """The directory narrowed to the run's own identifiers.
 
-    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve.
+    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve. The same goes for a dynamic task's log that is kept only because a log in the directory could not be read (`RunMatch.UNDETERMINED`): it is not known to belong to the run, and once the directory reads cleanly it may be an orphan.
 
     Args:
         observed: The manifest read against the directory, which says what each identifier is.
@@ -191,7 +192,10 @@ def _tracked(
         task.identifier
         for task in observed.tasks
         if task.state is TaskState.ORPHANED
-        or (task.state is TaskState.DYNAMIC and not include_dynamic)
+        or (
+            task.state is TaskState.DYNAMIC
+            and (not include_dynamic or task.run_match is not RunMatch.MATCHED)
+        )
     }
     if not dropped:
         return logs

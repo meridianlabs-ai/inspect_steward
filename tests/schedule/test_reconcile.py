@@ -42,7 +42,7 @@ from inspect_steward._schedule import (
     resolve_samples_ramp,
 )
 
-from .._logs import SynthTask, synth_manifest, write_log
+from .._logs import SynthTask, synth_manifest, write_log, write_running_eval
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -1228,6 +1228,36 @@ def test_a_dynamic_task_s_log_is_an_orphan_once_its_creator_leaves_the_manifest(
         "removed",
         "rollouts",
     }
+
+
+def test_a_dynamic_task_s_log_is_left_alone_while_its_dropped_creator_is_running(
+    tmp_path: Path,
+) -> None:
+    """A fed log is not archived before its creator's log is.
+
+    A launch that drops the creator asks its worker to stop, does not wait for it to exit, and tends straight away. In that tend the worker is alive and is still writing both logs. No worker is ever given a fed task, so the fed log is held through the worker its creator was given.
+    """
+    removed = SynthTask("removed")
+    manifest = synth_manifest([TASK])
+    write_running_eval(tmp_path, removed, run_id="run-1")
+    write_running_eval(tmp_path, FED, run_id="run-1")
+    observed = observe_tasks(manifest, observe_logs(tmp_path))
+
+    running = reconcile(
+        manifest, InFlight(running=[live(removed.identifier)]), observed, pool=POOL
+    )
+    exited = reconcile(manifest, InFlight(), observed, pool=POOL)
+
+    assert archives(running) == []
+    assert set(running.summary.orphans_running) == {
+        removed.identifier,
+        FED.identifier,
+    }
+    assert {action.identifier for action in archives(exited)} == {
+        removed.identifier,
+        FED.identifier,
+    }
+    assert exited.summary.orphans_running == []
 
 
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:

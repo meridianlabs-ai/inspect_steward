@@ -54,7 +54,14 @@ from inspect_steward._workspace import (
 )
 
 from .._fault import until
-from .._logs import DEFINITION, SynthTask, synth_manifest, write_log
+from .._logs import (
+    DEFINITION,
+    SynthSample,
+    SynthTask,
+    synth_manifest,
+    write_log,
+    write_unreadable,
+)
 
 EMPTY = b"# a definition that resolves nothing and exits\n"
 """A definition a worker can really run, cheaply, that lands no log."""
@@ -261,6 +268,45 @@ def test_an_orphan_is_archived_once_and_the_journal_says_why(tmp_path: Path) -> 
     assert action["reason"] == "orphaned"
     assert action["identifier"] == removed.identifier
     assert action["archived"] == str(archive)
+
+
+def test_a_stale_dynamic_task_s_log_kept_for_an_unreadable_log_opens_no_class(
+    tmp_path: Path,
+) -> None:
+    """A fed log whose creator has left the definition is kept while a log cannot be read, and archived once every log reads. Its errored sample is never classed, so nothing is left waiting for a ruling on a sample that is no longer in the run."""
+    kept = SynthTask("kept")
+    workspace, _ = prepared(tmp_path, [kept])
+    write_log(workspace.logs, kept, run_id="run-2")
+    stale = write_log(
+        workspace.logs,
+        SynthTask("rollouts", fed=True),
+        run_id="run-1",
+        total=1,
+        completed=0,
+        samples=[
+            SynthSample(
+                1,
+                error="ValueError('boom')",
+                traceback=(
+                    "Traceback (most recent call last):\n"
+                    '  File "/app/evals/rollouts.py", line 10, in solve\n'
+                    '    raise ValueError("boom")\n'
+                    "ValueError: boom\n"
+                ),
+            )
+        ],
+    )
+    broken = write_unreadable(workspace.logs)
+
+    unreadable = turn(workspace)
+    kept_in_place = stale.exists()
+    broken.unlink()
+    readable = turn(workspace)
+
+    assert unreadable.archived == [] and kept_in_place
+    assert readable.archived == [str(workspace.logs_archive / stale.name)]
+    assert [anomaly.class_key for anomaly in unreadable.anomalies.open] == []
+    assert [anomaly.class_key for anomaly in readable.anomalies.open] == []
 
 
 def test_the_status_a_turn_writes_says_it_was_tended_just_now(tmp_path: Path) -> None:

@@ -44,7 +44,7 @@ def plan(observed: ObservedTasks) -> list[Superseded]:
 
     **An orphan is the exception, and its every attempt goes — the current one included.** Nothing belonging to an identifier the definition no longer names belongs in the directory a signature covers. A tend ordinarily archives those the moment it meets them (`_schedule.reconcile._archiving`), leaving nothing here to find; but a **paused** run makes no changes to itself, so reconcile archives nothing while the pause stands, and signoff permits a paused run to be signed. Between them that left orphan results sitting in `logs/` under a signature that does not cover them, the timer disarmed, and no turn ever coming to tidy up. So this takes whatever is left rather than assuming the other half ran — and the two cannot fight over a file, because the claim is held across both.
 
-    **A superseded attempt stays if a dynamic task's log has the same `run_id`.** A dynamic task's log is matched to the run by the `run_id` it shares with a manifest task's log (`observe_tasks`). Its samples are not copied into any later attempt, so it has to stay in the signed directory, and it only stays `DYNAMIC` while that manifest log is there too. Archiving the superseded attempt would turn the dynamic task's log into an orphan, and the next tend would archive it after the signature was recorded.
+    **A superseded attempt stays if it is a creator log of a dynamic task.** A dynamic task's log is kept with the run because a manifest task's log was written by the same `eval()` call (`TaskObservation.creator_logs`). Its samples are not copied into any later attempt, so it has to stay in the signed directory, and it only stays `DYNAMIC` while that manifest log is there too. Archiving the superseded attempt would turn the dynamic task's log into an orphan, and the next tend would archive it after the signature was recorded.
 
     Pure — no filesystem, no clock.
 
@@ -54,30 +54,28 @@ def plan(observed: ObservedTasks) -> list[Superseded]:
     Returns:
         The logs to move, in the order they were created.
     """
-    dynamic_run_ids = {
-        attempt.run_id
+    kept = {
+        log.location
         for task in observed.tasks
         if task.state is TaskState.DYNAMIC
-        for attempt in (task.current, *task.superseded)
-        if attempt is not None
+        for log in task.creator_logs
     }
     return [
         Superseded(location=attempt.location, identifier=task.identifier, key=task.key)
         for task in observed.tasks
-        for attempt in sorted(
-            _leaving(task, dynamic_run_ids), key=lambda attempt: attempt.created
-        )
+        for attempt in sorted(_leaving(task, kept), key=lambda attempt: attempt.created)
     ]
 
 
-def _leaving(task: TaskObservation, dynamic_run_ids: set[str]) -> list[LogAttempt]:
-    """The attempts of one task that do not belong in the signed directory."""
+def _leaving(task: TaskObservation, kept: set[str]) -> list[LogAttempt]:
+    """The attempts of one task that do not belong in the signed directory.
+
+    Args:
+        task: The task.
+        kept: Locations of the logs that stay because a dynamic task's log goes with them.
+    """
     if task.state is not TaskState.ORPHANED:
-        return [
-            attempt
-            for attempt in task.superseded
-            if attempt.run_id not in dynamic_run_ids
-        ]
+        return [attempt for attempt in task.superseded if attempt.location not in kept]
     return [*task.superseded, *([task.current] if task.current is not None else [])]
 
 

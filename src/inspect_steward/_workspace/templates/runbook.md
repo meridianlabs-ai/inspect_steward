@@ -201,7 +201,7 @@ Two classes are quiet on purpose. A `task:` window heals itself when the respawn
 
 ### Dynamic tasks
 
-A task can add another task to the running eval (`enqueue_task()`). The added task is a dynamic task, and the task that added it is its creator. A dynamic task is not in the definition. Its log is kept in the log directory for as long as its creator is in the definition. It has its own row in the table (`↳`) and is not counted as one of the run's tasks.
+A task can add another task to the running eval (`enqueue_task()`). The added task is a dynamic task, and the task that added it is its creator. A dynamic task is not in the definition. Its log is kept in the log directory for as long as its creator is in the definition, and it is archived and restored together with its creator's log. It has its own row in the table (`↳`) and is not counted as one of the run's tasks.
 
 Steward recognises one kind of dynamic task: a fed task, which gets its samples from its creator through a handle (`samples_from_handle()`). A task added with a dataset of its own is not recognised, and its log is archived as an orphan.
 

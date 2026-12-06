@@ -369,6 +369,42 @@ def test_the_archive_gate_refuses_and_accept_archive_proceeds(
     assert [path.name for path in workspace.logs_archive.iterdir()] != []
 
 
+def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
+    workspace: Workspace, capture: FakeCapture
+) -> None:
+    """An edit to the creator's arguments archives its log and the log of the task it fed, and reverting the edit brings both back.
+
+    The restored creator's log counts as the task's result. The rollouts that produced it are only in the fed log, so a restore that left the fed log in the archive would leave them out of the directory a signature covers.
+    """
+    search = SynthTask("search", samples=3)
+    edited = SynthTask("search", args={"depth": 2}, samples=3)
+    creator = write_log(workspace.logs, search, run_id="run-1")
+    rollouts = write_log(
+        workspace.logs, SynthTask("rollouts", fed=True), run_id="run-1"
+    )
+    capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    assert run("--no-timer").exit_code == 0
+
+    # the edited task has run already, so no launch here starts a worker
+    rerun = write_log(workspace.logs, edited, run_id="run-2")
+    capture.manifest = synth_manifest([ADDITION, ECHO, edited])
+    refused = run("--no-timer")
+    accepted = run("--no-timer", "--accept-archive")
+    archived = {path.name for path in workspace.logs_archive.iterdir()}
+
+    capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    reverted = run("--no-timer", "--accept-archive")
+
+    # the gate's count is of the files that move, the fed log included
+    assert "2 logs" in refused.output
+    assert accepted.exit_code == 0, accepted.output
+    assert archived == {creator.name, rollouts.name}
+    assert reverted.exit_code == 0, reverted.output
+    assert "restored 2 logs from the archive" in reverted.output
+    assert creator.exists() and rollouts.exists()
+    assert {path.name for path in workspace.logs_archive.iterdir()} == {rerun.name}
+
+
 def test_the_refused_preview_names_the_fleet_a_reshape_would_stop() -> None:
     """The preview is what the operator decides `--accept-archive` with.
 

@@ -7,7 +7,7 @@ The work splits at the filesystem boundary rather than at the manifest:
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
 
-**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So the log of a dynamic task whose `run_id` matches a log of a manifest task is `DYNAMIC`, not `ORPHANED`. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
+**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. Those other logs are its creator logs (`creator_logs`), and a dynamic task's log goes where they go. While one of them is the log of a manifest task, the dynamic task's log is `DYNAMIC`, not `ORPHANED`. Each observation of a dynamic task carries its creator logs and what they say (`TaskObservation.creator_logs`, `TaskObservation.run_match`), so everything that keeps, archives or restores logs reads the same link. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -251,10 +251,26 @@ class TaskState(StrEnum):
     """No log at all. Spawn it fresh."""
 
     DYNAMIC = "dynamic"
-    """The log of a dynamic task whose creator is a manifest task of this run. Keep it: it is never scheduled, and never archived while its creator's log is in the directory."""
+    """The log of a dynamic task that stays with the run. Keep it: it is never scheduled and never archived. `TaskObservation.run_match` says why it stays: a manifest task's log was written by the same `eval()` call, or that cannot be told while a log in the directory is unreadable."""
 
     ORPHANED = "orphaned"
-    """A log whose identifier is not in the current definition. Archive it."""
+    """A log whose identifier is not in the current definition, and for a dynamic task one that no manifest task's log was written with. Archive it."""
+
+
+class RunMatch(StrEnum):
+    """What a dynamic task's creator logs say about whether its log belongs to the run.
+
+    A detail of a dynamic task's observation, beside its state: `MATCHED` and `UNDETERMINED` are both `TaskState.DYNAMIC` because both logs are kept, and only a `MATCHED` log is known to hold samples of the run.
+    """
+
+    MATCHED = "matched"
+    """One of its creator logs is the log of a manifest task, so the log belongs to the run."""
+
+    UNDETERMINED = "undetermined"
+    """None of its creator logs is the log of a manifest task, and a log in the directory could not be read. The unreadable log may be its creator's, so the log is kept, and nothing in it is reported as the run's."""
+
+    UNMATCHED = "unmatched"
+    """Every log in the directory was read and none of its creator logs is the log of a manifest task: its creator was dropped from the definition, or its creator's log is not in the directory. The log is an orphan."""
 
 
 class IncompleteReason(StrEnum):
@@ -313,6 +329,15 @@ class TaskObservation:
 
     required_samples: int | None = None
     """Samples × epochs the manifest calls for (`None` for a dynamic task and for an orphan)."""
+
+    creator_logs: tuple[LogAttempt, ...] = ()
+    """For a dynamic task, the logs its logs go with (`creator_logs`), oldest first: every log of a task that is not dynamic that the same `eval()` call wrote. Empty for any other task, and for a dynamic task whose creator's log is not in the directory.
+
+    The link every decision about a dynamic task's log is made from. Its log is kept while one of these is a manifest task's log (`run_match`), is left alone while a live worker is running the task one of them belongs to (`_schedule.reconcile`), and keeps these in the signed directory with it (`_signoff.curate`).
+    """
+
+    run_match: RunMatch | None = None
+    """For a dynamic task, what `creator_logs` say about whether its log belongs to the run. `None` for any other task."""
 
     @property
     def key(self) -> str:
@@ -440,37 +465,91 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    # the `run_id` of every log of a manifest task. A dynamic task's log with
-    # one of these was written by the same `eval()` call, so its creator is a
-    # manifest task. A log that could not be read may be the creator's, so
-    # while there is one no dynamic task's log is treated as an orphan, which
-    # would archive it
-    manifest_run_ids = {
-        attempt.run_id
-        for identifier in named
-        for attempt in logs.attempts.get(identifier, ())
-    }
+    creators = creator_logs(logs)
     tasks.extend(
-        TaskObservation(
-            identifier=identifier,
-            state=(
-                TaskState.DYNAMIC
-                if any(
-                    attempt.dynamic
-                    and (attempt.run_id in manifest_run_ids or logs.unreadable)
-                    for attempt in logs.attempts[identifier]
-                )
-                else TaskState.ORPHANED
-            ),
-            task=None,
-            current=logs.current(identifier),
-            superseded=logs.superseded(identifier),
-        )
+        _observe_unnamed(identifier, logs, named, creators)
         for identifier in sorted(logs.attempts)
         if identifier not in named
     )
 
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
+
+
+def creator_logs(logs: ObservedLogs) -> dict[str, tuple[LogAttempt, ...]]:
+    """The logs each dynamic task's log goes with, by the location of the dynamic task's log.
+
+    A dynamic task's log does not record which task added it. What it records is the `eval()` call it was written by (`run_id`), and its creator's log has the same one. So its creator logs are every log in the directory with that `run_id` that is not itself a dynamic task's log. With one task per worker that is the creator's log alone. With several tasks in one worker it is the log of every task of that `eval()` call, and the creator's is one of them.
+
+    This is the one definition of the link. `observe_tasks` reads a dynamic task's state from it, and a launch reads from it which archived dynamic task logs come back with a restored log (`_launch.delta`). It needs no manifest, so it serves the archive as well as the log directory.
+
+    Args:
+        logs: A directory of logs, as `observe_logs` read it.
+
+    Returns:
+        One entry per dynamic task log: its creator logs, oldest first, which is empty where no other log has its `run_id`.
+    """
+    by_run: dict[str, list[LogAttempt]] = {}
+    dynamic: list[LogAttempt] = []
+    for attempts in logs.attempts.values():
+        for attempt in attempts:
+            if attempt.dynamic:
+                dynamic.append(attempt)
+            else:
+                by_run.setdefault(attempt.run_id, []).append(attempt)
+    for creators in by_run.values():
+        creators.sort(key=lambda attempt: (attempt.created, attempt.location))
+    return {
+        attempt.location: tuple(by_run.get(attempt.run_id, ())) for attempt in dynamic
+    }
+
+
+def _observe_unnamed(
+    identifier: str,
+    logs: ObservedLogs,
+    named: set[str],
+    creators: dict[str, tuple[LogAttempt, ...]],
+) -> TaskObservation:
+    """The verdict on an identifier the manifest does not name: a dynamic task's, or an orphan's.
+
+    A dynamic task's logs go with their creator logs. While one of those is a manifest task's log the dynamic task is `DYNAMIC`. Otherwise it is an orphan, unless a log in the directory could not be read: the unreadable log may be the creator's, so the dynamic task's logs are kept (`DYNAMIC`) and marked `RunMatch.UNDETERMINED`, which keeps their samples out of what is reported as the run's.
+    """
+    attempts = logs.attempts[identifier]
+    current = logs.current(identifier)
+    superseded = logs.superseded(identifier)
+    if not any(attempt.dynamic for attempt in attempts):
+        return TaskObservation(
+            identifier=identifier,
+            state=TaskState.ORPHANED,
+            task=None,
+            current=current,
+            superseded=superseded,
+        )
+
+    # one entry per creator log, however many of the task's logs it wrote
+    tied = {
+        log.location: log
+        for attempt in attempts
+        for log in creators.get(attempt.location, ())
+    }
+    if any(log.identifier in named for log in tied.values()):
+        match = RunMatch.MATCHED
+    elif logs.unreadable:
+        match = RunMatch.UNDETERMINED
+    else:
+        match = RunMatch.UNMATCHED
+    return TaskObservation(
+        identifier=identifier,
+        state=(
+            TaskState.ORPHANED if match is RunMatch.UNMATCHED else TaskState.DYNAMIC
+        ),
+        task=None,
+        current=current,
+        superseded=superseded,
+        creator_logs=tuple(
+            sorted(tied.values(), key=lambda log: (log.created, log.location))
+        ),
+        run_match=match,
+    )
 
 
 def _observe_task(

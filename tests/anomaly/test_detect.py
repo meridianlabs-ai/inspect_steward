@@ -6,6 +6,7 @@ Sample-level classification is `test_instances.py`'s subject; here the claims ar
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from inspect_steward._anomaly.fold import TaskHealth
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
@@ -26,7 +27,13 @@ from inspect_steward._tend.detect import (
 from inspect_steward._tend.memory import MemoryPoint
 from inspect_steward._worker.live import LiveFleet
 
-from .._logs import SynthSample, SynthTask, synth_manifest, write_log
+from .._logs import (
+    SynthSample,
+    SynthTask,
+    synth_manifest,
+    write_log,
+    write_unreadable,
+)
 
 SCORER_TRACEBACK = """Traceback (most recent call last):
   File "/work/evals/scorer.py", line 15, in score
@@ -558,6 +565,37 @@ class TestDynamic:
             },
         }
         assert {batch.kind for batch in detection.batches} == {"error"}
+
+    @pytest.mark.parametrize(
+        ("creator_run", "classed"),
+        [
+            pytest.param("run-1", True, id="creator_s_log_was_read"),
+            pytest.param("run-2", False, id="creator_s_log_not_found"),
+        ],
+    )
+    def test_a_dynamic_task_kept_only_for_an_unreadable_log_opens_no_class(
+        self, tmp_path: Path, creator_run: str, classed: bool
+    ) -> None:
+        """While a log cannot be read, a fed log with no creator's log is kept in case the unreadable log is its creator's. It is not known to belong to the run, so its errored samples are not classed: once the directory reads cleanly the log may be archived, and a class opened on it would wait for a ruling on samples that are no longer in the run."""
+        write_unreadable(tmp_path)
+        write_log(tmp_path, self.CREATOR, run_id=creator_run)
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            samples=[
+                SynthSample(
+                    1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK
+                )
+            ],
+            total=1,
+        )
+
+        assert census(tmp_path, [self.CREATOR]) == (
+            ["error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic"]
+            if classed
+            else []
+        )
 
     def test_a_task_level_failure_of_a_dynamic_task_is_not_reported(
         self, tmp_path: Path
