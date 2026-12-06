@@ -1288,7 +1288,9 @@ def _turn(
             ]
         )
     progress = Progress(
-        rows=task_progress(observed, fleet, scanned.by_task),
+        rows=task_progress(
+            observed, fleet, scanned.by_task, detection.abandoned_samples
+        ),
         # the pids come from the in-flight record rather than from the fleet,
         # because they answer a different question: a worker too busy to serve
         # its socket, and one that has not bound one yet, are both costing the
@@ -1321,7 +1323,7 @@ def _turn(
         last_conn_step=history.last_conn_step,
         cpu=progress.live.usage.seconds if progress.live is not None else {},
         now=now,
-        absent=inflight.running_identifiers - {task.identifier for task in answered},
+        absent=_absent(inflight, fleet, answered),
         memory=memory,
         dynamic=_dynamic_running(observed, fleet),
     )
@@ -1620,29 +1622,44 @@ def _turn(
 def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
-    Only the rows a worker answered for, because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out.
+    Only the tasks a worker reports running (`LiveTask.running`), because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out. A task its worker has finished and still lists is not running: its limiter is still registered with nothing under it, and a setpoint nothing runs under holds no sandbox, so it leaves the sum when the task ends and not when the worker exits (scheduling.md §3.7).
 
-    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The loop steers the setpoints Steward chose, for work the manifest fixed. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes. The test is the task's state and not its absence from the manifest: a task dropped from the definition whose worker is still running keeps its place in the sum until that worker stops.
+    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The loop steers the setpoints Steward chose, for work the manifest fixed. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes. The test is whether the log is a dynamic task's (`TaskObservation.dynamic`), which is true of it in every state: a relaunch that drops the creator turns the dynamic task's state into `ORPHANED` while its worker is still running it, and it is no more Steward's to tune then than before. The state is not the test in the other direction either: a task of the manifest that a relaunch dropped is also `ORPHANED`, and it keeps its place in the sum until its worker stops.
     """
     rows: list[TaskSignals] = []
     for task in observed.tasks:
-        if task.state is TaskState.DYNAMIC:
+        if task.dynamic:
             continue
         live = fleet.tasks.get(task.identifier)
-        if live is None or live.unavailable is not None or not live.task_id:
+        if live is None or not live.running or not live.task_id:
             continue
         rows.append(signals(task.key, live))
     return rows
 
 
+def _absent(
+    inflight: InFlight, fleet: LiveFleet, answered: list[TaskSignals]
+) -> set[str]:
+    """The running tasks with no window this turn that still hold their last setpoint: a worker was given the task and did not report it.
+
+    A task its worker reports as finished is not one of them. It has no window because it has nothing left to run, so it is charged nothing.
+    """
+    read = {task.identifier for task in answered}
+    finished = {task.identifier for task in fleet.tasks.values() if task.finished}
+    return inflight.running_identifiers - read - finished
+
+
 def _dynamic_running(observed: ObservedTasks, fleet: LiveFleet) -> int:
-    """How many dynamic tasks a worker answered for, which the tuning block reports as left out."""
+    """How many dynamic tasks a worker reports running, which the tuning block reports as left out.
+
+    Over the same tasks `_signals` leaves out for being dynamic, so the count and the omission cannot be taken over different sets: every dynamic task's log whatever its state, and only while its worker says it is running. A dynamic task its creator has finished with stays listed by its worker until the `eval()` call ends, and is not counted.
+    """
     return sum(
         1
         for task in observed.tasks
-        if task.state is TaskState.DYNAMIC
+        if task.dynamic
         and (live := fleet.tasks.get(task.identifier)) is not None
-        and live.unavailable is None
+        and live.running
     )
 
 

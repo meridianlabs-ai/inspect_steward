@@ -168,7 +168,7 @@ def status_headline_text(result: "TendResult") -> str:
 def _pulse(result: "TendResult") -> str:
     """The page's opening block: the verdict headline and the fleet total — the run's pulse in two lines at most.
 
-    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent for a single-task run (`fleet_totals`), so a settled or single-task run is just the headline.
+    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent for a run of one task with no dynamic task beside it (`fleet_totals`), so such a run is just the headline.
     """
     block = [status_headline(result)]
     if (fleet := fleet_totals(result.progress)) is not None:
@@ -524,7 +524,7 @@ def marks_note(result: "TendResult") -> str | None:
 
     The qualification beside the number, never a recomputed number: headline scores still come off the log verbatim, and this line says what population they describe.
 
-    **One sentence for the run's own tasks, and a second for its dynamic tasks where a mark is in force there.** The samples and the marks in each sentence are counted over the same rows (`Progress.counted`, `Progress.dynamic`), so a dynamic task's samples are never in the run's denominator and a mark on one is never subtracted from it.
+    **One sentence for the run's own tasks, and a second for its dynamic tasks where a mark is in force there.** The samples and the marks in each sentence are counted over the same rows (`Progress.counted`, `Progress.dynamic`), so a dynamic task's samples are never in the run's denominator and a mark on one is never subtracted from it. The second sentence is over the dynamic tasks whose logs are known to belong to the run, which are the ones a ruling can have marked: a log kept only because another is unreadable has no classed samples, so it adds nothing to either number.
     """
     progress = result.progress
     sentences = [

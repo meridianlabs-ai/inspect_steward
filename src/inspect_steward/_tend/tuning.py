@@ -260,7 +260,7 @@ def plan_tuning(
     """Decide this turn's retunes.
 
     Args:
-        tasks: The running tasks whose workers answered, in table order. The tasks of the manifest, and a task a relaunch dropped whose worker is still running; never a dynamic task (see `dynamic`).
+        tasks: The tasks a worker reports running, in table order. The tasks of the manifest, and a task of an earlier manifest that a relaunch dropped whose worker is still running; never a dynamic task (see `dynamic`), and never a task its worker has finished and still lists.
         ramp: The authorized range, or `None` where an explicit `max_samples` pinned the setpoint (`resolve_samples_ramp`).
         budget: The definition's `max_sandboxes`, or `None` to fall back to the limit the workers themselves report — the provider default, which is a statement about the host.
         baseline: What the previous turn recorded.
@@ -272,7 +272,7 @@ def plan_tuning(
         absent: Running tasks whose worker did not answer, which have no window this turn but are still holding whatever the last turn left them at. Charged against the sandbox budget at that level, because a worker too busy to serve its socket is running samples exactly as hard as one that answered — and *busy* is the ordinary state of a fleet mid-generate, not a failure. Charged whether or not it was sandboxed, since the reading that would say is the one that did not arrive: the error is then a step declined, which costs a tend, rather than a host over-committed, which costs the run.
         propose: Whether a bound this loop may not move is surfaced as a `Proposal` for the operator. Off (`PROPOSE_CAPACITY`); the signal is measured and recorded either way, so turning it on is the only step in restoring the item.
         memory: The host's memory this turn, or `None` where nothing read it. A host short of memory is a gate on every task's window: the sandbox budget says what the machine can *start*, and this is what it can still *hold*.
-        dynamic: How many dynamic tasks are running. They are not in `tasks`: none is retuned, none is charged to the sandbox budget, and none divides it (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The count is here so the tuning block can say they were left out.
+        dynamic: How many dynamic tasks a worker reports running, whatever the state of their logs. They are not in `tasks`: none is retuned, none is charged to the sandbox budget, and none divides it (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The count is here so the tuning block can say they were left out. The block exists only under a ramp, so under a pinned setpoint the count is not printed.
 
     Returns:
         The plan. Empty moves under a pinned setpoint, always.

@@ -42,7 +42,7 @@ def progress_table(progress: Progress, *, width: int = 0) -> list[str]:
         width: Truncate display keys to this many characters, or 0 for whatever the widest needs.
 
     Returns:
-        One string per row, plus a totals line when the run has more than one task.
+        One string per row, plus a totals line where there is more than one row's worth to sum (`fleet_totals`).
     """
     if not progress.rows:
         return []
@@ -182,7 +182,7 @@ def _line(cells: tuple[str, ...], widths: list[int]) -> str:
 def _footer(progress: Progress, model: str | None) -> str | None:
     """The line under the table: what every row shares, then the run's totals.
 
-    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second task of the run (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
+    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second task of the run or for a dynamic task's row (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
     """
     parts: list[str] = []
     if model is not None:
@@ -191,7 +191,7 @@ def _footer(progress: Progress, model: str | None) -> str | None:
         parts.append(model)
     totals = fleet_totals(progress)
     if totals is None:
-        # a run of one task: the totals would restate its row
+        # one task and nothing beside it: the totals would restate its row
         return f"  {parts[0]}" if parts else None
     parts.append(totals)
     return "  " + " · ".join(parts)
@@ -211,7 +211,7 @@ RESOURCES_HEADER = ("task", "conn", "refusals", "retries", "memory", "cpu")
 def resources_cells(progress: Progress, *, width: int = 0) -> list[tuple[str, ...]]:
     """The `**resources**` rows: each running task's connections, refusals, HTTP retries, memory and CPU, in the task table's order.
 
-    Per task rather than a fleet total, which is what lets the figures stand without a caveat: a finished task has no row, so nothing here falls to zero as the run completes. Connections are the model pool in use against its ceiling; memory and CPU are the task's even share of its process (`TaskResources`).
+    Per task rather than a fleet total, which is what lets the figures stand without a caveat: a task its worker has finished has no row here, so nothing falls to zero as the run completes. Connections are the model pool in use against its ceiling; memory and CPU are the task's even share of its process (`TaskResources`).
 
     Args:
         progress: The turn's rows, for the display keys, the connections, and the render order.
