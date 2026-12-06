@@ -208,7 +208,13 @@ def _signoff(
     # **the moves come first, so the counts the signature records are facts.**
     # A number written before the act it describes is a number that can be
     # wrong, and this one is going into the record that cannot be rebuilt
-    superseded = plan(result.observed) if result.observed is not None else []
+    #
+    # the plan is drawn over the observation the turn read before it acted, so
+    # an orphan's log the turn itself then archived is still listed there and
+    # is no longer in the directory to move
+    assert result.observed is not None
+    already = set(result.archived_from)
+    superseded = [log for log in plan(result.observed) if log.location not in already]
     curated = curate(superseded, result.log_dir or str(workspace.logs))
     warnings.extend(curated.failures)
     _journal_curated(workspace, curated)

@@ -289,6 +289,9 @@ class TendResult:
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
 
+    archived_from: list[str] = field(default_factory=list[str])
+    """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
+
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
 
@@ -1541,6 +1544,7 @@ def _turn(
             spawned=acted.spawned,
             reaped=acted.reaped,
             archived=acted.archived,
+            archived_from=acted.archived_from,
             failures=acted.failures,
         ),
         observed,
@@ -1793,6 +1797,7 @@ class _Acted:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+    archived_from: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
 
     journalled: bool = False
@@ -1886,6 +1891,7 @@ def _carry_out(
                     archived=destination,
                 )
                 acted.archived.append(destination)
+                acted.archived_from.append(action.location)
                 acted.journalled = True
     except Exception as ex:
         _failed(workspace, acted, _describe(action), ex)

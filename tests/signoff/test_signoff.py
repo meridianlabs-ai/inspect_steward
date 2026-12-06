@@ -638,6 +638,21 @@ def test_a_paused_run_curates_the_orphans_its_tends_left_behind(
     assert len(list(Path(archive_dir(str(workspace.logs))).iterdir())) == 1
 
 
+def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
+    tmp_path: Path,
+) -> None:
+    """The turn inside signoff archives an orphan's log after it has observed the directory, so curation is not asked to move it again."""
+    workspace = done(tmp_path)
+    orphan = write_log(workspace.logs, SynthTask("dropped", samples=5))
+
+    result = sign(workspace)
+
+    assert result.signature is not None
+    assert not orphan.exists()
+    assert result.warnings == []
+    assert result.curated is not None and result.curated.failures == []
+
+
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 
@@ -1215,6 +1230,23 @@ class TestNothingToSign:
         create_workspace(tmp_path, git=False)
         workspace, _ = prepared(tmp_path, [EMPTY_TASK])
         write_log(workspace.logs, EMPTY_TASK, samples=[])
+
+        result = sign(workspace)
+
+        assert kinds(result) == [EMPTY]
+        assert "not one sample" in result.blockers[0].summary
+
+    def test_samples_in_a_dynamic_task_s_log_alone_are_not_results(
+        self, tmp_path: Path
+    ) -> None:
+        # a dynamic task's log is signed over and is not a result, so its
+        # samples do not give a run whose own tasks produced none a subject
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [EMPTY_TASK])
+        write_log(workspace.logs, EMPTY_TASK, samples=[], run_id="run-1")
+        write_log(
+            workspace.logs, SynthTask("rollouts", samples=3, fed=True), run_id="run-1"
+        )
 
         result = sign(workspace)
 

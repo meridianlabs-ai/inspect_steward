@@ -229,6 +229,8 @@ def _nothing_to_attest_to(result: "TendResult", remaining: int) -> Blocker | Non
 
     **The gate asked only whether anything was *unfinished*, and nothing is unfinished about nothing.** An empty manifest reports zero missing and zero incomplete, so a capture that enumerated no tasks — a definition edited to nothing, an argument that filtered every task away, a `-T` typo — passed every refusal here and received a signature attesting to an empty set. A task with an empty dataset does the same thing one level down, once its `0/0` log lands `success`: every count is zero and every count agrees.
 
+    **The samples asked about are the run's results** (`ObservedTasks.counted`): those in the current log of each task in the manifest. A dynamic task's log is signed over and is not a result, so samples in one do not make a run whose own tasks produced none into something to attest to.
+
     The readiness *item* already had this guard (`_tend.items._signoff` returns nothing where `summary.tasks` is zero), which is the tell: the invitation knew there was nothing to invite anybody to, and the verb did not require the invitation.
 
     **Refused rather than warned, and it is the one refusal with no remedy naming a decision.** Everywhere else the gate routes an operator to the act that names a hole, because a named hole is signable. There is no naming act for this one: a signature over no results is not a caveated attestation, it is a statement about nothing, and the record's whole value is that it cannot be that.
@@ -250,7 +252,7 @@ def _nothing_to_attest_to(result: "TendResult", remaining: int) -> Blocker | Non
     if (
         not remaining
         and observed is not None
-        and not any(task.observed_samples for task in observed.tasks)
+        and not any(task.observed_samples for task in observed.counted)
     ):
         return Blocker(
             kind=EMPTY,
