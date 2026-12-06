@@ -406,7 +406,12 @@ def test_a_scan_finding_is_written_into_the_sample_its_row_names(
     assert after.results is not None
     assert after.results.scores[0].metrics["accuracy"].value == pytest.approx(1 / 3)
     assert settled.dispositions.pending == {}
-    assert settled.dispositions.excluded == 1
+    assert (
+        settled.dispositions.marked(
+            "excluded", [row.identifier for row in settled.progress.counted]
+        )
+        == 1
+    )
 
 
 # --- the executor, driven directly -----------------------------------------

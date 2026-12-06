@@ -826,7 +826,7 @@ def test_dispositions_count_only_the_current_attempt() -> None:
     )
 
     assert fold.by_task == {IDENT: {"excluded": 2}}
-    assert (fold.excluded, fold.zeroed) == (2, 0)
+    assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (2, 0)
 
 
 SCAN_CLASS = "scan:scoring_integrity:reward_hacking"
@@ -870,7 +870,7 @@ def test_one_sample_in_two_classes_leaves_the_scores_once() -> None:
         {IDENT: "logs/a.eval"},
     )
 
-    assert (fold.excluded, fold.zeroed) == (1, 0)
+    assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
     # and the errored cell still counts it, because that split is about the
     # error and one class covers it
     assert fold.by_task == {IDENT: {"excluded": 1}}
@@ -892,7 +892,7 @@ def test_two_rulings_that_disagree_about_one_sample_settle_on_the_exclusion() ->
         {IDENT: "logs/a.eval"},
     )
 
-    assert (fold.excluded, fold.zeroed) == (1, 0)
+    assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
 
 
 def test_a_covered_rerun_failure_takes_the_rerulings_bucket() -> None:
@@ -925,7 +925,7 @@ def test_a_covered_rerun_failure_takes_the_rerulings_bucket() -> None:
         {IDENT: "logs/a.eval"},
     )
     assert ruled.by_task == {IDENT: {"excluded": 2}}
-    assert ruled.excluded == 2
+    assert ruled.marked("excluded", [IDENT]) == 2
 
 
 def test_the_report_splits_the_errored_cell_and_qualifies_the_score(
@@ -965,7 +965,7 @@ def test_a_decision_survives_the_next_generation_opening_beside_it() -> None:
     )
 
     assert fold.by_task == {IDENT: {"excluded": 1, "undecided": 1}}
-    assert (fold.excluded, fold.zeroed) == (1, 0)
+    assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
 
 
 def test_an_unruled_class_is_undecided_and_a_ruled_rerun_is_rerunning() -> None:
@@ -978,7 +978,8 @@ def test_an_unruled_class_is_undecided_and_a_ruled_rerun_is_rerunning() -> None:
 
     assert undecided.by_task == {IDENT: {"undecided": 1}}
     assert rerunning.by_task == {IDENT: {"rerunning": 1}}
-    assert undecided.excluded == rerunning.excluded == 0
+    assert undecided.marked("excluded", [IDENT]) == 0
+    assert rerunning.marked("excluded", [IDENT]) == 0
 
 
 # --- the by-task table's fold -------------------------------------------------

@@ -446,6 +446,44 @@ def test_the_totals_appear_only_when_there_is_more_than_one_row(
     assert "16/16 samples" in lines[-1]
 
 
+FED = SynthTask("rollouts", samples=3, fed=True)
+
+
+def test_a_dynamic_task_s_samples_are_shown_and_not_added_to_the_run_s_totals(
+    tmp_path: Path,
+) -> None:
+    # the run's results are the samples of its own tasks. A dynamic task's row
+    # is in the table, and its samples follow the totals as a clause of their own
+    other = SynthTask("other", samples=6)
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, other, run_id="run-2")
+    write_log(tmp_path, FED, run_id="run-1", total=3, completed=2)
+
+    progress = rows(tmp_path, [TASK, other], LiveFleet())
+    lines = progress_table(progress)
+
+    assert [row.state for row in progress.rows][-1] is TaskState.DYNAMIC
+    assert (progress.completed, progress.total, progress.errored) == (16, 16, 0)
+    assert any("rollouts" in line and "2/3" in line for line in lines)
+    assert lines[-1].endswith(
+        "16/16 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+    )
+
+
+def test_a_dynamic_task_does_not_make_a_run_of_one_task_show_totals(
+    tmp_path: Path,
+) -> None:
+    # the totals would restate the one task's row, with or without a dynamic
+    # task's row beside it
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1", total=3, completed=2)
+
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
+
+    assert any("rollouts" in line for line in lines)
+    assert not any("samples" in line for line in lines)
+
+
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:
     # the model is elided from a key that has nobody to be compared against,
     # so the footer is the only place left for it -- and a row that names
