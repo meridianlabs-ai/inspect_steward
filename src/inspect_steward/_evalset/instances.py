@@ -131,6 +131,25 @@ def in_results(
 
 
 @dataclass(frozen=True)
+class SampleCounts:
+    """How many samples a log holds, counted off its sample summaries.
+
+    The counts a finished log's header carries (`LogAttempt.total_samples`, `LogAttempt.completed_samples`), for a log whose header has none: an unfinished log never wrote its results.
+    """
+
+    total: int
+    """Samples in the log."""
+
+    errored: int
+    """Samples in it that ended with an error."""
+
+    @property
+    def completed(self) -> int:
+        """Samples that finished without error."""
+        return self.total - self.errored
+
+
+@dataclass(frozen=True)
 class _LogEntry:
     """What one settled log classified to, keyed by what says it changed."""
 
@@ -140,6 +159,9 @@ class _LogEntry:
     instances: tuple[Instance, ...]
     zero: bool
     """Whether every score in it converts to zero — the uniform-zero detector's confirming read, taken during the one summaries pass this log ever gets."""
+
+    samples: SampleCounts
+    """The samples the summaries pass found in it. `total` and `completed` above are the header's, and are the cache key."""
 
 
 @dataclass
@@ -200,6 +222,9 @@ class ClassedLogs:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries could not be read — real damage, routed to the existing `unreadable` item path. A *running* log that will not read yet is skipped silently instead: it is being written."""
 
+    samples: dict[str, SampleCounts] = field(default_factory=dict[str, SampleCounts])
+    """Per settled log location: the samples its summaries hold. What gives an abandoned log its counts, since its header has none."""
+
 
 def classed_instances(
     logs: ObservedLogs,
@@ -240,6 +265,7 @@ def classed_instances(
                 cache.running.pop(attempt.eval_id, None)
             out.instances.extend(entry.instances)
             out.zero[attempt.location] = entry.zero
+            out.samples[attempt.location] = entry.samples
     return out
 
 
@@ -285,6 +311,14 @@ def _settled(attempt: LogAttempt) -> tuple[_LogEntry, bool] | UnreadableLog:
             completed=attempt.completed_samples,
             instances=tuple(instances),
             zero=_all_zero(summaries),
+            samples=SampleCounts(
+                total=len(summaries),
+                errored=sum(
+                    1
+                    for summary in summaries
+                    if isinstance(summary.error, str) and summary.error
+                ),
+            ),
         ),
         complete,
     )
@@ -478,7 +512,14 @@ def _log_entry(raw: object) -> _LogEntry | None:
         record.get("completed"),
     )
     listed = record.get("instances")
-    if not isinstance(total, int) or not isinstance(completed, int):
+    samples, errored = record.get("samples"), record.get("errored")
+    if (
+        not isinstance(total, int)
+        or not isinstance(completed, int)
+        # an entry without the sample counts is not used: its log is read again
+        or not isinstance(samples, int)
+        or not isinstance(errored, int)
+    ):
         return None
     instances: list[Instance] = []
     for one in cast(list[object], listed) if isinstance(listed, list) else []:
@@ -493,6 +534,7 @@ def _log_entry(raw: object) -> _LogEntry | None:
         completed=completed,
         instances=tuple(instances),
         zero=record.get("zero") is True,
+        samples=SampleCounts(total=samples, errored=errored),
     )
 
 
@@ -520,6 +562,8 @@ def write_classed_cache(path: Path, cache: ClassedCache) -> None:
                 "total": entry.total,
                 "completed": entry.completed,
                 "zero": entry.zero,
+                "samples": entry.samples.total,
+                "errored": entry.samples.errored,
                 "instances": [asdict(instance) for instance in entry.instances],
             }
             for location, entry in cache.logs.items()
@@ -553,6 +597,7 @@ __all__ = [
     "SCAN_SHAPED",
     "Instance",
     "InstanceBatch",
+    "SampleCounts",
     "classed_instances",
     "in_results",
     "read_classed_cache",

@@ -1249,15 +1249,16 @@ def test_a_dynamic_task_s_log_is_left_alone_while_its_dropped_creator_is_running
     exited = reconcile(manifest, InFlight(), observed, pool=POOL)
 
     assert archives(running) == []
-    assert set(running.summary.orphans_running) == {
-        removed.identifier,
-        FED.identifier,
-    }
+    # one thing is still running, the task a worker was given; the fed log is
+    # held with it and is not a second thing running
+    assert running.summary.orphans_running == [removed.identifier]
+    assert running.summary.held_dynamic == {removed.identifier: [FED.identifier]}
     assert {action.identifier for action in archives(exited)} == {
         removed.identifier,
         FED.identifier,
     }
     assert exited.summary.orphans_running == []
+    assert exited.summary.held_dynamic == {}
 
 
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:

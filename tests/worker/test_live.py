@@ -679,10 +679,35 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
     assert [row.log_location for row in fleet.unplaced] == ["logs/two.eval"]
 
 
+def test_a_task_its_worker_finished_is_still_listed_and_says_so(
+    sockets: Path,
+) -> None:
+    """A worker lists a task until its whole `eval()` call ends, so a packed worker that has finished one task still reports its row, with the status `completed`.
+
+    The row is read like any other, and its counts are the task's final ones. What it is not is running: nothing reads a finished task as one more task at work.
+    """
+    finished = {**cast(dict[str, object], PACKED_ROWS[1]), "status": "completed"}
+    running = {**cast(dict[str, object], PACKED_ROWS[0]), "status": "running"}
+    listed: Routes = {**PACKED, "/tasks": [running, finished]}
+    with worker(sockets / "w.sock", listed) as target:
+        fleet = read_packed(target.socket, CORRELATION)
+
+    assert fleet.unavailable == []
+    assert {name: task.running for name, task in fleet.tasks.items()} == {
+        "task-1": True,
+        "task-2": False,
+    }
+    assert fleet.tasks["task-2"].finished is True
+    assert fleet.tasks["task-2"].samples.completed == 5
+
+
 def test_a_task_with_no_row_reads_finished_when_every_row_was_named(
     sockets: Path,
 ) -> None:
-    """A packed worker that has finished one task reports no row for it, and every row it does report is named — so *finished* is known of the task."""
+    """A worker that lists no row for one of its tasks, while every row it does list is named, is not running that task.
+
+    Inspect keeps a finished task listed, so this is not how its finished task looks (see the test above). It is the reading for a worker that lists less: the task is not among what it is running, and no row is left that it could be.
+    """
     one_left: Routes = {**PACKED, "/tasks": [PACKED_ROWS[0]]}
     with worker(sockets / "w.sock", one_left) as target:
         fleet = read_packed(target.socket, CORRELATION)

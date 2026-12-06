@@ -98,6 +98,27 @@ def test_a_task_that_has_never_run_still_knows_how_big_it_is(tmp_path: Path) -> 
     assert row.live is False
 
 
+def test_a_task_its_worker_still_lists_as_finished_keeps_its_final_counts(
+    tmp_path: Path,
+) -> None:
+    # the worker's counts are ahead of a log whose last write has not been
+    # read yet, so they are still the row's; what the row no longer has is
+    # anything moving -- no budget in flight, no connections held
+    write_log(tmp_path, TASK, status="started")
+    fleet = live(
+        TASK, completed=10, total=10, turns=40, token_limit=100, connections=(0, 80)
+    )
+    (finished,) = fleet.tasks.values()
+    fleet = LiveFleet(tasks={TASK.identifier: replace(finished, finished=True)})
+
+    (row,) = rows(tmp_path, [TASK], fleet).rows
+
+    assert (row.completed, row.total, row.live) == (10, 10, True)
+    assert (row.running, row.queued) == (0, 0)
+    assert row.budget is None
+    assert row.connections is None
+
+
 def test_a_settled_task_is_described_entirely_by_its_log(tmp_path: Path) -> None:
     write_log(tmp_path, TASK, total=10, completed=7)
 
@@ -470,18 +491,34 @@ def test_a_dynamic_task_s_samples_are_shown_and_not_added_to_the_run_s_totals(
     )
 
 
-def test_a_dynamic_task_does_not_make_a_run_of_one_task_show_totals(
+def test_a_run_of_one_task_shows_its_dynamic_work_in_the_totals(
     tmp_path: Path,
 ) -> None:
-    # the totals would restate the one task's row, with or without a dynamic
-    # task's row beside it
+    # one creator and the tasks it added is the ordinary shape of a run with
+    # dynamic tasks, and the totals line is the one place their samples are
+    # summed -- so it is printed, though the run's own half restates one row
     write_log(tmp_path, TASK, run_id="run-1")
     write_log(tmp_path, FED, run_id="run-1", total=3, completed=2)
 
     lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
 
-    assert any("rollouts" in line for line in lines)
-    assert not any("samples" in line for line in lines)
+    assert lines[-1].endswith(
+        "10/10 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+    )
+
+
+def test_the_dynamic_clause_says_what_is_running_and_waiting(tmp_path: Path) -> None:
+    # a dynamic task's in-flight and queued samples are in no total of the
+    # run's, so the clause that sums its samples sums these too
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, FED, status="started", run_id="run-1")
+    fleet = live(FED, completed=1, total=6, in_flight=2, queued=3)
+
+    lines = progress_table(rows(tmp_path, [TASK], fleet))
+
+    assert lines[-1].endswith(
+        "10/10 samples · 100% · plus 1/6 in 1 dynamic task, 2 running, 3 queued"
+    )
 
 
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:
@@ -636,6 +673,35 @@ def test_the_block_is_per_task_for_tallies_and_per_process_for_cost() -> None:
     assert block.tasks == 4
     assert block.usage.processes == 1
     assert (block.refusals, block.http_retries) == (6, 12)
+
+
+def test_a_task_its_worker_has_finished_is_not_in_the_block() -> None:
+    """A worker lists a task until its whole `eval()` call ends, long after the task has finished.
+
+    The block is about what is running now. A finished task still listed is not running and is not unanswered either, and the process's memory belongs to the tasks still running in it.
+    """
+    listed = LiveFleet(
+        tasks={
+            "running": LiveTask(pid=os.getpid(), identifier="running", refusals=2),
+            **{
+                f"finished-{index}": LiveTask(
+                    pid=os.getpid(),
+                    identifier=f"finished-{index}",
+                    refusals=5,
+                    finished=True,
+                )
+                for index in range(3)
+            },
+        }
+    )
+
+    block = live_totals(listed)
+
+    assert block is not None
+    assert (block.tasks, block.unavailable, block.refusals) == (1, 0, 2)
+    (resources,) = block.resources
+    assert resources.identifier == "running"
+    assert resources.rss == block.usage.rss
 
 
 def test_a_busy_worker_costs_its_tallies_and_not_its_memory() -> None:

@@ -855,10 +855,15 @@ def _degraded(result: "TendResult") -> list[Item]:
 
 
 def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[Item]:
+    """One item per task a live worker was given that the definition no longer names.
+
+    The task is what an operator acts on: its worker is what they wait for or stop. The dynamic tasks whose logs are held in the directory with it (`Summary.held_dynamic`) are part of the same event, so they are counted in its sentence and raise nothing of their own. A creator dropped with twenty-seven dynamic tasks is one item, and it is gone when that one worker is.
+    """
     items: list[Item] = []
     for identifier in result.summary.orphans_running:
         observation = lookup.get(identifier)
         key = observation.key if observation is not None else identifier
+        held = len(result.summary.held_dynamic[identifier])
         items.append(
             Item(
                 id=f"orphan:{_named(observation, identifier)}",
@@ -869,6 +874,14 @@ def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[I
                 summary=(
                     f"{key} is still running work the definition no longer "
                     f"asks for (stopping a worker is not a mechanical act)"
+                    + (
+                        f"; the log{'' if held == 1 else 's'} of {held} dynamic "
+                        f"task{'' if held == 1 else 's'} its worker ran "
+                        f"stay{'s' if held == 1 else ''} in the log directory "
+                        f"until that worker exits"
+                        if held
+                        else ""
+                    )
                 ),
             )
         )

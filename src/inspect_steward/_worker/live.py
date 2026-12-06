@@ -96,6 +96,10 @@ class LiveParked:
         return self.approvals + self.questions
 
 
+COMPLETED = "completed"
+"""The `status` of a task row whose task has finished. Inspect stamps it when the task's last sample ends, and for a task fed through a handle when the task itself ends, and goes on listing the row until the `eval()` call ends (`inspect_ai._control.state.current_eval_summaries`)."""
+
+
 DEFAULT_STUCK_AFTER = 5 * 60 * 60
 """Seconds a running sample may go without activity before it reads as stuck.
 
@@ -227,11 +231,25 @@ class LiveTask:
     With `refusals`, the pair that says whether a run is *slow* or *in trouble*, and both are **live-only**: inspect tallies them per task on the control channel and records neither in an eval log, so nothing can report them for a task that has finished. Any total built from these describes what is running at this instant and falls as tasks complete — which has to be said wherever it is rendered, because a falling number otherwise reads as a problem fixing itself (agent.md §4.2).
     """
 
+    finished: bool = False
+    """Whether the worker reports this task as finished (its row's `status` is `completed`).
+
+    Inspect lists a task from the moment it is queued until the whole `eval()` call ends, so a task that finished while others of its worker run keeps its row: a packed worker's finished task, and every dynamic task a creator has finished with. The row's counts are the task's final ones and are still read. Its limiter is still registered too, with nothing running under it, which is why everything that describes what is running now asks `running` and not whether a row exists.
+    """
+
     unavailable: str | None = None
     """Why there is no reading for this task, or `None` when the reading worked.
 
-    `busy` and `gone` are about the worker. `finished` is a task its worker reports no row for while every row it does report was named. `unmatched` is a task with no row of its own in a worker that reported a row nothing could name (`UnplacedRow`), so whether the task is that row is not known. Anything else is the error that stopped the read.
+    `busy` and `gone` are about the worker. `finished` is a worker that listed no task at all, or listed no row for this task while every row it did list was named. `unmatched` is a task with no row of its own in a worker that reported a row nothing could name (`UnplacedRow`), so whether the task is that row is not known. Anything else is the error that stopped the read. A task the worker lists as finished has a reading, and says so in `finished`.
     """
+
+    @property
+    def running(self) -> bool:
+        """Whether the worker answered for this task and has not finished it.
+
+        The one test for *running now*: the tuning loop's inputs, the count of dynamic tasks left out of it, and the live block's tallies are all over the tasks this is true for.
+        """
+        return self.unavailable is None and not self.finished
 
 
 @dataclass(frozen=True)
@@ -357,7 +375,7 @@ async def _read(
 ) -> tuple[list[LiveTask], list[UnplacedRow]]:
     """One worker's reads, or why they did not happen, and the rows it reported that no task could be put to.
 
-    One entry per task the worker is running, because a packed process reports a row for each. A task the worker has already finished while its siblings run has no row and reads `finished` — which is true of it, and is exactly what the same word meant when a worker only ever held one. Where the worker also reported a row nothing could name, a task with no row reads `unmatched` instead: it may be that row, so *finished* is not known of it.
+    One entry per task the worker lists, because a packed process reports a row for each. Inspect keeps a task's row until the `eval()` call ends, so a task the worker has already finished while its siblings run is still listed, with the status `completed`, and is read like any row and marked `LiveTask.finished`. A task the worker was given and lists no row for reads `finished` where every listed row was named, and `unmatched` where the worker also reported a row nothing could name: it may be that row, so nothing is known of it.
     """
 
     def unavailable(reason: str) -> tuple[list[LiveTask], list[UnplacedRow]]:
@@ -493,6 +511,7 @@ async def _read(
                 total_tokens=_number(row.get("total_tokens")),
                 refusals=_number(row.get("refusals")),
                 http_retries=_number(row.get("http_retries")),
+                finished=row.get("status") == COMPLETED,
             )
         )
 

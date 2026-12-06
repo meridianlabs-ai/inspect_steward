@@ -37,6 +37,7 @@ from .._evalset.instances import (
     ClassedCache,
     Instance,
     InstanceBatch,
+    SampleCounts,
     classed_instances,
 )
 from .._evalset.observe import (
@@ -70,6 +71,11 @@ class Detection:
 
     abandoned: frozenset[str] = frozenset()
     """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
+
+    abandoned_samples: dict[str, SampleCounts] = field(
+        default_factory=dict[str, SampleCounts]
+    )
+    """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
 
     @property
     def stranded(self) -> dict[str, tuple[str, ...]]:
@@ -150,6 +156,11 @@ def detect(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
         abandoned=abandoned,
+        abandoned_samples={
+            location: classed.samples[location]
+            for location in abandoned
+            if location in classed.samples
+        },
     )
 
 
