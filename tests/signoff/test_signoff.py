@@ -30,7 +30,9 @@ from inspect_steward._signoff import (
     check,
     signoff,
 )
+from inspect_steward._signoff.sign import _uncovered_exception
 from inspect_steward._tend import Verdict, collect_markdown, status
+from inspect_steward._tend.coverage import Coverage, TaskCoverage
 from inspect_steward._tend.items import UNREADABLE
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
 from inspect_steward._workspace import (
@@ -784,16 +786,9 @@ def test_an_ack_recorded_before_the_verb_existed_no_longer_silences_it(
 # --- the scan bracket's terminal half ---------------------------------------
 
 
-def scanned(root: Path) -> Workspace:
-    """A signed-off-ready run whose scan directory holds one dismissed finding."""
-    from ..anomaly.test_scan_items import (
-        CLASS as SCAN_CLASS,
-    )
-    from ..anomaly.test_scan_items import (
-        MATERIAL,
-        SCAN_ID,
-        land_it,
-    )
+def scanning(root: Path) -> Workspace:
+    """A run of `TASK` that scans, with its scan directory initialized and no log yet."""
+    from ..anomaly.test_scan_items import MATERIAL, SCAN_ID
 
     create_workspace(root, git=False)
     workspace, manifest = prepared(root, [TASK])
@@ -802,6 +797,19 @@ def scanned(root: Path) -> Workspace:
         workspace.manifest,
     )
     initialize_scan(MATERIAL, log_dir=str(workspace.logs), scan_id=SCAN_ID)
+    return workspace
+
+
+def scanned(root: Path) -> Workspace:
+    """A signed-off-ready run whose scan directory holds one dismissed finding."""
+    from ..anomaly.test_scan_items import (
+        CLASS as SCAN_CLASS,
+    )
+    from ..anomaly.test_scan_items import (
+        land_it,
+    )
+
+    workspace = scanning(root)
     land_it(workspace)
     turn(workspace)
     ruling(workspace, "dismiss", **{"class": SCAN_CLASS})
@@ -1150,6 +1158,117 @@ class TestTheCoverageTheSignatureWasTakenOver:
 
         assert result.signature is not None
         assert result.signature.exceptions == ()
+
+    @pytest.mark.parametrize(
+        ("covered", "line"),
+        [
+            pytest.param(
+                Coverage(scanned=4, landed=4, scanners={"a": 4, "b": 4}),
+                None,
+                id="every_scanner_reached_everything",
+            ),
+            # `scanned` is 0 because no sample has both answers; the line says
+            # which scanner is the one that fell short
+            pytest.param(
+                Coverage(scanned=0, landed=4, scanners={"a": 4, "b": 0}),
+                "scan coverage: of 4 transcripts, b reviewed 0",
+                id="one_scanner_short",
+            ),
+            pytest.param(
+                Coverage(
+                    by_task={
+                        "t1": TaskCoverage(scanned=3, landed=4),
+                        "t2": TaskCoverage(scanned=0, landed=6, known=False),
+                    },
+                    scanned=3,
+                    landed=4,
+                    scanners={"a": 3},
+                ),
+                "scan coverage: of 4 transcripts, a reviewed 3; could not be "
+                "checked for 1 task whose current log would not read",
+                id="a_task_that_could_not_be_checked",
+            ),
+        ],
+    )
+    def test_the_line_names_each_scanner_that_fell_short_and_what_was_not_checked(
+        self, covered: Coverage, line: str | None
+    ) -> None:
+        assert _uncovered_exception(covered) == line
+
+    NOTHING_REVIEWED = (
+        "scan coverage: of 4 transcripts, scoring_integrity reviewed 0",
+    )
+
+    @pytest.mark.parametrize(
+        ("first_scanned", "retry", "fed", "exceptions"),
+        [
+            # a retry that ran every sample again, so nothing in the current
+            # log is scanned. The first attempt stays in the directory beside
+            # the dynamic task's log, and so do its scan rows
+            pytest.param(3, "reran", "unscanned", NOTHING_REVIEWED, id="kept_attempt"),
+            pytest.param(
+                4, "reran", "unscanned", NOTHING_REVIEWED, id="kept_attempt_all_scanned"
+            ),
+            # the only scan rows are on the dynamic task's own samples
+            pytest.param(0, None, "scanned", NOTHING_REVIEWED, id="dynamic_samples"),
+            # the same retry with no dynamic task: the first attempt is archived
+            pytest.param(3, "reran", None, NOTHING_REVIEWED, id="archived_attempt"),
+            # a retry that reused every sample: each is in the current log under
+            # its own uuid, and its scan row names the archived first attempt
+            pytest.param(4, "reused", None, (), id="reused_samples"),
+        ],
+    )
+    def test_only_samples_in_the_run_s_results_count_as_reviewed(
+        self,
+        tmp_path: Path,
+        first_scanned: int,
+        retry: str | None,
+        fed: str | None,
+        exceptions: tuple[str, ...],
+    ) -> None:
+        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory."""
+        from inspect_steward._scan import sync_scan
+
+        from ..anomaly.test_scan_items import SCAN_ID, record
+
+        workspace = scanning(tmp_path)
+        samples = [SynthSample(id=f"s{n}") for n in range(4)]
+        first = write_log(
+            workspace.logs,
+            TASK,
+            created="2026-01-01T00:00:00+00:00",
+            samples=samples,
+            run_id="run-1",
+        )
+        for sample in samples[:first_scanned]:
+            record(workspace, str(first), uuid=sample.uuid, value=False, label=None)
+        if fed is not None:
+            rollouts = [SynthSample(id=f"r{n}") for n in range(4)]
+            log = write_log(
+                workspace.logs,
+                SynthTask("rollouts", samples=4, fed=True),
+                created="2026-01-01T00:00:00+00:00",
+                samples=rollouts,
+                run_id="run-1",
+            )
+            for sample in rollouts if fed == "scanned" else []:
+                record(workspace, str(log), uuid=sample.uuid, value=False, label=None)
+        if retry is not None:
+            write_log(
+                workspace.logs,
+                TASK,
+                created="2026-01-02T00:00:00+00:00",
+                samples=samples
+                if retry == "reused"
+                else [replace(sample, attempt=2) for sample in samples],
+                run_id="run-2",
+            )
+        sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
+
+        result = sign(workspace)
+
+        assert result.signature is not None
+        assert result.signature.exceptions == exceptions
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(

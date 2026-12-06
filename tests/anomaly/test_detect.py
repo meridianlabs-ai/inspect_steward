@@ -602,7 +602,34 @@ class TestDynamic:
         write_log(tmp_path, self.FED, run_id="run-1")
 
         observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
-        covered = coverage(observed, {}, reused={}, scanning=True)
+        covered = coverage(observed, {}, by_scanner={}, reused={}, scanning=True)
 
         assert list(covered.by_task) == [self.CREATOR.identifier]
         assert covered.landed == self.CREATOR.required_samples
+
+    def test_each_scanner_is_counted_over_the_samples_in_the_run_s_results(
+        self, tmp_path: Path
+    ) -> None:
+        """A scanner's count is of the samples in the current log of each of the run's tasks: a transcript the current log does not hold, and one of a dynamic task, add nothing."""
+        task = SynthTask("probe", samples=4)
+        write_log(tmp_path, task, run_id="run-1")
+        write_log(tmp_path, self.FED, run_id="run-1")
+        observed = observe_tasks(synth_manifest([task]), observe_logs(tmp_path))
+        current = frozenset({"u1", "u2", "u3", "u4"})
+
+        covered = coverage(
+            observed,
+            {task.identifier: {"u1", "replaced"}},
+            by_scanner={
+                "thorough": {
+                    task.identifier: {*current, "replaced"},
+                    self.FED.identifier: {"r1", "r2"},
+                },
+                "sparse": {task.identifier: {"u1", "replaced"}},
+            },
+            reused={task.identifier: current},
+            scanning=True,
+        )
+
+        assert (covered.scanned, covered.landed) == (1, 4)
+        assert covered.scanners == {"thorough": 4, "sparse": 1}

@@ -40,11 +40,17 @@ class Coverage:
     """
 
     by_task: dict[str, TaskCoverage] = field(default_factory=dict[str, TaskCoverage])
-    """Task identifier to its own pair. A task with no current log is absent — there is nothing landed to be over."""
+    """Task identifier to its own pair, for the run's own tasks (`ObservedTasks.counted`). A task with no current log is absent — there is nothing landed to be over."""
 
     scanned: int = 0
     landed: int = 0
     """The run's totals, **over the tasks whose coverage could be verified**. A task whose numerator is unknown contributes to neither, because adding its landed samples to a denominator whose numerator is a guess would report a gap nobody measured."""
+
+    scanners: dict[str, int] = field(default_factory=dict[str, int])
+    """Per scanner, how many of `landed` that scanner has answered for.
+
+    `scanned` counts a sample once every scanner has answered, so it says that the run falls short and not which scanner does. These say which, over the same samples: the samples in the current log of each counted task whose coverage could be verified.
+    """
 
     @property
     def gap(self) -> int:
@@ -63,15 +69,19 @@ def coverage(
     observed: ObservedTasks,
     recorded: Mapping[str, Set[str]],
     *,
+    by_scanner: Mapping[str, Mapping[str, Set[str]]],
     reused: Mapping[str, frozenset[str]],
     unverified: Collection[str] = (),
     scanning: bool,
 ) -> Coverage:
     """Fold the recorded transcripts against the landed samples.
 
+    **Over the run's results and nothing else in the directory.** The landed samples are those of the current log of each counted task (`ObservedTasks.counted`), and a transcript is counted only as one of them. A scan row about a sample of a dynamic task, or of a superseded attempt that the current log does not carry, is in the scan directory for as long as its log is in the log directory, and it is not coverage of the run.
+
     Args:
         observed: The log directory read against the manifest.
         recorded: Per task, the transcripts every scanner has answered for (`_scan.findings.ScanFindings.recorded`).
+        by_scanner: Per scanner, per task, the transcripts that scanner has answered for (`_scan.findings.ScanFindings.answered`), counted the same way for `Coverage.scanners`.
         reused: Per **resumed** task, the sample uuids its current log actually holds. A task absent from this mapping and from `unverified` is one whose rows and whose log agree exactly, which is most of them.
         unverified: Resumed tasks whose current log would not read, so the intersection could not be taken. **Not the same as absent**, and the difference is the whole of this argument's existence — see below.
         scanning: Whether this run scans at all. False produces an empty coverage, so a run with no scan material grows no column.
@@ -85,41 +95,49 @@ def coverage(
         return Coverage()
     unknown = set(unverified)
     by_task: dict[str, TaskCoverage] = {}
-    for task in observed.tasks:
+    scanners = dict.fromkeys(by_scanner, 0)
+    for task in observed.counted:
         if task.current is None or task.current.total_samples <= 0:
             continue
-        if task.task is None:
-            # a task that is not in the manifest gets no scan findings
-            # (`detect.scan_attempts` drops its rows), so its samples are not
-            # counted as needing a scan
-            continue
         landed = task.current.total_samples
-        answered = recorded.get(task.identifier, frozenset())
-        held = reused.get(task.identifier)
-        if held is not None:
-            scanned, known = len(answered & held), True
-        elif task.identifier in unknown:
+        if task.identifier in unknown:
             # nothing here can be verified, and the honest report of that is a
             # cell that says so rather than a number that happens to be
             # reassuring
-            scanned, known = 0, False
-        else:
-            scanned, known = len(answered), True
-        # **clamped, and the reason is a race rather than a fudge.** The
-        # denominator comes from a header read taken at the top of the turn and
-        # the numerator from a parquet folded partway down it, so a task still
-        # running can legitimately have scanned a sample the header had not yet
-        # counted. `51 of 50` is a true statement about two reads and a useless
-        # one about a run
+            by_task[task.identifier] = TaskCoverage(
+                scanned=0, landed=landed, known=False
+            )
+            continue
+        held = reused.get(task.identifier)
         by_task[task.identifier] = TaskCoverage(
-            scanned=min(scanned, landed), landed=landed, known=known
+            scanned=_reached(recorded.get(task.identifier, frozenset()), held, landed),
+            landed=landed,
         )
-    counted = [entry for entry in by_task.values() if entry.known]
+        for scanner, answered in by_scanner.items():
+            scanners[scanner] += _reached(
+                answered.get(task.identifier, frozenset()), held, landed
+            )
+    verified = [entry for entry in by_task.values() if entry.known]
     return Coverage(
         by_task=by_task,
-        scanned=sum(entry.scanned for entry in counted),
-        landed=sum(entry.landed for entry in counted),
+        scanned=sum(entry.scanned for entry in verified),
+        landed=sum(entry.landed for entry in verified),
+        scanners=scanners,
     )
+
+
+def _reached(answered: Set[str], held: frozenset[str] | None, landed: int) -> int:
+    """How many of one task's landed samples these transcripts are.
+
+    **Clamped, and the reason is a race rather than a fudge.** The denominator comes from a header read taken at the top of the turn and the numerator from a parquet folded partway down it, so a task still running can legitimately have scanned a sample the header had not yet counted. `51 of 50` is a true statement about two reads and a useless one about a run.
+
+    Args:
+        answered: The transcripts recorded for the task.
+        held: The sample uuids the task's current log holds, for a resumed task, or `None` for a task that was never resumed, whose rows and log name the same file.
+        landed: The samples the current log holds.
+    """
+    in_current = answered if held is None else answered & held
+    return min(len(in_current), landed)
 
 
 __all__ = [
