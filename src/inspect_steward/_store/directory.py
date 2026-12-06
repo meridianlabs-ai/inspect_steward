@@ -123,7 +123,7 @@ class DirectoryStore:
         **An earlier version of this did nothing at all**, arguing that `search`'s quality rule would outrank a superseded copy. It does not: quality is completed samples before recency, so a revoked four-sample log beats the two-sample one that supersedes it — including the case that matters most, where the replacement is short *because* an operator accepted a hole in it. Every project reading the store would go on getting the withdrawn result.
 
         Args:
-            locations: Logs that have left `logs/`, by the location they had there. Matched here on the filename, which is what `publish` wrote.
+            locations: Logs that are no longer results, by the location they had in `logs/` when they were published. Matched here on the filename, which is what `publish` wrote.
 
         Raises:
             StoreError: The store could not be written.

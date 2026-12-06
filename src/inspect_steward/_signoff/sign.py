@@ -58,7 +58,13 @@ from .gate import STANDING, UNFINALIZED, UNSIGNED, Blocker, check
 PUBLISHED = "published"
 """The `ACTION` a publication is recorded under, and the workspace's provenance record.
 
-Its `written` list is what makes withdrawal answerable: *this project put these logs in this store*. Accumulating, since a publication does not expire. Folded by `_publications`.
+Its `written` list is what makes withdrawal answerable: *this project put these logs in this store*. Accumulating, since a publication stands until the log is withdrawn (`WITHDRAWN`). Folded by `_publications`.
+"""
+
+WITHDRAWN = "withdrawn"
+"""The `ACTION` a withdrawal that happened is recorded under.
+
+The other half of the provenance record: `PUBLISHED` says a log of this workspace went into a store, and this says it came back out. Folded together by `_publications`, they say what this workspace still has in each store, which is what a later signoff may withdraw.
 """
 
 WITHDRAWALS = "withdrawals"
@@ -332,8 +338,8 @@ def _signoff(
     # into a shared cache and *then* told the operator nothing had been signed
     # -- the failure §5.5 exists to prevent, arriving through the one door left
     # open. So nothing reaches the store until the run is signed and verified
-    published = _publish(workspace, result, curated, store, publish, warnings)
-    _withdraw(workspace, curated, store, warnings)
+    published = _publish(workspace, result, store, publish, warnings)
+    _withdraw(workspace, result, store, warnings)
     unpublished = _unpublished(store, publish, published, warnings)
 
     # **after the signature, and it raises where a failed move does not.** A
@@ -495,14 +501,13 @@ def _store_location(workspace: Workspace) -> str | None:
 def _publish(
     workspace: Workspace,
     result: TendResult,
-    curated: Curated,
     location: str | None,
     publish: bool,
     warnings: list[str],
 ) -> Published | None:
     """Put the signed logs into the store.
 
-    **What is published is what `logs/` holds *after* curation, which takes two filters rather than none.** The observation in hand was read before the moves, so reading `current` off it publishes a set the directory no longer has. **Orphans** are the sharp half: an identifier the definition no longer names has a current log, `plan` archives every one of its attempts including that one, and a signature does not cover any of them. Publishing straight off the observation therefore exported results the attestation excludes — and, where the move had already landed, failed partway through the batch on a path that was no longer there, after copying some of the valid logs. So the set is narrowed by both things this function knows exactly: **a manifest row** (`task.task is not None`, which is what an orphan lacks) and **not among what curation just moved**.
+    **What is published is the run's results and no other log in the directory** (`ObservedTasks.results`: the current log of each counted task). The observation in hand was read before curation, and it holds logs that are not results. An **orphan** has a current log, `plan` archives every one of its attempts including that one, and a signature does not cover any of them; publishing it would export a result the attestation excludes, from a path that is no longer there. A **dynamic task's** log stays in the directory and is not a result either: a store answers by task identifier, and a dynamic task's identifier belongs to the one eval that ran it. Curation never moves a result, so every log in this set is still where the observation read it.
 
     **Including the tasks carrying accepted exceptions.** A signature is a signature: two samples accepted as errored is a legitimate result with a caveat, and the caveat lives in this project's `anomalies.md` and travels nowhere. That is a hole, it is accepted knowingly, and the alternative — withholding results an operator explicitly accepted — makes the store lie in the other direction about what a project produced.
 
@@ -511,7 +516,6 @@ def _publish(
     Args:
         workspace: The workspace, for the journal.
         result: The turn that was signed, for the logs it observed.
-        curated: What curation just archived, so those are not published.
         location: The store, or `None` where none is configured.
         publish: Whether publication was asked for. **Publication only** — withdrawal is not this flag's to authorise and does not pass through here.
         warnings: Accumulated warnings, appended to in place.
@@ -521,10 +525,10 @@ def _publish(
     """
     if location is None or not publish:
         return None
-    moved = {log.location for log, _ in curated.moved}
+    assert result.observed is not None
     try:
         store = open_store(location, root=workspace.root)
-        published = store.publish(_publishable(result, moved))
+        published = store.publish([log.location for log in result.observed.results])
     except StoreError as ex:
         warnings.append(f"nothing was published to {location}: {ex}")
         return None
@@ -544,34 +548,39 @@ def _publish(
 
 def _withdraw(
     workspace: Workspace,
-    curated: Curated,
+    result: TendResult,
     location: str | None,
     warnings: list[str],
 ) -> None:
-    """Take this project's own rows back out for the attempts curation just archived.
+    """Take back out of each store every log this project has there that is no longer one of the run's results.
 
-    **Not `--publish`'s to authorise, which is where this started.** The two acts were gated together — the store reached publication as `store if publish else None` — so removing a superseded result was conditional on somebody asking to add new ones. They are not the same permission: publication *exports* this project's results, which is why it is prompted and never automatic; withdrawal removes a row this project itself wrote, for a log it has just archived, and exports nothing. A project that published last month and this month curates that attempt away without the flag was leaving the store to serve the log it had just replaced.
+    **What is owed is a state, not what this signoff happened to move.** A store row claims a result may be reused, so a log this workspace published is owed a withdrawal from the moment it stops being a result, wherever the log itself then is. Most such logs are superseded attempts that curation has just archived. Some stay in the directory: a superseded attempt kept beside a dynamic task's log, and one whose move failed. So the set is every log the turn observed beside the results (`ObservedTasks.beside_results`), and not the list of moves.
 
-    **And it is withdrawn from the store that holds it, which is not the same as the store configured today.** Withdrawing `curated.moved` from whatever `log_store` currently says had two failures pulling in opposite directions. Repointing a workspace from A to B left the row in A untouched forever, because nothing would ever ask A about it again. And in the other direction — the sharper one — a directory store matches on the log's own filename, so a project that **reused** a log from a shared store and later archived that attempt would move the *producer's* copy into `withdrawn/`, ending reuse of it for everybody, over a log it had never published. So the ledger is the authority: `_publications` folds what this workspace wrote and where, and each store is asked only about its own.
+    **Not `--publish`'s to authorise.** The two acts are not the same permission: publication *exports* this project's results, which is why it is prompted and never automatic; withdrawal removes a row this project itself wrote, for a log it has replaced, and exports nothing. A project that published last month and this month replaces that attempt without the flag would otherwise leave the store serving the log it had just replaced.
 
-    **The journal is the provenance record and it needs no publisher field**, because it is this workspace's journal: anything in it was written here. What it could not answer before was *which* logs, which is why `_publish` now records them by name.
+    **And it is withdrawn from the store that holds it, which is not the same as the store configured today.** Withdrawing from whatever `log_store` currently says fails in two directions. Repointing a workspace from A to B would leave the row in A untouched forever, because nothing would ever ask A about it again. And a directory store matches on the log's own filename, so a project that **reused** a log from a shared store and later replaced that attempt would move the *producer's* copy into `withdrawn/`, ending reuse of it for everybody, over a log it had never published. So the ledger is the authority: `_publications` folds what this workspace has in each store, and each store is asked only about its own.
+
+    **A withdrawal that happened is journalled (`WITHDRAWN`), which is what makes it happen once.** A log kept in the directory is beside the results at every later signoff too. Without the record it would be withdrawn again each time, by filename, from a store where that name may by then be another project's copy.
+
+    **The journal is the provenance record and it needs no publisher field**, because it is this workspace's journal: anything in it was written here.
 
     **Withdrawal is skipped where nothing is owed**, which is the common case and not only an optimisation: upstream's removal narrates itself to flow's own console whatever it is told about verbosity, so calling it over an empty list would print another tool's voice through the middle of a signoff that cleared no rows. It also means a store this project has finished with is never reopened, and a signoff owing nothing touches no store at all.
 
     Args:
         workspace: The workspace, for the ledger and the journal.
-        curated: What curation just archived.
+        result: The turn that was signed, for the logs it observed beside the results.
         location: The store configured now, or `None` — carried only because a debt may be outstanding against it from a signoff that never got to publish.
         warnings: Accumulated warnings, appended to in place.
     """
-    moved = {log.location for log, _ in curated.moved}
+    assert result.observed is not None
+    beside = {log.location for log in result.observed.beside_results}
     # read once: the two folds below are over the same file, and a second read
     # could see a journal something appended in between
     events = read_journal(workspace.journal).events
     mine = _publications(events)
     for store in sorted(set(mine) | ({location} if location is not None else set())):
         pending = set(_pending(events, store))
-        owed = (moved & mine.get(store, set[str]())) | pending
+        owed = (beside & mine.get(store, set[str]())) | pending
         if not owed:
             continue
         try:
@@ -579,46 +588,45 @@ def _withdraw(
         except StoreError as ex:
             _deferred(workspace, store, owed, warnings, ex)
         else:
+            append_event(
+                workspace.journal,
+                ACTION,
+                action=WITHDRAWN,
+                store=store,
+                logs=sorted(owed),
+            )
             _cleared(workspace, store, pending)
 
 
 def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
-    """Which logs this workspace has put in which store, folded over every signoff.
+    """Which logs this workspace has in which store, folded over every signoff.
 
-    **Accumulating rather than newest-wins**, and the two folds beside each other are worth telling apart. A pending debt is a *state* — the newest word about a store is the whole answer, and an empty list ends it. A publication is an *event*: a log published two signoffs ago is still in the store two signoffs later, so the record only ever grows, exactly as `read_launched` accumulates for the same reason. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
+    **Accumulating rather than newest-wins**, and the two folds beside each other are worth telling apart. A pending debt is a *state* — the newest word about a store is the whole answer, and an empty list ends it. Publications and withdrawals are *events*, replayed in file order: a log published two signoffs ago is still in the store two signoffs later, until a `WITHDRAWN` event names it, and a later publication of the same log puts it back. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
 
     Args:
         events: Events in file order, as `read_journal` returns them.
 
     Returns:
-        Store location to the logs this workspace wrote there, by the location they had in `logs/` — which is what `curated.moved` reports and what withdrawal matches on. A store this workspace never published to is absent.
+        Store location to the logs this workspace wrote there and has not withdrawn, by the location they had in `logs/` — which is what the observation reports and what withdrawal matches on. A store this workspace never published to is absent.
     """
     publications: dict[str, set[str]] = {}
     for event in events:
-        if event.type != ACTION or event.payload.get("action") != PUBLISHED:
+        if event.type != ACTION:
+            continue
+        action = event.payload.get("action")
+        if action not in (PUBLISHED, WITHDRAWN):
             continue
         store = event.payload.get("store")
-        written = event.payload.get("written")
-        if not isinstance(store, str) or not isinstance(written, list):
+        logs = event.payload.get("written" if action == PUBLISHED else "logs")
+        if not isinstance(store, str) or not isinstance(logs, list):
             # a payload this version does not understand is data, not damage
             continue
-        publications.setdefault(store, set()).update(
-            one for one in cast(list[object], written) if isinstance(one, str)
-        )
+        named = {one for one in cast(list[object], logs) if isinstance(one, str)}
+        if action == PUBLISHED:
+            publications.setdefault(store, set()).update(named)
+        else:
+            publications.setdefault(store, set()).difference_update(named)
     return publications
-
-
-def _publishable(result: TendResult, moved: Set[str]) -> list[str]:
-    """The current logs a signature covers: a manifest row each, and none just archived."""
-    if result.observed is None:
-        return []
-    return [
-        task.current.location
-        for task in result.observed.tasks
-        if task.task is not None
-        and task.current is not None
-        and task.current.location not in moved
-    ]
 
 
 def _partial(location: str, published: Published, warnings: list[str]) -> None:
@@ -672,7 +680,7 @@ def _deferred(
 ) -> None:
     """Record a withdrawal that did not happen, so a later signoff finishes it.
 
-    **Journalled rather than left to be noticed.** The logs are in `logs-archive/` by now and nothing rediscovers them: `plan` works from what `logs/` holds, so an archived attempt is out of every later signoff's reach, and the store would go on serving a superseded result with the only trace of it a warning that scrolled past once. Writing the debt down is what makes the retry in `_publish` possible at all.
+    **Journalled rather than left to be noticed.** Most of these logs are in `logs-archive/` by now and nothing rediscovers them: a later signoff observes what `logs/` holds, so an archived attempt is out of its reach, and the store would go on serving a superseded result with the only trace of it a warning that scrolled past once. Writing the debt down is what makes the retry in `_withdraw` possible at all.
 
     **The whole set each time, not the difference.** This is a snapshot fold — the newest event for a store is the complete answer — which is `read_smoked`'s shape and is what lets a reader stop at the first match instead of replaying the file.
     """

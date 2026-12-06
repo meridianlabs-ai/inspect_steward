@@ -292,6 +292,55 @@ class TestWithdrawalIsNotPublicationsToAuthorise:
 
         assert DirectoryStore(str(store)).search({TASK.identifier}) == {}
 
+    def kept_beside_a_dynamic_log(self, tmp_path: Path) -> tuple[Workspace, Path, Path]:
+        """A published log that a retry then superseded, which signoff keeps in `logs/` because a dynamic task's log has its `run_id`.
+
+        Returns:
+            The workspace after the signoff that follows the retry, the store, and the superseded log.
+        """
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [TASK])
+        old = write_log(
+            workspace.logs, TASK, created="2026-01-01T00:00:00+00:00", run_id="run-1"
+        )
+        write_log(
+            workspace.logs,
+            SynthTask("rollouts", samples=2, fed=True),
+            created="2026-01-01T00:00:00+00:00",
+            run_id="run-1",
+        )
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        write_log(
+            workspace.logs, TASK, created="2026-02-01T00:00:00+00:00", run_id="run-2"
+        )
+        sign(workspace, again=True)
+        return workspace, store, old
+
+    def test_a_superseded_log_that_stays_in_the_directory_is_withdrawn_too(
+        self, tmp_path: Path
+    ) -> None:
+        # what is owed is that the log stopped being the task's result, not
+        # that curation moved it
+        _, store, old = self.kept_beside_a_dynamic_log(tmp_path)
+
+        assert old.exists()
+        assert not (store / old.name).exists()
+        assert (store / "withdrawn" / old.name).exists()
+        assert DirectoryStore(str(store)).search({TASK.identifier}) == {}
+
+    def test_and_it_is_withdrawn_once(self, tmp_path: Path) -> None:
+        # the log is beside the results at every later signoff. A directory
+        # store matches on the filename, so withdrawing it again would take
+        # out a copy another project has since put there under that name
+        workspace, store, old = self.kept_beside_a_dynamic_log(tmp_path)
+        shutil.copy(old, store / old.name)
+
+        sign(workspace, again=True)
+
+        assert (store / old.name).exists()
+
     def test_a_signoff_with_nothing_owed_does_not_touch_the_store(
         self, tmp_path: Path
     ) -> None:
