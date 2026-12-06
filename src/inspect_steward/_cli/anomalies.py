@@ -15,16 +15,18 @@ import click
 from .._anomaly.fold import Pending
 from .._anomaly.model import (
     SAMPLE_MARKS,
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     Disposition,
+    Outcome,
     Ruling,
     honest,
     needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
 from .._tend.items import finding_label, precedent_line
-from .._workspace import INSTANCE, OPENED, append_event
+from .._workspace import INSTANCE, OPENED, RESOLUTION, append_event
 
 DOCTRINE = (
     "an errored sample has exactly four honest answers — rerun, exclude, zero, "
@@ -64,16 +66,18 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
 
 def refuse_out_of_reach(
     anomalies: Anomalies,
+    stranded: Mapping[str, Sequence[str]],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,
 ) -> None:
     """Refuse a disposition that Steward cannot carry out for the samples of a class.
 
-    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`).
+    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into a log its worker left unfinished.
 
     Args:
         anomalies: The run's anomalies.
+        stranded: Per class, the tasks whose abandoned log holds samples of it (`TendResult.stranded`).
         named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
         decided: The disposition.
@@ -99,6 +103,15 @@ def refuse_out_of_reach(
                 f"definition — score and dismiss are the answers that fit, "
                 f"and exclude if the task has a scorer"
             )
+        if decided in WRITTEN_MARKS and key in stranded:
+            raise click.ClickException(
+                f"{decided.value} is refused for {key}: it has samples in a "
+                f"log that never finished ({_tasks(stranded[key], named)}). "
+                f"The worker writing it stopped, a dynamic task is not started "
+                f"again, and Steward does not write into an unfinished log, so "
+                f"the ruling could never be carried out for those samples — "
+                f"score and dismiss are the answers that fit"
+            )
 
 
 def _tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> str:
@@ -111,10 +124,15 @@ def persist_windows(
 ) -> None:
     """Put the windows a decision applies to on the record, before the decision.
 
-    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write. Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, and an `instance` whose refs are all absorbed changes nothing.
+    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write — and their pending `unwritable` resolutions, which open a window too (the generation that holds samples an earlier mark could not be written for). Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, an `instance` whose refs are all absorbed changes nothing, and an `unwritable` whose refs have already left the ruled window moves nothing.
     """
     for entry in pending:
-        if entry.type in (OPENED, INSTANCE) and entry.fields.get("class") in targets:
+        if entry.fields.get("class") not in targets:
+            continue
+        if entry.type in (OPENED, INSTANCE) or (
+            entry.type == RESOLUTION
+            and entry.fields.get("outcome") == Outcome.UNWRITABLE.value
+        ):
             append_event(journal, entry.type, **entry.fields)
 
 

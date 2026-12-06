@@ -272,9 +272,11 @@ Carries `by` (free text, a name on a document), an optional `note`, the `digest`
 """
 
 RESOLUTION = "resolution"
-"""Journal event: what happened after a `rerun` ruling, or a task class healing.
+"""Journal event: what happened after a ruling, or a task class healing.
 
-Written by a tend, mechanically, when it observes the outcome. Carries `class`, `outcome` (`reran_passed` | `reran_failed`), and `detail`; a `reran_failed` also carries the `refs` ledger entries for the instances it consumed, so the fold absorbs them rather than re-counting them as news. **Not** written for accepted dispositions — ACCEPTED derives from the ruling itself, and an echo event is two records that can disagree (the same argument as `NOTIFIED`).
+Written by a tend, mechanically, when it observes the outcome. Carries `class`, `outcome` (`reran_passed` | `reran_failed` | `unwritable`), and `detail`; a `reran_failed` also carries the `refs` ledger entries for the instances it consumed, so the fold absorbs them rather than re-counting them as news. **Not** written for accepted dispositions — ACCEPTED derives from the ruling itself, and an echo event is two records that can disagree (the same argument as `NOTIFIED`).
+
+An `unwritable` is the one outcome of an `exclude` or a `zero`: some of the ruled samples are in a log that never finished and that nothing can be written into (execution.md §5.9). It carries `for` (the ruling's instant) and the `refs` of those samples, which leave the ruled window and open the class's next generation, plus what an `instance` carries for the window they join (`kind`, `substrate`, `dynamic`, and the capped evidence).
 """
 
 JournalEvent = Event

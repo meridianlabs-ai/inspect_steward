@@ -512,6 +512,103 @@ class TestDynamicClasses:
         assert (recurrence.generation, recurrence.dynamic) == (2, True)
 
 
+class TestUnwritableMarks:
+    """An `exclude` whose samples are in a log nothing can write into is handed back for a fresh decision.
+
+    A dynamic task's log whose worker died stays unfinished for good. The ruling was journalled while the worker was alive; the samples it can never be written for leave its window and open the next generation, with the ruling as precedent.
+    """
+
+    DEAD = "logs/dead.eval"
+    KEY = "error:ValueError@evals/rollouts.py:solve:dynamic"
+
+    def stranded(self, sample_id: str) -> Instance:
+        return replace(
+            inst(self.KEY, eval_id="dead", sample_id=sample_id), location=self.DEAD
+        )
+
+    def excluded(self, *instances: Instance) -> list[JournalEvent]:
+        return [
+            opened(self.KEY),
+            instance(self.KEY, refs=[one.ref for one in instances]),
+            ruling(self.KEY, disposition="exclude", reason="hit the bug"),
+        ]
+
+    def test_the_stranded_samples_open_the_next_generation(self) -> None:
+        written = inst(self.KEY, eval_id="done", sample_id="s9")
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        events = self.excluded(written, *lost)
+        census = [batch(written, *lost, dynamic=True)]
+
+        pending = absorb(
+            read_anomalies(events), census, {}, abandoned=frozenset({self.DEAD})
+        )
+
+        (handed_back,) = pending
+        assert handed_back.type == RESOLUTION
+        assert handed_back.fields["outcome"] == Outcome.UNWRITABLE.value
+        assert handed_back.fields["for"] == T1
+        assert sorted(handed_back.fields["refs"]) == sorted(one.ref for one in lost)
+        state = folded(events, pending)
+        (reopened,) = state.open
+        assert (reopened.generation, reopened.state) == (2, AnomalyState.OPEN)
+        assert reopened.refs == {one.ref for one in lost}
+        assert reopened.evidence.count == 2
+        assert reopened.dynamic is True
+        assert [one.disposition for one in reopened.precedent] == [Disposition.EXCLUDE]
+        assert reopened.resolution is not None
+        assert reopened.resolution.outcome is Outcome.UNWRITABLE
+        # the ruling still stands for the sample it can be written for
+        (kept,) = state.settled
+        assert kept.refs == {written.ref}
+        assert kept.evidence.count == 1
+
+    def test_a_ruling_with_nothing_left_to_cover_is_precedent_only(self) -> None:
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        events = self.excluded(*lost)
+        census = [batch(*lost, dynamic=True)]
+
+        state = folded(
+            events,
+            absorb(read_anomalies(events), census, {}, abandoned={self.DEAD}),
+        )
+
+        assert state.settled == ()
+        (reopened,) = state.open
+        assert [one.disposition for one in reopened.precedent] == [Disposition.EXCLUDE]
+
+    def test_handing_back_is_owed_once(self) -> None:
+        lost = [self.stranded("s1")]
+        events = self.excluded(*lost)
+        census = [batch(*lost, dynamic=True)]
+        first = absorb(read_anomalies(events), census, {}, abandoned={self.DEAD})
+
+        after = folded(events, first)
+        second = absorb(after, census, {}, abandoned={self.DEAD})
+        # a deciding verb can land the same event a concurrent tend also lands
+        replayed = folded(events, [*first, *first])
+
+        assert second == []
+        assert replayed == after
+
+    def test_a_ruling_that_writes_nothing_keeps_its_samples(self) -> None:
+        """`score` marks no log, so a sample in an abandoned log stays ruled."""
+        lost = [self.stranded("s1")]
+        events = [
+            opened(self.KEY),
+            instance(self.KEY, refs=[one.ref for one in lost]),
+            ruling(self.KEY, disposition="score", reason="the search carried on"),
+        ]
+
+        pending = absorb(
+            read_anomalies(events),
+            [batch(*lost, dynamic=True)],
+            {},
+            abandoned={self.DEAD},
+        )
+
+        assert pending == []
+
+
 class TestRoutingAfterARuling:
     def test_the_ruled_samples_failing_in_a_newer_attempt_is_reran_failed(
         self,

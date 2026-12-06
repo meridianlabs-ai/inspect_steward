@@ -122,7 +122,7 @@ def rule_command(
         ]
         _refuse_agent(decider, decided, keys)
         refuse_dishonest(keys, decided)
-        refuse_out_of_reach(anomalies, named, keys, decided)
+        refuse_out_of_reach(anomalies, result.stranded, named, keys, decided)
         effects.update(
             _effects(anomalies, keys, decided, effect, result.dispositions.affected)
         )

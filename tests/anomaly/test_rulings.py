@@ -590,6 +590,21 @@ def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
     assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
+@pytest.mark.parametrize(
+    ("action", "granted"), [("exclude", False), ("zero", False), ("score", True)]
+)
+def test_a_standing_mark_is_declined_for_samples_in_an_abandoned_log(
+    action: str, granted: bool
+) -> None:
+    """Nothing can be written into a log its worker left unfinished. Recorded, the mark would be handed back and granted again every turn."""
+    pending, notes = policy_rulings(
+        absorbing(), {"error:*": action}, stranded={CLASS: ("rollouts",)}
+    )
+
+    assert [entry.fields["disposition"] for entry in pending] == [action] * granted
+    assert ["rollouts" in note for note in notes] == [True] * (not granted)
+
+
 def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
     # after a `reran_failed` an operator must look, or policy re-runs every fresh
     # generation forever

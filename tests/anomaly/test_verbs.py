@@ -1114,6 +1114,61 @@ class TestDynamicTaskLogs:
             (entry["class"], entry["disposition"]) for entry in rulings(workspace)
         ] == [("limit:operator", "rerun"), ("limit:operator:dynamic", "score")]
 
+    @pytest.mark.parametrize("verb", ["rule", "propose"])
+    def test_a_mark_is_refused_for_samples_in_a_log_its_worker_left_unfinished(
+        self, verb: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nothing can be written into the log of a dynamic task whose worker died, so an `exclude` could never be carried out. `score` writes nothing and is recorded."""
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [self.CREATOR])
+        traceback = (
+            "Traceback (most recent call last):\n"
+            '  File "/app/evals/rollouts.py", line 10, in solve\n'
+            '    raise ValueError("boom")\n'
+            "ValueError: boom\n"
+        )
+        # the first `eval()` call was killed, and the creator was resumed in a
+        # second one and finished
+        write_log(
+            workspace.logs,
+            self.CREATOR,
+            status="started",
+            run_id="run-1",
+            created="2026-08-23T19:00:00+00:00",
+        )
+        write_log(
+            workspace.logs,
+            self.FED,
+            status="started",
+            run_id="run-1",
+            created="2026-08-23T19:00:00+00:00",
+            samples=[
+                SynthSample(1, error="ValueError('boom')", traceback=traceback),
+                SynthSample(2, score=1.0),
+            ],
+        )
+        write_log(
+            workspace.logs,
+            self.CREATOR,
+            run_id="run-2",
+            created="2026-08-23T21:00:00+00:00",
+        )
+        monkeypatch.chdir(workspace.root)
+        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
+
+        if verb == "rule":
+            code, output = self.rule(key, "exclude")
+        else:
+            code, output = run("propose", key, "--action", "exclude", "--reason", "why")
+            output = " ".join(output.split())
+
+        assert code != 0
+        assert f"exclude is refused for {key}" in output
+        assert "a log that never finished (rollouts)" in output
+        assert rulings(workspace) == []
+        assert self.rule(key, "score")[0] == 0
+        assert [entry["disposition"] for entry in rulings(workspace)] == ["score"]
+
 
 class TestWhatAnAgentMayDecideAlone:
     """`dismiss` is the agent's, and so is a scan finding's `score`; everything else that marks the data is an operator's.

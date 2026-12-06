@@ -28,6 +28,7 @@ from .._anomaly.fold import Pending, covered_refs, unapplied
 from .._anomaly.model import (
     ABSORBING,
     SAMPLE_MARKED,
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
@@ -148,6 +149,7 @@ def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
     affected: Mapping[str, frozenset[str]] | None = None,
+    stranded: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
@@ -155,7 +157,7 @@ def policy_rulings(
 
     **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
 
-    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Five grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). An `exclude` or a `zero` of a class with samples in an abandoned log, which nothing can be written into (`stranded`, from `detect.Detection.stranded`): recorded, it would be handed back the next turn and granted again, every turn. A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -198,6 +200,14 @@ def policy_rulings(
                 f"and the samples of {key} are in a dynamic task "
                 f"({', '.join(anomaly.evidence.tasks)}), for which Steward "
                 f"cannot carry it out (skipped)"
+            )
+            continue
+        if decided in WRITTEN_MARKS and stranded is not None and key in stranded:
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and {key} has samples in a log its worker left unfinished "
+                f"({', '.join(stranded[key])}), which nothing can be written "
+                f"into (skipped)"
             )
             continue
         if decided is Disposition.RERUN:
@@ -436,7 +446,9 @@ def _mark(
         elif observation.current.status == "started":
             # a dynamic task is never in `running`, which holds manifest tasks,
             # and a runner sent to a log that is still being written finishes
-            # without writing and counts as a spent attempt
+            # without writing and counts as a spent attempt. The wait ends:
+            # the log finishes, or its worker dies and the sample is handed
+            # back for a fresh decision (`_anomaly.fold.absorb`)
             deferred.append(_deferral(instance, "its log is still being written"))
         else:
             targets.append(

@@ -60,10 +60,13 @@ class Disposition(StrEnum):
 
 
 class Outcome(StrEnum):
-    """How a pending re-run turned out, as a tend observed it."""
+    """What became of a ruling, as a tend observed it."""
 
     RERAN_PASSED = "reran_passed"
     RERAN_FAILED = "reran_failed"
+
+    UNWRITABLE = "unwritable"
+    """Not a re-run's outcome: an `exclude` or a `zero` that can never be written into the log some of its samples are in. Those samples leave the ruled window and open the next generation (`fold.absorb`)."""
 
 
 SAMPLE_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO, Disposition.SCORE})
@@ -187,7 +190,7 @@ class Ruling:
 
 @dataclass(frozen=True)
 class Resolution:
-    """What a tend observed happen after a `rerun` ruling."""
+    """What a tend observed happen after a ruling: a re-run's outcome, or a mark that could not be written."""
 
     outcome: Outcome
     detail: str
@@ -264,7 +267,7 @@ class Anomaly:
     """The ruling in force. Last wins; superseded ones fold into `precedent`."""
 
     resolution: Resolution | None = None
-    """The most recent observed outcome of a pending re-run."""
+    """The most recent observed outcome of a pending re-run. On a window that holds samples an earlier `exclude` or `zero` could not be written for, the `unwritable` resolution that handed them back, whose detail says why they need a decision again."""
 
     precedent: tuple[Ruling, ...] = ()
     """Every earlier ruling on this class, oldest first — prior windows and superseded decisions. Attached, never a lookup (workflow.md §12.8)."""
@@ -296,6 +299,12 @@ NEEDS_MANIFEST_TASK = frozenset({Disposition.RERUN, Disposition.ZERO})
 """The dispositions Steward carries out by running a task from the manifest, which it cannot do for a dynamic task.
 
 A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it and cannot construct it to run its scorer. If either were recorded for a sample of a dynamic task, the ruling would stay unapplied: a `rerun` invalidates the sample and waits for a result that never arrives, and a `zero` fails every time it is tried.
+"""
+
+WRITTEN_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO})
+"""The dispositions Steward carries out by writing into the sample's log, which it cannot do for a log that never finished.
+
+Steward does not rewrite an unfinished log: the file would then claim results nobody computed. A dynamic task's log that its eval left unfinished stays that way (an abandoned log, `_tend.detect`), so neither mark can ever be written for a sample in one.
 """
 
 
@@ -422,6 +431,7 @@ __all__ = [
     "SAMPLE_MARKS",
     "SAMPLE_SHAPED",
     "TERMINAL",
+    "WRITTEN_MARKS",
     "Anomalies",
     "Anomaly",
     "AnomalyState",

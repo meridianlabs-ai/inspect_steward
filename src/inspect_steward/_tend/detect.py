@@ -12,6 +12,8 @@ Six signatures, each read at the cheapest tier that can answer it:
 - `scan:{scanner}[:{label}]` — a sample a **boolean** scanner flagged, read off the folded scan rows (`_scan.findings`). The one signature this module does not compose itself: the rows carry the whole of an instance's identity, so the reading is `_scan`'s and only the composition is here.
 
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
+
+**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it. What an abandoned log cannot take is a mark: Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for its samples, and one ruled before the worker died is handed back for a fresh decision (`_anomaly.fold.absorb`).
 """
 
 from collections.abc import Set
@@ -65,6 +67,22 @@ class Detection:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
+    abandoned: frozenset[str] = frozenset()
+    """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
+
+    @property
+    def stranded(self) -> dict[str, tuple[str, ...]]:
+        """Per class, the tasks whose abandoned log holds samples of it, in census order.
+
+        What refuses an `exclude` or a `zero` for the class: neither can be written into an abandoned log.
+        """
+        tasks: dict[str, dict[str, None]] = {}
+        for batch in self.batches:
+            for instance in batch.instances:
+                if instance.location in self.abandoned:
+                    tasks.setdefault(batch.class_key, {})[instance.task] = None
+        return {class_key: tuple(listed) for class_key, listed in tasks.items()}
+
 
 def detect(
     observed: ObservedTasks,
@@ -93,8 +111,12 @@ def detect(
         One batch per class, and what could not be read.
     """
     tracked = _tracked(observed, logs)
+    abandoned = _abandoned(observed, logs, inflight)
     classed = classed_instances(
-        tracked, errored_running=_errored_running(tracked, fleet), cache=cache
+        tracked,
+        errored_running=_errored_running(tracked, fleet),
+        cache=cache,
+        abandoned=abandoned,
     )
 
     dynamic_tasks = {
@@ -124,7 +146,34 @@ def detect(
     instances.extend(findings or [])
 
     return Detection(
-        batches=_batched(instances, dynamic), unreadable=classed.unreadable
+        batches=_batched(instances, dynamic),
+        unreadable=classed.unreadable,
+        abandoned=abandoned,
+    )
+
+
+def _abandoned(
+    observed: ObservedTasks, logs: ObservedLogs, inflight: InFlight
+) -> frozenset[str]:
+    """Locations of the dynamic tasks' logs that their eval left unfinished.
+
+    A dynamic task's log is written by the `eval()` call its creator runs in, and both logs carry that call's `run_id`. A running worker is in the call that wrote the newest log of each task it runs. So a dynamic task's `started` log whose `run_id` is not one of those has nothing writing it: its worker died, and whatever resumed the creator is in a later call, which adds a dynamic task with a new identifier and a log of its own.
+
+    A worker that has only just been respawned has not written its log yet, so the newest log of its task is still the dead call's, and that call's dynamic logs wait one more tend. While any log in the directory cannot be read, none is abandoned: the unreadable log may be the newest one of a running task.
+    """
+    if logs.unreadable:
+        return frozenset()
+    writing = {
+        attempts[0].run_id
+        for identifier in inflight.running_identifiers
+        if (attempts := logs.attempts.get(identifier))
+    }
+    return frozenset(
+        attempt.location
+        for task in observed.tasks
+        if task.state is TaskState.DYNAMIC
+        for attempt in logs.attempts[task.identifier]
+        if attempt.status == "started" and attempt.run_id not in writing
     )
 
 

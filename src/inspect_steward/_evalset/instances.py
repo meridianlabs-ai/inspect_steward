@@ -3,7 +3,7 @@
 Observation reads headers; classification needs more — an errored sample's traceback lives in the sample, and operator-limit terminations appear only in the sample summaries. This module is the amended read discipline, stated once (it also amends `observe.py`'s "only headers are ever read"):
 
 - **Headers**: every log, every turn, cached by mtime+size (unchanged, `cache.py`).
-- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist.
+- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist. A dynamic task's log that its eval left unfinished (an *abandoned* log) is settled: nothing writes it again and no later attempt replaces it, so it is read once like a finished one.
 - **Single samples** (`read_eval_log_sample(..., exclude_fields=...)`): only for errored samples not already classed, once each.
 - **Never** transcripts, events, or whole logs — the expensive read the old rule always existed for survives intact.
 
@@ -15,7 +15,7 @@ The cache (`.steward/classed.json`) follows `cache.py`'s discipline exactly: ver
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -206,6 +206,7 @@ def classed_instances(
     *,
     errored_running: set[str],
     cache: ClassedCache,
+    abandoned: Set[str] = frozenset(),
 ) -> ClassedLogs:
     """Classify every log's errored and operator-limited samples.
 
@@ -213,6 +214,7 @@ def classed_instances(
         logs: The directory, as observation read it.
         errored_running: Locations of running logs whose worker reports errored samples — the gate that keeps a healthy fleet from paying per-turn summaries reads.
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back.
+        abandoned: Locations of `started` logs that nothing will write again. Each is read as a settled log is: once, and cached.
 
     Returns:
         The instances observed, the per-log zero flags, and what could not be read.
@@ -220,7 +222,7 @@ def classed_instances(
     out = ClassedLogs()
     for attempts in logs.attempts.values():
         for attempt in attempts:
-            if attempt.status == "started":
+            if attempt.status == "started" and attempt.location not in abandoned:
                 if attempt.location in errored_running:
                     out.instances.extend(_running(attempt, cache))
                 continue
