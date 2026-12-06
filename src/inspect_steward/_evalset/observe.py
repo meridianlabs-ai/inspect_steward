@@ -267,10 +267,10 @@ class RunMatch(StrEnum):
     """One of its creator logs is the log of a manifest task, so the log belongs to the run."""
 
     UNDETERMINED = "undetermined"
-    """None of its creator logs is the log of a manifest task, and a log in the directory could not be read. The unreadable log may be its creator's, so the log is kept, and nothing in it is reported as the run's."""
+    """It has no creator log, and a log in the directory could not be read. The unreadable log may be its creator's, so the log is kept, and nothing in it is reported as the run's."""
 
     UNMATCHED = "unmatched"
-    """Every log in the directory was read and none of its creator logs is the log of a manifest task: its creator was dropped from the definition, or its creator's log is not in the directory. The log is an orphan."""
+    """None of its creator logs is the log of a manifest task: every one that was read belongs to a task that was dropped from the definition, or every log in the directory was read and none has its `run_id`. The log is an orphan, and it leaves with those creator logs, which are orphans too. An unreadable log does not hold it once a creator log was read."""
 
 
 class IncompleteReason(StrEnum):
@@ -548,7 +548,9 @@ def _observe_unnamed(
 ) -> TaskObservation:
     """The verdict on an identifier the manifest does not name: a dynamic task's, or an orphan's.
 
-    A dynamic task's logs go with their creator logs. While one of those is a manifest task's log the dynamic task is `DYNAMIC`. Otherwise it is an orphan, unless a log in the directory could not be read: the unreadable log may be the creator's, so the dynamic task's logs are kept (`DYNAMIC`) and marked `RunMatch.UNDETERMINED`, which keeps their samples out of what is reported as the run's.
+    **Where the logs of a dynamic task belong is decided here, for every step that keeps, archives or restores them.** They go with their creator logs. While one of those is a manifest task's log the dynamic task is `DYNAMIC`. Otherwise its logs are orphans, like the creator logs that were read, so the same tend archives both.
+
+    **A log that cannot be read holds a dynamic task's logs only where no creator log was found.** The unreadable log may then be the creator's, so the dynamic task's logs are kept (`DYNAMIC`) and marked `RunMatch.UNDETERMINED`, which keeps their samples out of what is reported as the run's. Where a creator log was read and belongs to no manifest task, the unreadable log is not waited for. It could be the log of a manifest task from the same `eval()` call, but while that call's worker is alive the dynamic task's logs are held through the task the worker was given (`_schedule.reconcile`), and once the worker is gone a log that still cannot be read is no task's result: its task runs again in another `eval()` call. Waiting for it would leave the dynamic task's logs in the directory without the creator log they were kept for, for as long as the unreadable file stays.
     """
     attempts = logs.attempts[identifier]
     current = logs.current(identifier)
@@ -570,7 +572,7 @@ def _observe_unnamed(
     }
     if any(log.identifier in named for log in tied.values()):
         match = RunMatch.MATCHED
-    elif logs.unreadable:
+    elif not tied and logs.unreadable:
         match = RunMatch.UNDETERMINED
     else:
         match = RunMatch.UNMATCHED

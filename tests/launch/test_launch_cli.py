@@ -42,7 +42,13 @@ from inspect_steward._workspace import (
     spellings,
 )
 
-from .._logs import DEFINITION, SynthTask, synth_manifest, write_log
+from .._logs import (
+    DEFINITION,
+    SynthTask,
+    synth_manifest,
+    write_log,
+    write_unreadable,
+)
 from ..schedule.test_tend import prepared
 from ..timer._fake import FakeCrontab, fake_cron
 from ._fake import FakeCapture, fake_capture
@@ -403,6 +409,46 @@ def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
     assert "restored 2 logs from the archive" in reverted.output
     assert creator.exists() and rollouts.exists()
     assert {path.name for path in workspace.logs_archive.iterdir()} == {rerun.name}
+
+
+EARLY = "2026-08-23T17:00:00+00:00"
+
+
+def archiving_lines(output: str) -> list[str]:
+    """The lines of a printed delta that say what would leave `logs/`."""
+    return [line for line in output.splitlines() if line.startswith("  archive")]
+
+
+def test_a_dropped_creator_s_dynamic_log_leaves_with_it_past_an_unreadable_log(
+    workspace: Workspace, capture: FakeCapture
+) -> None:
+    """A file in the directory that cannot be read does not keep a fed log whose creator's log was read.
+
+    The creator was dropped, so its log is archived, and the fed log goes in the same tend. Held back for the unreadable file, it would sit in the directory without its creator's log until somebody removed that file.
+    """
+    search = SynthTask("search", samples=3)
+    edited = SynthTask("search", args={"depth": 2}, samples=3)
+    stray = write_unreadable(workspace.logs, name="stray", created=EARLY)
+    creator = write_log(workspace.logs, search, run_id="run-1")
+    rollouts = write_log(
+        workspace.logs, SynthTask("rollouts", fed=True), run_id="run-1"
+    )
+    capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    assert run("--no-timer").exit_code == 0
+
+    write_log(workspace.logs, edited, run_id="run-2")
+    capture.manifest = synth_manifest([ADDITION, ECHO, edited])
+    refused = run("--no-timer")
+    accepted = run("--no-timer", "--accept-archive")
+
+    (line,) = archiving_lines(refused.output)
+    assert line.endswith("(3 samples, 2 logs)")
+    assert accepted.exit_code == 0, accepted.output
+    assert stray.exists()
+    assert {path.name for path in workspace.logs_archive.iterdir()} == {
+        creator.name,
+        rollouts.name,
+    }
 
 
 def test_the_refused_preview_names_the_fleet_a_reshape_would_stop() -> None:

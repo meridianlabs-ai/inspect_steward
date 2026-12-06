@@ -270,8 +270,8 @@ def moved(delta: Delta, change: Change) -> dict[str, list[str]]:
         pytest.param(
             [(ADDITION, "run-2"), (ECHO, "run-1"), (FED, "run-1")],
             True,
-            {ECHO.identifier: ["echo"]},
-            id="stays_while_a_log_is_unreadable",
+            {ECHO.identifier: ["echo", "rollouts"]},
+            id="with_its_creator_while_another_log_is_unreadable",
         ),
         pytest.param(
             [
