@@ -764,15 +764,19 @@ def _restore(
 ) -> list[str]:
     """Move every restorable log back into the run's directory.
 
-    A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
+    The logs on the restore rows, then the dynamic task logs that come back to a log already in the directory (`Delta.rejoining`). The delta decided all of them from one observation of the directory as this step leaves it, so nothing is worked out again here.
+
+    A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch. A dynamic task's log that did not move stays in the archive, and the next launch lists it again if a log it was written with is in the directory by then.
     """
     restored: list[str] = []
-    for row in delta.of(Change.RESTORE):
-        for location in row.logs:
-            try:
-                restored.append(restore_log(location, log_dir))
-            except OSError as ex:
-                _failed(workspace, failures, f"could not restore {location}", ex)
+    for location in (
+        *(location for row in delta.of(Change.RESTORE) for location in row.logs),
+        *delta.rejoining,
+    ):
+        try:
+            restored.append(restore_log(location, log_dir))
+        except OSError as ex:
+            _failed(workspace, failures, f"could not restore {location}", ex)
     return restored
 
 

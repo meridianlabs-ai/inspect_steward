@@ -916,6 +916,15 @@ def delta_lines(delta: Delta, *, root: Path | None = None) -> list[str]:
             counts.append(f"{_plural(workers, 'worker')} stopped")
         tasks = _plural(len(rows), "task")
         lines.append(f"  {verb:<9} {tasks:>8}   {detail:<28} ({', '.join(counts)})")
+    if delta.rejoining:
+        # no task is restored for these to come back with, so they are on no
+        # row above, and a launch that moved files without saying so would be
+        # the thing this preview exists to prevent
+        logs = _plural(len(delta.rejoining), "log")
+        lines.append(
+            f"  {'restore':<9} {logs:>8}   of dynamic tasks, written with logs "
+            f"that are in logs/"
+        )
     return lines
 
 
