@@ -10,7 +10,12 @@ from typing import Any
 
 import pytest
 from inspect_ai.log import read_eval_log
-from inspect_steward._anomaly.applied import RULING_APPLIED, read_applied
+from inspect_steward._anomaly.applied import (
+    RULING_APPLIED,
+    Application,
+    Applied,
+    read_applied,
+)
 from inspect_steward._anomaly.model import (
     Anomalies,
     Anomaly,
@@ -25,6 +30,7 @@ from inspect_steward._evalset.classify import (
     kind_of,
 )
 from inspect_steward._evalset.instances import Instance, InstanceBatch
+from inspect_steward._evalset.manifest import ManifestTask
 from inspect_steward._evalset.observe import (
     LogAttempt,
     ObservedTasks,
@@ -35,7 +41,9 @@ from inspect_steward._evalset.observe import (
 from inspect_steward._marks import MarkRun
 from inspect_steward._schedule import InFlight
 from inspect_steward._tend import collect_markdown, status
+from inspect_steward._tend.detect import Sight
 from inspect_steward._tend.rulings import (
+    MarkCounts,
     _diagnostic_output,
     apply_rulings,
     dispositions,
@@ -52,7 +60,7 @@ from inspect_steward._workspace import (
     read_journal,
 )
 
-from .._logs import SynthSample, SynthTask, write_log
+from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 from ..schedule.test_reconcile import live
 from ..schedule.test_tend import prepared, turn
 from .test_items import TIMEOUT_TRACEBACK, erroring, ruling
@@ -268,6 +276,12 @@ def test_nothing_left_and_no_witness_is_convergence_worth_recording(
     assert fold.witness(CLASS, RULED_AT, IDENT) is not None
 
 
+def manifest_row() -> ManifestTask:
+    """The manifest's row for the task the fixtures here are about: a finished task is always one the manifest names."""
+    (row,) = synth_manifest([SynthTask("one")]).tasks
+    return row.model_copy(update={"identifier": IDENT})
+
+
 def attempt(location: str = "logs/a.eval") -> LogAttempt:
     return LogAttempt(
         location=location,
@@ -297,7 +311,7 @@ def test_an_unreadable_census_never_writes_the_converged_witness(
     observation = TaskObservation(
         identifier=IDENT,
         state=TaskState.COMPLETE,
-        task=None,
+        task=manifest_row(),
         current=attempt(),
     )
     blinded = ObservedTasks(
@@ -512,7 +526,9 @@ def absorbing(**kwargs: Any) -> Anomalies:
 
 
 def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
-    pending, notes = policy_rulings(absorbing(), {"error:*Timeout*": "rerun"})
+    pending, notes = policy_rulings(
+        absorbing(), {"error:*Timeout*": "rerun"}, stranded={}
+    )
 
     (entry,) = pending
     assert entry.type == RULING
@@ -525,7 +541,7 @@ def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
 
 def test_the_first_pattern_wins_in_file_order() -> None:
     pending, _ = policy_rulings(
-        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}
+        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, stranded={}
     )
 
     (entry,) = pending
@@ -535,7 +551,9 @@ def test_the_first_pattern_wins_in_file_order() -> None:
 
 
 def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
-    pending, notes = policy_rulings(absorbing(substrate=True), {"error:*": "rerun"})
+    pending, notes = policy_rulings(
+        absorbing(substrate=True), {"error:*": "rerun"}, stranded={}
+    )
 
     assert pending == []
     (note,) = notes
@@ -558,7 +576,9 @@ def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
     action: str, dynamic: bool, granted: bool
 ) -> None:
     pending, notes = policy_rulings(
-        absorbing(tasks=("rollouts",), dynamic=dynamic), {"error:*": action}
+        absorbing(tasks=("rollouts",), dynamic=dynamic),
+        {"error:*": action},
+        stranded={},
     )
 
     assert [entry.fields["disposition"] for entry in pending] == [action] * granted
@@ -585,20 +605,32 @@ def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
     one = replace(window(state=AnomalyState.OPEN, kind="limit"), class_key=key)
     anomalies = Anomalies(open=(replace(one, dynamic=dynamic),))
 
-    pending, _ = policy_rulings(anomalies, {pattern: "score"})
+    pending, _ = policy_rulings(anomalies, {pattern: "score"}, stranded={})
 
     assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
 @pytest.mark.parametrize(
-    ("action", "granted"), [("exclude", False), ("zero", False), ("score", True)]
+    ("action", "covered", "granted"),
+    [
+        ("exclude", True, False),
+        ("zero", True, False),
+        ("score", True, True),
+        # the class's sample in the abandoned log is one an earlier window
+        # settled, and a ruling on the open window does not cover it
+        ("exclude", False, True),
+        ("zero", False, True),
+    ],
 )
-def test_a_standing_mark_is_declined_for_samples_in_an_abandoned_log(
-    action: str, granted: bool
+def test_a_standing_mark_is_declined_for_samples_it_would_cover_in_an_abandoned_log(
+    action: str, covered: bool, granted: bool
 ) -> None:
-    """Nothing can be written into a log its worker left unfinished. Recorded, the mark would be handed back and granted again every turn."""
+    """Nothing can be written into a log its worker left unfinished. Recorded, the mark would be handed back into a new window that the pattern matches again. What declines it is a sample the open window holds, never the class having had one."""
+    stuck = inst("s1").ref
+    anomalies = absorbing(refs=frozenset({stuck if covered else inst("s2").ref}))
+
     pending, notes = policy_rulings(
-        absorbing(), {"error:*": action}, stranded={CLASS: ("rollouts",)}
+        anomalies, {"error:*": action}, stranded={CLASS: {stuck: "rollouts"}}
     )
 
     assert [entry.fields["disposition"] for entry in pending] == [action] * granted
@@ -615,7 +647,7 @@ def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
         ),
     )
 
-    pending, notes = policy_rulings(history, {"error:*": "rerun"})
+    pending, notes = policy_rulings(history, {"error:*": "rerun"}, stranded={})
 
     assert pending == []
     (note,) = notes
@@ -633,13 +665,15 @@ def test_a_pending_authorized_rerun_makes_the_pattern_wait_silently() -> None:
         )
     )
 
-    pending, notes = policy_rulings(both, {"error:*": "rerun"})
+    pending, notes = policy_rulings(both, {"error:*": "rerun"}, stranded={})
 
     assert (pending, notes) == ([], [])
 
 
 def test_a_grant_the_kind_cannot_honestly_carry_is_declined() -> None:
-    pending, notes = policy_rulings(absorbing(kind="task"), {"error:*": "exclude"})
+    pending, notes = policy_rulings(
+        absorbing(kind="task"), {"error:*": "exclude"}, stranded={}
+    )
 
     assert pending == []
     (note,) = notes
@@ -864,6 +898,8 @@ def test_dispositions_count_only_the_current_attempt() -> None:
         census(inst("s1"), inst("s2"), superseded),
         ruled,
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert fold.by_task == {IDENT: {"excluded": 2}}
@@ -909,6 +945,8 @@ def test_one_sample_in_two_classes_leaves_the_scores_once() -> None:
             )
         ),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
@@ -931,9 +969,113 @@ def test_two_rulings_that_disagree_about_one_sample_settle_on_the_exclusion() ->
             )
         ),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
+
+
+UNREAD = "in a log that has not finished (a.eval)"
+BLIND = "in no log that could be read, while x.eval cannot be read"
+
+
+@pytest.mark.parametrize(
+    ("in_census", "current", "edited", "sight", "expected"),
+    [
+        pytest.param(
+            True, "logs/a.eval", False, Sight(), MarkCounts(waiting=1), id="read"
+        ),
+        pytest.param(
+            True, "logs/a.eval", True, Sight(), MarkCounts(written=1), id="written"
+        ),
+        pytest.param(
+            True, "logs/b.eval", False, Sight(), MarkCounts(gone=1), id="replaced"
+        ),
+        pytest.param(
+            True,
+            "logs/b.eval",
+            True,
+            Sight(),
+            MarkCounts(gone=1),
+            id="written, then replaced",
+        ),
+        pytest.param(
+            False,
+            "logs/a.eval",
+            False,
+            Sight(unseen={"e1": UNREAD}),
+            MarkCounts(hidden={UNREAD: 1}),
+            id="its log was not read",
+        ),
+        pytest.param(
+            False,
+            "logs/a.eval",
+            True,
+            Sight(unseen={"e1": UNREAD}),
+            MarkCounts(written=1),
+            id="written, and its log was not read",
+        ),
+        pytest.param(
+            False,
+            "logs/a.eval",
+            False,
+            Sight(evals=frozenset({"e1"})),
+            MarkCounts(gone=1),
+            id="its log was read whole without it",
+        ),
+        pytest.param(
+            False,
+            "logs/a.eval",
+            False,
+            Sight(blind=("x.eval",)),
+            MarkCounts(hidden={BLIND: 1}),
+            id="no log read holds it and one cannot be read",
+        ),
+        pytest.param(
+            False,
+            "logs/a.eval",
+            False,
+            Sight(),
+            MarkCounts(gone=1),
+            id="its log left a directory that reads",
+        ),
+    ],
+)
+def test_a_ruled_sample_is_written_only_where_the_journal_records_the_write(
+    in_census: bool, current: str, edited: bool, sight: Sight, expected: MarkCounts
+) -> None:
+    """Every sample an `exclude` covers is placed from the ruling's own refs: written, waiting, owed with the reason it was not read, or positively out of the results. A sample the census does not hold is never written for that reason alone."""
+    sample = inst("s1")
+    excluded = Anomalies(
+        settled=(
+            window(
+                state=AnomalyState.ACCEPTED,
+                disposition=Disposition.EXCLUDE,
+                refs=frozenset({sample.ref}),
+            ),
+        )
+    )
+    record = Applied(
+        by_class={
+            CLASS: (
+                Application(
+                    ruling_ts=RULED_AT, ts=RULED_AT, edited=frozenset({sample.uuid})
+                ),
+            )
+        }
+    )
+
+    fold = dispositions(
+        census(*([sample] if in_census else [])),
+        excluded,
+        {IDENT: current},
+        applied=record if edited else Applied(),
+        sight=sight,
+    )
+
+    assert fold.marks == {(CLASS, RULED_AT): expected}
+    assert fold.pending == ({CLASS: 1} if expected.owed else {})
 
 
 def test_a_covered_rerun_failure_takes_the_rerulings_bucket() -> None:
@@ -947,7 +1089,11 @@ def test_a_covered_rerun_failure_takes_the_rerulings_bucket() -> None:
 
     awaiting = replace(over(inst("s1")), failed_refs={fresh.ref: failed_at})
     held = dispositions(
-        census(inst("s1"), fresh), Anomalies(open=(awaiting,)), {IDENT: "logs/a.eval"}
+        census(inst("s1"), fresh),
+        Anomalies(open=(awaiting,)),
+        {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
     assert held.by_task == {IDENT: {"rerunning": 1, "undecided": 1}}
 
@@ -964,6 +1110,8 @@ def test_a_covered_rerun_failure_takes_the_rerulings_bucket() -> None:
         census(inst("s1"), fresh),
         Anomalies(open=(), settled=(excluded,)),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
     assert ruled.by_task == {IDENT: {"excluded": 2}}
     assert ruled.marked("excluded", [IDENT]) == 2
@@ -1002,7 +1150,11 @@ def test_a_decision_survives_the_next_generation_opening_beside_it() -> None:
     )
 
     fold = dispositions(
-        census(inst("s1"), inst("s2")), generations, {IDENT: "logs/a.eval"}
+        census(inst("s1"), inst("s2")),
+        generations,
+        {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert fold.by_task == {IDENT: {"excluded": 1, "undecided": 1}}
@@ -1010,11 +1162,19 @@ def test_a_decision_survives_the_next_generation_opening_beside_it() -> None:
 
 
 def test_an_unruled_class_is_undecided_and_a_ruled_rerun_is_rerunning() -> None:
-    undecided = dispositions(census(inst("s1")), Anomalies(), {IDENT: "logs/a.eval"})
+    undecided = dispositions(
+        census(inst("s1")),
+        Anomalies(),
+        {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
+    )
     rerunning = dispositions(
         census(inst("s1")),
         Anomalies(open=(over(inst("s1")),)),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert undecided.by_task == {IDENT: {"undecided": 1}}
@@ -1126,6 +1286,8 @@ def test_each_sample_row_lands_in_one_cell_of_the_by_task_table(
         [batch(class_key, one)],
         folded((decided(class_key, one, disposition=disposition),)),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert fold.outcomes == ({IDENT: {cell: 1}} if cell else {})
@@ -1146,6 +1308,8 @@ def test_a_row_two_classes_describe_takes_the_stronger_outcome_once() -> None:
             )
         ),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
     assert zeroed.outcomes == {IDENT: {"zeroed": 1}}
 
@@ -1159,6 +1323,8 @@ def test_a_row_two_classes_describe_takes_the_stronger_outcome_once() -> None:
             )
         ),
         {IDENT: "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
     assert both.outcomes == {IDENT: {"excluded": 1}}
 
@@ -1172,6 +1338,8 @@ def test_the_table_counts_per_task_and_only_the_current_attempt() -> None:
         census(inst("s1"), inst("s2"), other, superseded),
         folded((decided(CLASS, inst("s1"), inst("s2"), other, disposition=None),)),
         {IDENT: "logs/a.eval", "task-two": "logs/a.eval"},
+        applied=Applied(),
+        sight=Sight(),
     )
 
     assert fold.outcomes == {IDENT: {"errored": 2}, "task-two": {"errored": 1}}

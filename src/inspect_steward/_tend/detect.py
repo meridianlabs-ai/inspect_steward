@@ -14,6 +14,8 @@ Six signatures, each read at the cheapest tier that can answer it:
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 
 **A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it. What an abandoned log cannot take is a mark: Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for its samples, and one ruled before the worker died is handed back for a fresh decision (`_anomaly.fold.absorb`).
+
+**The census says what it read, and `Sight` says what it did not.** A sample missing from the census is in one of two states that must not be confused: positively not in the results (its log was superseded, was archived, or was read whole without it), or not looked at this turn (its log is unfinished, is not known to belong to the run, or would not read). Whatever counts a ruled sample as dealt with has to tell the two apart, so detection returns the second set with its reasons (`Detection.sight`) and never leaves a reader to infer it from an instance being absent.
 """
 
 from collections.abc import Set
@@ -34,6 +36,7 @@ from .._evalset.classify import (
     zero_class,
 )
 from .._evalset.instances import (
+    SCAN_SHAPED,
     ClassedCache,
     Instance,
     InstanceBatch,
@@ -49,6 +52,7 @@ from .._evalset.observe import (
 )
 from .._scan.findings import log_key
 from .._schedule.reconcile import InFlight
+from .._util.jsonl import unix_time
 from .._worker import TAIL_BYTES
 from .._worker import tail as read_tail
 from .._worker.live import LiveFleet
@@ -59,30 +63,76 @@ UNIFORM_ZERO_MIN = 10
 
 
 @dataclass(frozen=True)
+class Sight:
+    """What one turn did not look at: the samples its census is silent about without having read them.
+
+    The other half of the census. An instance in a batch says where a sample is. A sample in no batch is either positively not in the run's results, or in a log this turn did not read whole, and `hidden` says which. A reader that treats every missing sample as gone reports a ruled sample as dealt with whenever its log happens not to be read: an unfinished log, a dynamic task's log whose tie to the run is undetermined, a log whose summaries would not read, or scan results that would not read.
+    """
+
+    unseen: dict[str, str] = field(default_factory=dict[str, str])
+    """Per eval id, why the samples of that log are not all in the census although the log may hold results: one entry for the current log of each task that is not an orphan, where that log was not read whole this turn. Worded to follow a count of samples (`in a log that has not finished (NAME)`)."""
+
+    evals: frozenset[str] = frozenset()
+    """The eval id of every log in the directory whose header read."""
+
+    blind: tuple[str, ...] = ()
+    """The files in the directory whose header would not read, by name. Any of them may be the log of an eval id that `evals` does not hold."""
+
+    scans_unread: bool = False
+    """Whether this run's scan results would not read this turn, which leaves every scan finding out of the census."""
+
+    def hidden(self, kind: str, eval_id: str) -> str | None:
+        """Why this turn cannot say whether a sample the census does not hold is in the run's results, or `None` where it can say the sample is not.
+
+        `None` is a positive answer, reached three ways: the log is in the directory and is not its task's current log or its task is an orphan, the log was read whole and the sample is not in it, or every file in the directory read and none is the sample's log.
+
+        Args:
+            kind: The kind of the class the sample was absorbed under, which says whether its instance comes from a log read or from a scan row.
+            eval_id: The eval id of the sample's log (`_evalset.instances.ref_eval`).
+
+        Returns:
+            The reason, worded to follow a count of samples, or `None`.
+        """
+        if kind in SCAN_SHAPED and self.scans_unread:
+            return "found by a scan whose results would not read"
+        if (why := self.unseen.get(eval_id)) is not None:
+            return why
+        if self.blind and eval_id not in self.evals:
+            return (
+                f"in no log that could be read, while {', '.join(self.blind)} "
+                f"cannot be read"
+            )
+        return None
+
+
+@dataclass(frozen=True)
 class Detection:
     """The census: every instance of every class observed this turn."""
 
-    batches: list[InstanceBatch] = field(default_factory=list[InstanceBatch])
+    batches: list[InstanceBatch]
     """One batch per class, sorted by class key."""
 
-    unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
+    unreadable: list[UnreadableLog]
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
-    abandoned: frozenset[str] = frozenset()
+    abandoned: frozenset[str]
     """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
 
-    @property
-    def stranded(self) -> dict[str, tuple[str, ...]]:
-        """Per class, the tasks whose abandoned log holds samples of it, in census order.
+    sight: Sight
+    """What this census did not look at (`Sight`)."""
 
-        What refuses an `exclude` or a `zero` for the class: neither can be written into an abandoned log.
+    @property
+    def stranded(self) -> dict[str, dict[str, str]]:
+        """Per class, the samples in an abandoned log: each one's ref, to the task whose log it is.
+
+        By ref and not by class, because what refuses an `exclude` or a `zero` is a sample the ruling would cover being in a log nothing can be written into (`_anomaly.fold.unwritable_tasks`). A class key outlives its windows, and a sample that an earlier window of the class already settled must not refuse a mark for a later window that does not hold it.
         """
-        tasks: dict[str, dict[str, None]] = {}
+        refs: dict[str, dict[str, str]] = {}
         for batch in self.batches:
             for instance in batch.instances:
                 if instance.location in self.abandoned:
-                    tasks.setdefault(batch.class_key, {})[instance.task] = None
-        return {class_key: tuple(listed) for class_key, listed in tasks.items()}
+                    refs.setdefault(batch.class_key, {})[instance.ref] = instance.task
+        return refs
 
 
 def detect(
@@ -94,6 +144,7 @@ def detect(
     workers_dir: Path,
     cache: ClassedCache,
     findings: list[Instance] | None = None,
+    findings_unread: bool = False,
     memory_before: MemoryPoint | None = None,
 ) -> Detection:
     """Compose the turn's anomaly census.
@@ -106,13 +157,14 @@ def detect(
         workers_dir: `.steward/workers/`, where a departed worker's output tail lives.
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back on execute.
         findings: Flagged samples read off the folded scan rows (`_scan.findings.scan_findings`), or `None` for a run that scans nothing. Composed by the caller because the read needs the scan directory, which is the manifest's to name and not this module's to resolve.
+        findings_unread: Whether some of this run's scan results would not read, so that `findings` is not every flagged sample. Never true for a run that scans nothing.
         memory_before: The host's memory as the previous tend recorded it, or `None` where none did. A worker that died without a traceback is classed the same either way; the reading rides in the evidence, because an OOM kill is the one death that leaves nothing else behind, and the number that explains it was visible a turn earlier.
 
     Returns:
         One batch per class, and what could not be read.
     """
     tracked = _tracked(observed, logs)
-    abandoned = _abandoned(observed, logs, inflight)
+    abandoned = _abandoned(observed, inflight, fleet)
     classed = classed_instances(
         tracked,
         errored_running=_errored_running(tracked, fleet),
@@ -150,31 +202,99 @@ def detect(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
         abandoned=abandoned,
+        sight=_sight(observed, logs, classed.whole, scans_unread=findings_unread),
     )
 
 
 def _abandoned(
-    observed: ObservedTasks, logs: ObservedLogs, inflight: InFlight
+    observed: ObservedTasks, inflight: InFlight, fleet: LiveFleet
 ) -> frozenset[str]:
     """Locations of the dynamic tasks' logs that their eval left unfinished.
 
-    A dynamic task's log is written by the `eval()` call its creator runs in, and both logs carry that call's `run_id`. A running worker is in the call that wrote the newest log of each task it runs. So a dynamic task's `started` log whose `run_id` is not one of those has nothing writing it: its worker died, and whatever resumed the creator is in a later call, which adds a dynamic task with a new identifier and a log of its own.
+    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone, and it stays abandoned whatever is spawned afterwards: a respawned worker is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
 
-    A worker that has only just been respawned has not written its log yet, so the newest log of its task is still the dead call's, and that call's dynamic logs wait one more tend. While any log in the directory cannot be read, none is abandoned: the unreadable log may be the newest one of a running task.
+    Judged per log, from that log's own creator logs, so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`RunMatch.MATCHED`): one kept because its creator's log may be the unreadable one has no creator log to judge it by, and its samples are not in the census either way (`_tracked`).
     """
-    if logs.unreadable:
-        return frozenset()
-    writing = {
-        attempts[0].run_id
-        for identifier in inflight.running_identifiers
-        if (attempts := logs.attempts.get(identifier))
-    }
     return frozenset(
         attempt.location
         for task in observed.tasks
-        if task.state is TaskState.DYNAMIC
-        for attempt in logs.attempts[task.identifier]
-        if attempt.status == "started" and attempt.run_id not in writing
+        if task.state is TaskState.DYNAMIC and task.run_match is RunMatch.MATCHED
+        for attempt in task.attempts
+        if attempt.status == "started"
+        and not _being_written(attempt, task.creator_logs, inflight, fleet)
+    )
+
+
+def _being_written(
+    attempt: LogAttempt,
+    creators: tuple[LogAttempt, ...],
+    inflight: InFlight,
+    fleet: LiveFleet,
+) -> bool:
+    """Whether there is evidence that the process that writes a dynamic task's log is alive.
+
+    Either of two facts is evidence. A live worker reported a row for the task this turn: a row is matched to a task by the log it names (`_worker.live`), and no worker is ever given a dynamic task, so the row can only be the task's own. Or a running worker can be the process that made the log's `eval()` call: it was given the task of one of the log's creator logs from that call, and that creator log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own.
+
+    A worker whose spawn instant is not known (`RunningWorker.started` empty: the in-flight record was lost) counts as able to have written any log of its tasks, so a log is held back from being abandoned for as long as that worker runs and no longer.
+    """
+    live = fleet.tasks.get(attempt.identifier)
+    if live is not None and live.unavailable is None:
+        return True
+    return any(
+        creator.identifier in worker.identifiers
+        and not _created_before(creator, worker.started)
+        for creator in creators
+        if creator.run_id == attempt.run_id
+        for worker in inflight.running
+    )
+
+
+def _created_before(attempt: LogAttempt, spawned: str) -> bool:
+    """Whether a log was created before a spawn began, which is `False` where either instant cannot be read.
+
+    Compared to the second: a log's `created` is written to the second and the in-flight record's instant to the millisecond, so a log created in the second its worker was spawned in must not read as older than the worker.
+    """
+    created, began = unix_time(attempt.created), unix_time(spawned)
+    return created is not None and began is not None and created < int(began)
+
+
+def _sight(
+    observed: ObservedTasks, logs: ObservedLogs, whole: Set[str], *, scans_unread: bool
+) -> Sight:
+    """What this turn's sample-level census did not look at, and why.
+
+    One entry per task that is not an orphan, for its current log, where that log's samples were not read whole. The current log is the only one whose samples are results, and an orphan's log is leaving the run, so a sample in any other log is positively not in the results and has no entry.
+
+    Args:
+        observed: The manifest read against the directory, which says what each task is and which of its logs is current.
+        logs: The directory, whose unreadable files may each be a log no header here names.
+        whole: Locations of the logs whose every sample was classified (`ClassedLogs.whole`).
+        scans_unread: Whether some of this run's scan results would not read.
+    """
+    unseen: dict[str, str] = {}
+    for task in observed.tasks:
+        current = task.current
+        if current is None or task.state is TaskState.ORPHANED:
+            continue
+        name = log_key(current.location)
+        if task.state is TaskState.DYNAMIC and task.run_match is not RunMatch.MATCHED:
+            unseen[current.eval_id] = (
+                f"in a log that is not known to belong to the run while a log in "
+                f"the directory cannot be read ({name})"
+            )
+        elif current.location not in whole:
+            unseen[current.eval_id] = (
+                f"in a log that has not finished ({name})"
+                if current.status == "started"
+                else f"in a log whose samples would not read ({name})"
+            )
+    return Sight(
+        unseen=unseen,
+        evals=frozenset(
+            attempt.eval_id for task in observed.tasks for attempt in task.attempts
+        ),
+        blind=tuple(log_key(entry.location) for entry in logs.unreadable),
+        scans_unread=scans_unread,
     )
 
 
@@ -424,6 +544,7 @@ __all__ = [
     "TAIL_BYTES",
     "UNIFORM_ZERO_MIN",
     "Detection",
+    "Sight",
     "detect",
     "scan_attempts",
     "task_health",

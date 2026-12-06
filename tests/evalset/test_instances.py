@@ -66,7 +66,10 @@ def test_errored_and_operator_limited_samples_become_instances(
     )
 
     classed = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     keys = {instance.class_key for instance in classed.instances}
@@ -90,7 +93,10 @@ def test_a_cancellation_repr_is_teardown_not_an_instance(tmp_path: Path) -> None
     )
 
     classed = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     assert [i.sample_id for i in classed.instances] == ["s2"]
@@ -103,11 +109,17 @@ def test_a_settled_log_is_read_once_and_served_from_cache_after(
     cache = ClassedCache()
 
     first = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=cache
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=cache,
+        abandoned=frozenset(),
     )
     hits_after_first = cache.hits
     second = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=cache
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=cache,
+        abandoned=frozenset(),
     )
 
     assert hits_after_first == 0
@@ -121,7 +133,10 @@ def test_a_healthy_running_log_costs_no_reads(tmp_path: Path) -> None:
     cache = ClassedCache()
 
     classed = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=cache
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=cache,
+        abandoned=frozenset(),
     )
 
     # the worker's live read said nothing errored, so the log was not opened
@@ -153,9 +168,15 @@ def test_a_running_log_with_errors_is_read_and_memoized(tmp_path: Path) -> None:
     cache = ClassedCache()
     logs = observe_logs(tmp_path)
 
-    first = classed_instances(logs, errored_running=locations(logs), cache=cache)
-    again = classed_instances(logs, errored_running=locations(logs), cache=cache)
-    ungated = classed_instances(logs, errored_running=set(), cache=cache)
+    first = classed_instances(
+        logs, errored_running=locations(logs), cache=cache, abandoned=frozenset()
+    )
+    again = classed_instances(
+        logs, errored_running=locations(logs), cache=cache, abandoned=frozenset()
+    )
+    ungated = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=frozenset()
+    )
 
     assert [i.class_key for i in first.instances] == [TIMEOUT_KEY]
     # the classed sample is memoized, and the memo outlives a turn whose live
@@ -176,7 +197,9 @@ def test_the_settled_read_supersedes_the_running_memo(tmp_path: Path) -> None:
     stale = Instance(class_key=TIMEOUT_KEY, ref="stale", eval_id=attempt.eval_id)
     cache.running[attempt.eval_id] = {"s1:1:uuid-s1-1": stale}
 
-    settled = classed_instances(logs, errored_running=set(), cache=cache)
+    settled = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=frozenset()
+    )
 
     assert sorted(i.sample_id for i in settled.instances) == ["s1", "s2"]
     assert all(i.ref != "stale" for i in settled.instances)
@@ -196,7 +219,10 @@ def test_unreadable_summaries_on_a_settled_log_are_reported(tmp_path: Path) -> N
     )
 
     classed = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     # a log with no errored samples yields no instances either way; the claim
@@ -227,7 +253,10 @@ def test_uniform_zero_confirms_and_mixed_scores_do_not(tmp_path: Path) -> None:
     write_log(tmp_path, unscored, samples=[SynthSample(id="s1")])
 
     classed = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     by_task = {location: flag for location, flag in classed.zero.items()}
@@ -251,7 +280,9 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     log_dir = tmp_path / "logs"
     write_log(log_dir, TASK, completed=2, samples=[errored("s1")])
     cache = ClassedCache()
-    classed_instances(observe_logs(log_dir), errored_running=set(), cache=cache)
+    classed_instances(
+        observe_logs(log_dir), errored_running=set(), cache=cache, abandoned=frozenset()
+    )
     path = tmp_path / "classed.json"
 
     write_classed_cache(path, cache)
@@ -274,7 +305,7 @@ def test_keep_prunes_to_what_is_still_listed(tmp_path: Path) -> None:
     write_log(tmp_path, other, samples=[SynthSample(id="s1", score=1.0)])
     cache = ClassedCache()
     logs = observe_logs(tmp_path)
-    classed_instances(logs, errored_running=set(), cache=cache)
+    classed_instances(logs, errored_running=set(), cache=cache, abandoned=frozenset())
     assert len(cache.logs) == 2
     kept = locations(logs, holding="other")
 
@@ -287,11 +318,17 @@ def test_keep_prunes_to_what_is_still_listed(tmp_path: Path) -> None:
 def test_losing_the_cache_costs_one_slow_turn_and_no_answers(tmp_path: Path) -> None:
     write_log(tmp_path, TASK, completed=2, samples=[errored("s1")])
     cached = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     fresh = classed_instances(
-        observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
     )
 
     assert [i.ref for i in fresh.instances] == [i.ref for i in cached.instances]

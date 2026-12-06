@@ -162,11 +162,18 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                 ),
             )
         )
-    if unwritten := sum(result.dispositions.pending.values()):
+    marks = result.dispositions.marks.values()
+    if unwritten := sum(counts.owed for counts in marks):
         # **a mark is a decision whose effect has not landed.** The journal
         # says excluded; the log still scores the sample; the headline is
         # over the wrong population until the runner writes it. Signing now
-        # would sign numbers the ruling itself says are not the numbers
+        # would sign numbers the ruling itself says are not the numbers.
+        # Counted from the journal's record of what was written, so a ruled
+        # sample this turn could not look at is owed here and not passed over
+        hidden: dict[str, int] = {}
+        for counts in marks:
+            for why, count in counts.hidden.items():
+                hidden[why] = hidden.get(why, 0) + count
         blockers.append(
             Blocker(
                 kind=UNWRITTEN,
@@ -174,11 +181,24 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                     f"{unwritten} ruled sample{'s' if unwritten != 1 else ''} "
                     f"{'are' if unwritten != 1 else 'is'} not yet written into "
                     f"the logs"
+                    + (
+                        ": " + ", ".join(f"{n} {why}" for why, n in hidden.items())
+                        if hidden
+                        else ""
+                    )
                 ),
                 remedy=(
                     "tend again — an exclusion is written within a turn, a zero "
                     "when its side run lands; one that keeps failing is an "
                     "`action_failed` item"
+                    + (
+                        ". A sample in a log this turn did not read is written "
+                        "once that log finishes and reads; where a file that "
+                        "cannot be read is the reason, repair it or move it out "
+                        "of the log directory"
+                        if hidden
+                        else ""
+                    )
                 ),
             )
         )

@@ -7,7 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from inspect_steward._anomaly.fold import TaskHealth
+from inspect_steward._anomaly.fold import (
+    TaskHealth,
+    absorb,
+    as_events,
+    read_anomalies,
+)
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
@@ -16,6 +21,7 @@ from inspect_steward._schedule.reconcile import (
     DepartedWorker,
     InFlight,
     RunningWorker,
+    SpawnTask,
 )
 from inspect_steward._tend.coverage import coverage
 from inspect_steward._tend.detect import (
@@ -26,7 +32,15 @@ from inspect_steward._tend.detect import (
     task_health,
 )
 from inspect_steward._tend.memory import MemoryPoint
-from inspect_steward._worker.live import LiveFleet
+from inspect_steward._tend.rulings import policy_rulings
+from inspect_steward._worker import (
+    ScannedWorker,
+    record_intent,
+    record_launched,
+    resolve_inflight,
+)
+from inspect_steward._worker.live import LiveFleet, LiveTask
+from inspect_steward._workspace.journal import JournalEvent
 
 from .._logs import (
     SynthSample,
@@ -69,13 +83,14 @@ def run(
     workers_dir: Path | None = None,
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
+    fleet: LiveFleet | None = None,
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
     return detect(
         observe_tasks(synth_manifest(tasks), logs),
         logs,
         inflight or InFlight(),
-        LiveFleet(),
+        fleet or LiveFleet(),
         workers_dir=workers_dir or (log_dir / "workers"),
         cache=ClassedCache(),
         findings=findings,
@@ -747,7 +762,10 @@ class TestAbandoned:
             + [SynthSample(n, score=1.0) for n in range(6, 9)],
         )
 
-    def worker(self) -> InFlight:
+    BEFORE, BETWEEN = "2026-08-23T18:59:58.250Z", "2026-08-23T20:00:00.000Z"
+    """Spawn instants as the in-flight record writes them: before the first call's logs were created, and after."""
+
+    def worker(self, started: str) -> InFlight:
         return InFlight(
             running=[
                 RunningWorker(
@@ -755,6 +773,7 @@ class TestAbandoned:
                     identifiers=(self.CREATOR.identifier,),
                     pid=4242,
                     host="here",
+                    started=started,
                 )
             ]
         )
@@ -775,42 +794,152 @@ class TestAbandoned:
 
         assert self.errors(detection) == [(self.KEY, 5)]
         assert detection.abandoned == {dead.as_uri()}
-        assert detection.stranded == {self.KEY: (self.FED.identifier,)}
+        (batch,) = [batch for batch in detection.batches if batch.kind == "error"]
+        assert detection.stranded == {
+            self.KEY: {
+                instance.ref: self.FED.identifier for instance in batch.instances
+            }
+        }
 
-    def test_a_log_its_worker_is_still_writing_is_not_abandoned(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("started", "resumed", "unreadable", "reporting", "abandoned"),
+        [
+            # nothing is running the creator
+            pytest.param(None, False, False, False, True, id="no worker"),
+            # the worker that was spawned before the logs were created wrote them
+            pytest.param(BEFORE, False, False, False, False, id="its own worker"),
+            # a worker the record lost has no spawn instant to compare
+            pytest.param("", False, False, False, False, id="spawn instant unknown"),
+            # a worker spawned after the log was created is a respawn, and it
+            # did not write its predecessor's logs, whether or not it has
+            # created its own yet
+            pytest.param(
+                BETWEEN, False, False, False, True, id="respawned, no log yet"
+            ),
+            pytest.param(BETWEEN, True, False, False, True, id="respawned, new log"),
+            # an unrelated file that will not read changes neither answer
+            pytest.param(None, False, True, False, True, id="unreadable, no worker"),
+            pytest.param(
+                BEFORE, False, True, False, False, id="unreadable, own worker"
+            ),
+            # a worker reporting the dynamic task itself is writing its log
+            pytest.param(None, False, False, True, False, id="live row"),
+        ],
+    )
+    def test_a_log_is_abandoned_unless_something_shows_its_writer_alive(
+        self,
+        tmp_path: Path,
+        started: str | None,
+        resumed: bool,
+        unreadable: bool,
+        reporting: bool,
+        abandoned: bool,
     ) -> None:
-        """The worker is in the `eval()` call that wrote both logs, and it reports no errors, so the log is left unread as any running log is."""
-        self.killed(tmp_path)
-
-        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
-
-        assert detection.abandoned == frozenset()
-        assert self.errors(detection) == []
-
-    def test_a_resumed_creator_does_not_revive_the_dead_log(
-        self, tmp_path: Path
-    ) -> None:
-        """The worker that resumed the creator is in a later `eval()` call: its newest log has another `run_id`, and nothing is writing the first call's dynamic log."""
+        """What keeps an unfinished dynamic log from being abandoned is evidence about that log: a worker that can have written its creator's log, or a live row for the task. A log left unread is read as a running log is, so its errors are not classed."""
         dead = self.killed(tmp_path)
-        write_log(
+        if resumed:
+            write_log(
+                tmp_path,
+                self.CREATOR,
+                status="started",
+                run_id="run-2",
+                created=self.LATER,
+            )
+        if unreadable:
+            (tmp_path / "2026-08-23T22-00-00+00-00_other_broken.eval").write_bytes(
+                b"no"
+            )
+
+        detection = run(
             tmp_path,
-            self.CREATOR,
-            status="started",
-            run_id="run-2",
-            created=self.LATER,
+            [self.CREATOR],
+            inflight=self.worker(started) if started is not None else None,
+            fleet=LiveFleet(
+                tasks={
+                    self.FED.identifier: LiveTask(
+                        pid=4242, identifier=self.FED.identifier
+                    )
+                }
+            )
+            if reporting
+            else None,
         )
 
-        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
+        assert detection.abandoned == ({dead.as_uri()} if abandoned else frozenset())
+        assert self.errors(detection) == ([(self.KEY, 5)] if abandoned else [])
 
-        assert detection.abandoned == {dead.as_uri()}
-        assert self.errors(detection) == [(self.KEY, 5)]
+    def respawned(self, root: Path, identifiers: tuple[str, ...]) -> InFlight:
+        """A worker spawned now for these tasks, as the in-flight record and the process scan report it. The record stamps the spawn with the clock, which is after every log `killed` leaves."""
+        record, workers = root / "inflight.jsonl", root / "workers"
+        selection = workers / "w2.json"
+        record_intent(
+            record,
+            worker="w2",
+            tasks=[
+                SpawnTask(
+                    identifier=identifier,
+                    key=identifier,
+                    resume=None,
+                    attempt=2,
+                    reason=None,
+                )
+                for identifier in identifiers
+            ],
+            selection=selection,
+            argv=["python", "-c", "pass"],
+            cwd=str(root),
+            log_dir=str(root / "logs"),
+        )
+        record_launched(record, worker="w2", pid=4243)
+        return resolve_inflight(
+            record,
+            workers,
+            scan=lambda _: [ScannedWorker(pid=4243, selection=selection)],
+        )
 
-    def test_no_log_is_abandoned_while_one_cannot_be_read(self, tmp_path: Path) -> None:
-        """The unreadable file may be the newest log of a running task, which is what says which call its worker is in."""
-        self.killed(tmp_path)
-        (tmp_path / "2026-08-23T22-00-00+00-00_search_broken.eval").write_bytes(b"no")
+    def test_a_dead_log_stays_abandoned_through_its_creators_respawn(
+        self, tmp_path: Path
+    ) -> None:
+        """A worker respawned for the creator did not write the log its predecessor left, at any point of its life: before it has created a log, while it runs another of its tasks first, and once it has created the creator's new log. So the dead log's errors stay classed, and a standing `exclude` is declined at every tend and never granted in between."""
+        other = SynthTask("other", samples=2)
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        write_log(logs, other, status="started", run_id="run-1", created=self.EARLY)
+        dead = self.killed(logs)
+        future = "2099-01-01T00:00:00+00:00"
+        worker = self.respawned(tmp_path, (other.identifier, self.CREATOR.identifier))
+        events: list[JournalEvent] = []
+        abandoned: list[frozenset[str]] = []
+        granted: list[str] = []
 
-        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
+        def tend(inflight: InFlight | None) -> None:
+            detection = run(logs, [other, self.CREATOR], inflight=inflight)
+            abandoned.append(detection.abandoned)
+            events.extend(
+                as_events(
+                    absorb(
+                        read_anomalies(events),
+                        detection.batches,
+                        {},
+                        abandoned=detection.abandoned,
+                    ),
+                    "2026-08-23T20:00:00Z",
+                )
+            )
+            policy, _ = policy_rulings(
+                read_anomalies(events),
+                {"error:*": "exclude"},
+                stranded=detection.stranded,
+            )
+            events.extend(as_events(policy, "2026-08-23T20:00:01Z"))
+            granted.extend(entry.fields["class"] for entry in policy)
 
-        assert detection.abandoned == frozenset()
+        tend(None)
+        tend(worker)
+        write_log(logs, other, status="started", run_id="run-2", created=future)
+        tend(worker)
+        write_log(logs, self.CREATOR, status="started", run_id="run-2", created=future)
+        tend(worker)
+
+        assert abandoned == [{dead.as_uri()}] * 4
+        assert granted == []

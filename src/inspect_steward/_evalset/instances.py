@@ -130,6 +130,30 @@ def in_results(
     return bool(instance.uuid) and instance.uuid in held
 
 
+def sample_ref(eval_id: str, sample_id: str, epoch: int, uuid: str) -> str:
+    """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`.
+
+    The one place the format is written for a log read, and `ref_eval` and `ref_uuid` below are the one place it is read back. A sample id is free dataset text and may hold a `:`, so only the two ends are ever read: an eval id and a sample uuid are identifiers Inspect generates, and neither holds one.
+    """
+    return f"{eval_id}:{sample_id}:{epoch}:{uuid}"
+
+
+def ref_eval(ref: str) -> str:
+    """The eval id of the log a sample-level instance was read from (`sample_ref`).
+
+    What places a sample the census does not hold this turn: the journal keeps a window's refs, and a log's header carries its eval id, so a ruled sample can be matched to its log without the log's samples being read.
+    """
+    return ref.partition(":")[0]
+
+
+def ref_uuid(ref: str) -> str:
+    """The sample uuid in a sample-level instance's ref (`sample_ref`), or empty for a sample that has none.
+
+    What the journal's record of a written mark names its samples by (`_anomaly.applied.Applied.edited_uuids`), so a ruled sample can be checked against that record without the census.
+    """
+    return ref.rpartition(":")[2]
+
+
 @dataclass(frozen=True)
 class _LogEntry:
     """What one settled log classified to, keyed by what says it changed."""
@@ -200,13 +224,16 @@ class ClassedLogs:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries could not be read — real damage, routed to the existing `unreadable` item path. A *running* log that will not read yet is skipped silently instead: it is being written."""
 
+    whole: set[str] = field(default_factory=set[str])
+    """Locations of the logs whose every sample was classified: each settled log whose summaries read, this turn or on the turn the cache remembers. `instances` holds every instance such a log has, so a sample missing from them is not in the log. A running log is never here, even when its worker's error gate had it read: its instances are a memo that only grows."""
+
 
 def classed_instances(
     logs: ObservedLogs,
     *,
     errored_running: set[str],
     cache: ClassedCache,
-    abandoned: Set[str] = frozenset(),
+    abandoned: Set[str],
 ) -> ClassedLogs:
     """Classify every log's errored and operator-limited samples.
 
@@ -240,6 +267,7 @@ def classed_instances(
                 cache.running.pop(attempt.eval_id, None)
             out.instances.extend(entry.instances)
             out.zero[attempt.location] = entry.zero
+            out.whole.add(attempt.location)
     return out
 
 
@@ -384,7 +412,7 @@ def _instance(
     scores: dict[str, Any] | None = summary.scores
     return Instance(
         class_key=class_key,
-        ref=f"{attempt.eval_id}:{summary.id}:{summary.epoch}:{uuid}",
+        ref=sample_ref(attempt.eval_id, str(summary.id), summary.epoch, uuid),
         task=attempt.identifier,
         location=attempt.location,
         message=message[:MESSAGE_CAP],
@@ -556,6 +584,9 @@ __all__ = [
     "classed_instances",
     "in_results",
     "read_classed_cache",
+    "ref_eval",
+    "ref_uuid",
+    "sample_ref",
     "sample_uuids",
     "write_classed_cache",
 ]
