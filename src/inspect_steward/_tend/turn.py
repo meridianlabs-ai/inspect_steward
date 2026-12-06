@@ -27,8 +27,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from inspect_ai._util.file import local_path
-
 from .._anomaly.applied import read_applied
 from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
 from .._anomaly.model import Anomalies
@@ -39,6 +37,7 @@ from .._evalset.instances import (
     sample_uuids,
     write_classed_cache,
 )
+from .._evalset.logkey import TasksByLog
 from .._evalset.manifest import (
     Manifest,
     ManifestScan,
@@ -1310,6 +1309,7 @@ def _turn(
         now=now,
         absent=inflight.running_identifiers - {task.identifier for task in answered},
         memory=memory,
+        dynamic=_dynamic_running(observed, fleet),
     )
     if history.paused is not None:
         # a paused run makes no changes to itself, and a retune is a change --
@@ -1410,6 +1410,19 @@ def _turn(
     # executing turn, which is what keeps `reconcile` pure and `status` silent
     for warning in decision.warnings:
         steward_log(workspace.log, warning)
+    # a worker's row that names a log this turn did not observe. Said once per
+    # turn it happens rather than raised: a log opened after the directory was
+    # listed lands here for one turn and is not a fault, and a row that keeps
+    # landing here is a worker writing where the observation is not looking --
+    # which the operational log is the place to find
+    for row in fleet.unplaced:
+        if row.log_location:
+            steward_log(
+                workspace.log,
+                f"worker pid {row.pid} reports task {row.task} writing "
+                f"{row.log_location}, which is not a log this turn read from "
+                f"{log_dir}; its live figures were left out",
+            )
 
     acted = _act(workspace, manifest, log_dir, decision.actions, observed)
 
@@ -1587,14 +1600,29 @@ def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
     Only the rows a worker answered for, because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out.
+
+    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The loop steers the setpoints Steward chose, for work the manifest fixed. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes. The test is the task's state and not its absence from the manifest: a task dropped from the definition whose worker is still running keeps its place in the sum until that worker stops.
     """
     rows: list[TaskSignals] = []
     for task in observed.tasks:
+        if task.state is TaskState.DYNAMIC:
+            continue
         live = fleet.tasks.get(task.identifier)
         if live is None or live.unavailable is not None or not live.task_id:
             continue
         rows.append(signals(task.key, live))
     return rows
+
+
+def _dynamic_running(observed: ObservedTasks, fleet: LiveFleet) -> int:
+    """How many dynamic tasks a worker answered for, which the tuning block reports as left out."""
+    return sum(
+        1
+        for task in observed.tasks
+        if task.state is TaskState.DYNAMIC
+        and (live := fleet.tasks.get(task.identifier)) is not None
+        and live.unavailable is None
+    )
 
 
 def _retune(workspace: Workspace, plan: TuningPlan, acted: "_Acted") -> list[Move]:
@@ -2481,14 +2509,16 @@ def _live(
 
     **Only the ones that are running, and only when some are.** The in-flight record already answers *is anything alive* for free, so a finished campaign — the common shape late on — pays nothing at all for the live columns. A worker that has not yet bound its control socket has no entry here either; it is in the window before its `eval_set()` boundary, where there is genuinely nothing to ask.
 
-    The observation comes along because a packed worker reports a row per task and names each one only by the log it is writing. That mapping is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary; without it every row of a packed worker is unnameable, and each of its tasks reads `finished` while it is still running.
+    The observation comes along because a worker reports a row per task, a dynamic task's included, and names each one only by the log it is writing. Which task each observed log belongs to is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary (`TasksByLog`); without it no row of a packed worker can be named, and each of its tasks reads `unmatched` with no live figures while it is still running.
     """
     targets = [
         LiveTarget(identifiers=worker.identifiers, pid=worker.pid, socket=worker.socket)
         for worker in inflight.running
         if worker.socket is not None
     ]
-    return read_fleet(targets, _locations(logs), known=known, stuck_after=stuck_after)
+    return read_fleet(
+        targets, TasksByLog.observed(logs), known=known, stuck_after=stuck_after
+    )
 
 
 def _fold_due(
@@ -2712,20 +2742,6 @@ def _cancel_authority(
     if isinstance(stuck_cancel, list):
         return tuple(stuck_cancel)
     return None
-
-
-def _locations(logs: ObservedLogs) -> dict[str, str]:
-    """Log location to task identifier, for naming a packed worker's rows.
-
-    Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none.
-
-    Keys are log locations as a worker reports them: a bare path for a local log (`local_path`), where the observation holds a `file://` URI.
-    """
-    return {
-        local_path(attempt.location): identifier
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-    }
 
 
 def _definition(workspace: Workspace, manifest: Manifest) -> Path:

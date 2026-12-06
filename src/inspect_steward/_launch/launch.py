@@ -30,6 +30,7 @@ from inspect_ai._util.file import basename, filesystem
 
 from .._evalset.archive import archive_dir, restore_log
 from .._evalset.detect import DefinitionType
+from .._evalset.logkey import TasksByLog
 from .._evalset.manifest import (
     Manifest,
     ManifestError,
@@ -960,7 +961,7 @@ def _stop(
         for worker in running
         if worker.worker in wanted
     ]
-    stopped = stop_workers(targets, locations=_locations(logs))
+    stopped = stop_workers(targets, logs=TasksByLog.observed(logs))
 
     for stop in stopped:
         if not stop.graceful:
@@ -969,18 +970,6 @@ def _stop(
             )
             steward_log(workspace.log, failures[-1])
     return stopped
-
-
-def _locations(logs: ObservedLogs) -> dict[str, str]:
-    """Log location to task identifier, which is how a control-channel row is named.
-
-    A running task's log is created when it starts, so the observation this launch already read names every task the fleet is working on. The pre-boundary window is the exception, and a worker in it has no row to match either.
-    """
-    return {
-        attempt.location: identifier
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-    }
 
 
 def _supervise(
