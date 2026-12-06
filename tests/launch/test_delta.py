@@ -38,6 +38,7 @@ ADDITION_SCALED = SynthTask("addition", args={"scale": 2}, samples=10)
 
 OTHER_MODEL = SynthTask("addition", model="mockllm/other", samples=10)
 
+EARLIEST = "2026-08-23T17:00:00+00:00"
 EARLIER = "2026-08-23T18:00:00+00:00"
 LATER = "2026-08-23T20:00:00+00:00"
 
@@ -270,8 +271,8 @@ def moved(delta: Delta, change: Change) -> dict[str, list[str]]:
         pytest.param(
             [(ADDITION, "run-2"), (ECHO, "run-1"), (FED, "run-1")],
             True,
-            {ECHO.identifier: ["echo"]},
-            id="stays_while_a_log_is_unreadable",
+            {ECHO.identifier: ["echo", "rollouts"]},
+            id="with_its_creator_while_another_log_is_unreadable",
         ),
         pytest.param(
             [
@@ -376,6 +377,121 @@ def test_a_restore_row_names_the_dynamic_task_logs_written_with_its_logs(
     )
 
     assert moved(delta, Change.RESTORE) == expected
+
+
+def test_a_restore_brings_back_every_attempt_a_dynamic_task_s_log_was_written_with(
+    tmp_path: Path,
+) -> None:
+    """A task resumed under a raised limit has an earlier attempt whose samples the later one reused, and the rollouts behind those samples are in the earlier attempt's fed log.
+
+    Only the later attempt answers the limit the run asks for now. The earlier attempt comes back with it all the same, because its fed log stays in the directory only while it is there. An attempt that no fed log was written with has nothing depending on it and stays in the archive.
+    """
+    archive = tmp_path / "logs-archive"
+    first = SynthTask("rollouts", args={"n": 1}, fed=True)
+    second = SynthTask("rollouts", args={"n": 2}, fed=True)
+    write_log(archive, ECHO, run_id="run-0", created=EARLIEST, selection={"limit": 2})
+    write_log(archive, ECHO, run_id="run-1", created=EARLIER, selection={"limit": 3})
+    write_log(archive, first, run_id="run-1", created=EARLIER)
+    write_log(archive, ECHO, run_id="run-2", created=LATER, selection={"limit": 5})
+    write_log(archive, second, run_id="run-2", created=LATER)
+
+    delta = compute_delta(
+        synth_manifest([ADDITION, ECHO], limit=5),
+        synth_manifest([ADDITION], limit=5),
+        logs=empty(),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+
+    (row,) = delta.of(Change.RESTORE)
+    assert sorted(Path(location).name[:13] for location in row.logs) == sorted(
+        [EARLIER[:13], EARLIER[:13], LATER[:13], LATER[:13]]
+    )
+    assert moved(delta, Change.RESTORE) == {
+        ECHO.identifier: ["echo", "echo", "rollouts", "rollouts"]
+    }
+
+
+def test_an_archiving_row_leaves_out_a_dynamic_log_the_same_launch_keeps(
+    tmp_path: Path,
+) -> None:
+    """A fed log is kept through any task of its `eval()` call, and the launch that drops one of them can restore another.
+
+    The rows are about the directory as the launch leaves it. After the restore the next tend finds the fed log written with a manifest task's log and keeps it, so listing it on the archiving row would ask `--accept-archive` about a file that does not move.
+    """
+    logs = tmp_path / "logs"
+    archive = tmp_path / "logs-archive"
+    write_log(logs, ADDITION, run_id="run-0")
+    write_log(logs, ECHO, run_id="run-1")
+    write_log(logs, FED, run_id="run-1")
+    write_log(archive, OTHER_MODEL, run_id="run-1")
+
+    delta = compute_delta(
+        synth_manifest([ADDITION, OTHER_MODEL]),
+        synth_manifest([ADDITION, ECHO]),
+        logs=observe_logs(str(logs)),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+
+    assert moved(delta, Change.REMOVED) == {ECHO.identifier: ["echo"]}
+    assert moved(delta, Change.RESTORE) == {OTHER_MODEL.identifier: ["addition"]}
+    assert delta.rejoining == ()
+
+
+@pytest.mark.parametrize(
+    ("in_logs", "unreadable", "rejoins"),
+    [
+        pytest.param([(ECHO, "run-1")], False, True, id="its_creator_s_log_is_there"),
+        pytest.param([(ECHO, "run-1")], True, True, id="and_another_log_is_unreadable"),
+        pytest.param([(ECHO, "run-2")], False, False, id="no_log_of_its_eval_call"),
+        pytest.param(
+            [(ECHO, "run-2")], True, False, id="its_creator_may_be_the_unreadable_log"
+        ),
+        pytest.param(
+            [(OTHER_MODEL, "run-1")], False, False, id="its_creator_is_an_orphan"
+        ),
+        pytest.param(
+            [(ECHO, "run-1"), (FED, "run-1")],
+            False,
+            False,
+            id="a_copy_of_it_is_already_there",
+        ),
+    ],
+)
+def test_an_archived_dynamic_log_rejoins_a_manifest_task_s_log_it_was_written_with(
+    tmp_path: Path,
+    in_logs: list[tuple[SynthTask, str]],
+    unreadable: bool,
+    rejoins: bool,
+) -> None:
+    """A fed log belongs in the directory while a manifest task's log of its `eval()` call is there, so one that is in the archive without it comes back.
+
+    No task is restored here, so the log is on no row. It is listed apart, and a launch that only does this is not one with nothing to change.
+    """
+    logs = tmp_path / "logs"
+    archive = tmp_path / "logs-archive"
+    for task, run_id in in_logs:
+        write_log(logs, task, run_id=run_id)
+    if unreadable:
+        write_unreadable(logs)
+    fed = write_log(archive, FED, run_id="run-1")
+    manifest = synth_manifest([ECHO])
+
+    delta = compute_delta(
+        manifest,
+        manifest,
+        logs=observe_logs(str(logs)),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+
+    assert [Path(location).name for location in delta.rejoining] == (
+        [fed.name] if rejoins else []
+    )
+    assert delta.of(Change.RESTORE) == []
+    assert delta.additive is True
+    assert delta.empty is not rejoins
 
 
 def test_an_extend_says_what_the_epochs_became(tmp_path: Path) -> None:

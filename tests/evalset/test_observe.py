@@ -252,26 +252,50 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
 
 
 @pytest.mark.parametrize(
-    ("creator_run", "match"),
+    ("creator", "creator_run", "state", "match"),
     [
-        pytest.param("run-1", RunMatch.MATCHED, id="creator_s_log_was_read"),
-        pytest.param("run-2", RunMatch.UNDETERMINED, id="creator_s_log_not_found"),
+        pytest.param(
+            TASK,
+            "run-1",
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+            id="creator_s_log_was_read",
+        ),
+        pytest.param(
+            TASK,
+            "run-2",
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+            id="creator_s_log_not_found",
+        ),
+        pytest.param(
+            SynthTask("removed"),
+            "run-1",
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+            id="creator_s_log_was_read_and_is_an_orphan",
+        ),
     ],
 )
-def test_a_fed_task_s_log_is_not_an_orphan_while_a_log_cannot_be_read(
-    tmp_path: Path, creator_run: str, match: RunMatch
+def test_a_log_that_cannot_be_read_holds_a_fed_log_only_where_its_creator_s_log_was_not_found(
+    tmp_path: Path,
+    creator: SynthTask,
+    creator_run: str,
+    state: TaskState,
+    match: RunMatch,
 ) -> None:
-    """The log that cannot be read may be the creator's, and an orphan is archived. So the fed log is kept, and it is marked as not known to belong to the run unless its creator's log was read."""
+    """The log that cannot be read may be the creator's, and an orphan is archived. So a fed log with no creator log is kept, and it is marked as not known to belong to the run.
+
+    Where the creator's log was read, it decides. A creator that was dropped from the definition is an orphan, and its fed log is an orphan with it, so the two leave in the same tend. Kept, the fed log would stay in the directory without its creator's log for as long as the unreadable file did.
+    """
     write_unreadable(tmp_path)
-    write_log(tmp_path, TASK, run_id=creator_run)
+    write_log(tmp_path, creator, run_id=creator_run)
     write_log(tmp_path, FED, run_id="run-1")
 
     observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+    fed = next(task for task in observed.tasks if task.identifier == FED.identifier)
 
-    assert [(task.state, task.run_match) for task in observed.tasks] == [
-        (TaskState.COMPLETE, None),
-        (TaskState.DYNAMIC, match),
-    ]
+    assert (fed.state, fed.run_match) == (state, match)
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(
