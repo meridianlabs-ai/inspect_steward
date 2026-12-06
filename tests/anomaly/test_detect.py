@@ -683,7 +683,7 @@ class TestDynamic:
         write_log(tmp_path, self.FED, run_id="run-1")
 
         observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
-        covered = coverage(observed, {}, by_scanner={}, reused={}, scanning=True)
+        covered = coverage(observed, {}, unplaced={}, reused={}, scanning=True)
 
         assert list(covered.by_task) == [self.CREATOR.identifier]
         assert covered.landed == self.CREATOR.required_samples
@@ -700,14 +700,14 @@ class TestDynamic:
 
         covered = coverage(
             observed,
-            {task.identifier: {"u1", "replaced"}},
-            by_scanner={
+            {
                 "thorough": {
                     task.identifier: {*current, "replaced"},
                     self.FED.identifier: {"r1", "r2"},
                 },
                 "sparse": {task.identifier: {"u1", "replaced"}},
             },
+            unplaced={"thorough": set(), "sparse": set()},
             reused={task.identifier: current},
             scanning=True,
         )

@@ -220,7 +220,8 @@ def _signoff(
     # `curate`'s: a move that did not happen leaves a tidy-up undone, while a
     # fold that did not happen leaves rows uncompacted — so what the census
     # reported, what the gate judged, and what the signature is about to say
-    # was flagged are all over a scan this run has not finished reading. It is
+    # was flagged are all over a scan this run has not finished reading. The
+    # same goes for folded rows that will not read back to be counted. It is
     # ahead of the `SIGNOFF` event, so nothing is unmade by stopping here
     unfinalized, covered = _finalize_scan(workspace, result)
     if unfinalized:
@@ -848,14 +849,16 @@ def _finalize_scan(
 
     **The *incompleteness* the finalize reports is deliberately not read here**, and the reason is that its two halves already have better homes than a second predicate over a summary file. A scanner that **errored** is a `scanerror:` window, refused by `OPEN_WINDOW` until it is ruled — read off the compacted rows both this verb and the tend share, so the gate and the census cannot come to disagree. A transcript nothing **reached** is a coverage shortfall (`_tend.coverage`), reported on the table and in the note under it and deliberately **not** refused: what would close it is scout's resume over the scan directory, which Steward has no verb for, so a blocker over a scanner added at a re-launch would wedge the run permanently — the same trap the acknowledgeable `scan_incomplete` item was retired for. The operator signing is told the number and decides.
 
-    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: over the samples in the current log of each counted task, against the observation read before curation, which still says which task each scanned log was an attempt of. A scanner whose rows will not read back counts as having reviewed nothing, and the turn after the signature refuses over the unreadable file (`_revealed`).
+    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names. One scanner's file that will not read back counts as that scanner having reviewed nothing, and the turn after the signature refuses over the unreadable file (`_revealed`).
+
+    **A scan directory that will not read back at all is a refusal too, for the finalize's reason.** The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing, and a signature recorded without it would say nothing about how much of the run was reviewed. Curation and the finalize have already happened and neither is undone; both are idempotent, and the count does not depend on the logs curation moved, so running the signoff again gives the answer this one could not.
 
     Args:
         workspace: The workspace, whose journal carries the episode's edges.
         result: The turn the signature is being taken over.
 
     Returns:
-        The blocker where the finalize failed, and the coverage where it worked. Neither where this run does not scan.
+        The blocker where the finalize failed or its rows would not read back, and the coverage where both worked. Neither where this run does not scan.
     """
     material = result.scan
     if not scanned(result) or material is None:
@@ -884,9 +887,28 @@ def _finalize_scan(
         ), None
     if result.fold_failing is not None:
         _journal(workspace, SCAN_FOLD_RESTORED, target=scan_dir)
-    return None, scan_coverage(
-        result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
-    )
+    try:
+        covered = scan_coverage(
+            result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
+        )
+    except Exception as ex:
+        # the whole directory rather than one scanner's file, which
+        # `scan_findings` reports without raising: a store that will not
+        # answer, on whatever exception hierarchy its backend raises
+        return Blocker(
+            kind=UNFINALIZED,
+            summary=(
+                f"the scan results were folded and could not be read back "
+                f"({type(ex).__name__}: {ex}), so how much of this run the "
+                f"scanners reviewed is not known and nothing has been signed"
+            ),
+            remedy=(
+                "run it again — nothing that was done has to be undone, and a "
+                "read that keeps failing is a defect to look at rather than a "
+                "state to sign over"
+            ),
+        ), None
+    return None, covered
 
 
 def _uncovered_exception(covered: Coverage | None) -> str | None:

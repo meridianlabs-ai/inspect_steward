@@ -17,6 +17,7 @@ from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._scanner.result import Error, ResultReport
 from inspect_scout._transcript.types import TranscriptInfo
 from inspect_steward._cli.main import steward
+from inspect_steward._evalset.archive import archive_log
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.manifest import ManifestScan, write_manifest
 from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
@@ -722,6 +723,81 @@ class TestCoverage:
         # including the file somebody quotes into a write-up
         assert "could not establish how many of 4 transcripts" in (
             workspace.analysis.read_text(encoding="utf-8")
+        )
+
+    @pytest.mark.parametrize(
+        ("rerun_scanned", "scanned"),
+        [
+            pytest.param(True, 4, id="every_sample_in_the_results_was_scanned"),
+            # two of the rows under the archived log are about samples the
+            # retry replaced, and nothing has read the two that replaced them
+            pytest.param(False, 2, id="the_rerun_samples_were_not"),
+        ],
+    )
+    def test_a_reused_sample_still_counts_once_the_log_it_was_scanned_under_is_archived(
+        self, tmp_path: Path, rerun_scanned: bool, scanned: int
+    ) -> None:
+        # signoff archives a superseded attempt, so the rows of the samples a
+        # retry reused from it name a log that is no longer in the directory.
+        # They are counted by the uuids the current log holds all the same
+        workspace = scanning(tmp_path, land=False)
+        first = self.whole()
+        old = self.landed(workspace, first, created=self.FIRST, status="error")
+        rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
+        new = self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
+        self.scanned(workspace, old, first)
+        if rerun_scanned:
+            self.scanned(workspace, new, rerun)
+        archive_log(str(old), str(workspace.logs))
+
+        result = turn(workspace)
+
+        assert result.coverage.by_task[TASK.identifier] == TaskCoverage(
+            scanned=scanned, landed=4
+        )
+        assert result.coverage.scanners == {SCANNER: scanned}
+
+    @pytest.mark.parametrize(
+        ("own_rows", "departed_row", "reads"),
+        [
+            # the ordinary run: every row names the task's current log
+            pytest.param(3, False, 0, id="no_row_names_a_departed_log"),
+            # the scanner already answered for every sample under the current
+            # log, so a row under a departed log cannot add to it
+            pytest.param(4, True, 0, id="the_task_is_covered_without_it"),
+            pytest.param(3, True, 1, id="the_task_falls_short_without_it"),
+        ],
+    )
+    def test_a_log_s_uuids_are_read_only_where_a_row_under_another_log_could_count(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        own_rows: int,
+        departed_row: bool,
+        reads: int,
+    ) -> None:
+        from inspect_steward._evalset.instances import sample_uuids
+
+        workspace = scanning(tmp_path, land=False)
+        samples = self.whole()
+        log = self.landed(workspace, samples)
+        self.scanned(workspace, log, samples[:own_rows])
+        if departed_row:
+            gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
+            record(workspace, gone, uuid="elsewhere", value=False, label=None)
+            sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
+        read: list[str] = []
+
+        def counted(location: str) -> frozenset[str] | None:
+            read.append(location)
+            return sample_uuids(location)
+
+        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", counted)
+        result = turn(workspace)
+
+        assert len(read) == reads
+        assert result.coverage.by_task[TASK.identifier] == TaskCoverage(
+            scanned=own_rows, landed=4
         )
 
     def test_a_finding_on_a_reused_sample_is_still_in_the_results(
