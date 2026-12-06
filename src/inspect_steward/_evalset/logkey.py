@@ -41,7 +41,7 @@ class TasksByLog:
     def observed(cls, logs: ObservedLogs) -> Self:
         """Every log an observation read, to its task.
 
-        Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none. A running task's log is created when it starts, so the observation names every task the fleet is working on except in the window before a task's log exists, where a worker has no location to report either.
+        Every attempt rather than the current one: a worker resuming a task writes a new log file, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and the log a resume is still writing is not one. A running task's log is created when it starts, so the observation names every task the fleet is working on except in the window before a task's log exists, where a worker has no location to report either.
         """
         return cls(
             {
