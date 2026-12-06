@@ -230,7 +230,7 @@ Read across the whole file rather than back to the last observation, because the
 OPENED = "opened"
 """Journal event: a class of failures has a window absorbing instances.
 
-Written by a tend, mechanically, when detection finds instances of a class with no absorbing window — the first ever, or the first after a ruling closed the previous one. Carries `class`, `kind` (`error` | `limit` | `task` | `score`), and `substrate` (whether the failure is the machinery under the run, which forbids a re-run proposal until an operator has looked — execution.md §9.1).
+Written by a tend, mechanically, when detection finds instances of a class with no absorbing window — the first ever, or the first after a ruling closed the previous one. Carries `class`, `kind` (`error` | `limit` | `task` | `score`), `substrate` (whether the failure is the machinery under the run, which forbids a re-run proposal until an operator has looked — execution.md §9.1), and `dynamic` (whether the class holds the samples of dynamic tasks, for which `rerun` and `zero` are refused — execution.md §5.9).
 """
 
 INSTANCE = "instance"

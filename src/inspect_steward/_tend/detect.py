@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). An errored sample of a task that is not in the manifest (a dynamic task) gets its own class, with the task's state as the last segment of the key (`error:{type}@{frame}:dynamic`), because Steward cannot re-run or zero it and a ruling applies to a whole class (`_split_classes_by_manifest`).
+- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). Every one of these read out of a dynamic task's log is in a class of its own, whose key ends in `:dynamic` (`error:{type}@{frame}:dynamic`, `limit:operator:dynamic`), because Steward cannot re-run or zero a sample of a dynamic task and a ruling applies to a whole class (`_evalset.classify.dynamic_class`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -14,7 +14,7 @@ Six signatures, each read at the cheapest tier that can answer it:
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 """
 
-from collections.abc import Sequence
+from collections.abc import Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
     cancelled,
+    dynamic_class,
     kind_of,
     no_log_class,
     parse_error,
@@ -96,7 +97,20 @@ def detect(
         tracked, errored_running=_errored_running(tracked, fleet), cache=cache
     )
 
-    instances = _split_classes_by_manifest(classed.instances, observed)
+    dynamic_tasks = {
+        task.identifier for task in observed.tasks if task.state is TaskState.DYNAMIC
+    }
+    instances = [
+        replace(instance, class_key=dynamic_class(instance.class_key))
+        if instance.task in dynamic_tasks
+        else instance
+        for instance in classed.instances
+    ]
+    # every class read out of a dynamic task's log, and no other class: no
+    # other signature below is composed for a dynamic task
+    dynamic = {
+        instance.class_key for instance in instances if instance.task in dynamic_tasks
+    }
     context = _memory_context(memory_before)
     instances.extend(
         _task_failures(
@@ -109,30 +123,9 @@ def detect(
     instances.extend(_uniform_zeros(observed, classed.zero))
     instances.extend(findings or [])
 
-    return Detection(batches=_batched(instances), unreadable=classed.unreadable)
-
-
-def _split_classes_by_manifest(
-    instances: Sequence[Instance], observed: ObservedTasks
-) -> list[Instance]:
-    """Give the errored samples of tasks that are not in the manifest their own error classes.
-
-    A ruling applies to a whole class, and `rerun` and `zero` are refused for a class with samples in a dynamic task, because Steward cannot carry them out for a task that is not in the manifest (`_anomaly.model.NEEDS_MANIFEST_TASK`). If such a sample shared a class with a sample of a manifest task that failed the same way, the manifest task's sample could not be re-run either. So the class key of such a sample gets the state of its task as a last segment, for example `error:{type}@{frame}:dynamic`. The kind is still `error`, so every other disposition applies as usual.
-
-    `limit:operator` is not split, because it is deliberately one class for the whole run (`OPERATOR_LIMIT`).
-    """
-    # state of each task that is not in the manifest, by identifier
-    states = {
-        task.identifier: task.state.value
-        for task in observed.tasks
-        if task.task is None
-    }
-    return [
-        replace(instance, class_key=f"{instance.class_key}:{states[instance.task]}")
-        if instance.kind == "error" and instance.task in states
-        else instance
-        for instance in instances
-    ]
+    return Detection(
+        batches=_batched(instances, dynamic), unreadable=classed.unreadable
+    )
 
 
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
@@ -356,7 +349,8 @@ def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Insta
     return instances
 
 
-def _batched(instances: list[Instance]) -> list[InstanceBatch]:
+def _batched(instances: list[Instance], dynamic: Set[str]) -> list[InstanceBatch]:
+    """One batch per class. `dynamic` holds the keys of the classes of dynamic tasks' samples."""
     grouped: dict[str, list[Instance]] = {}
     for instance in instances:
         grouped.setdefault(instance.class_key, []).append(instance)
@@ -367,6 +361,7 @@ def _batched(instances: list[Instance]) -> list[InstanceBatch]:
             # eager by design: one substrate-flagged instance colours the class
             substrate=any(instance.substrate for instance in listed),
             instances=tuple(listed),
+            dynamic=class_key in dynamic,
         )
         for class_key, listed in sorted(grouped.items())
     ]

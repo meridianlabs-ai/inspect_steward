@@ -558,6 +558,48 @@ class TestDynamic:
             },
         }
         assert {batch.kind for batch in detection.batches} == {"error"}
+        assert [batch.dynamic for batch in detection.batches] == [False, True]
+
+    def test_an_operator_limited_sample_of_a_dynamic_task_gets_its_own_class(
+        self, tmp_path: Path
+    ) -> None:
+        """One approver-terminated rollout must not put the manifest task's operator-killed samples beyond a re-run: every class read out of a dynamic task's log is its own class, whatever its kind."""
+        creator = SynthTask("search", samples=3)
+        write_log(
+            tmp_path,
+            creator,
+            run_id="run-1",
+            samples=[
+                SynthSample(1, limit="operator", limit_reason="killed", score=0.0),
+                SynthSample(2, limit="operator", limit_reason="killed", score=0.0),
+                SynthSample(3, score=1.0),
+            ],
+        )
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            samples=[
+                SynthSample(
+                    1,
+                    limit="operator",
+                    limit_reason="Tool call approver requested termination",
+                    score=0.0,
+                ),
+                SynthSample(2, score=1.0),
+            ],
+            total=2,
+        )
+
+        detection = run(tmp_path, [creator])
+
+        assert [
+            (batch.class_key, batch.kind, batch.dynamic, len(batch.instances))
+            for batch in detection.batches
+        ] == [
+            ("limit:operator", "limit", False, 2),
+            ("limit:operator:dynamic", "limit", True, 1),
+        ]
 
     def test_a_task_level_failure_of_a_dynamic_task_is_not_reported(
         self, tmp_path: Path

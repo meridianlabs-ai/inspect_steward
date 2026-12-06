@@ -1260,12 +1260,7 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    dynamic_tasks = {
-        task.identifier for task in observed.tasks if task.state is TaskState.DYNAMIC
-    }
-    policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, dynamic_tasks, affected
-    )
+    policy, declined = policy_rulings(anomalies, settings.preauthorized, affected)
     if policy:
         anomalies = read_anomalies(
             [

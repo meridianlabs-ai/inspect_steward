@@ -90,6 +90,9 @@ class InstanceBatch:
     substrate: bool
     instances: tuple[Instance, ...]
 
+    dynamic: bool = False
+    """Whether this is a class of dynamic tasks' samples (`classify.dynamic_class`). Steward cannot re-run or zero a sample of a dynamic task, so a class holds the samples of dynamic tasks or of manifest tasks, never both."""
+
 
 SCAN_SHAPED = frozenset({"scan", "scanerror"})
 """The kinds whose instances are composed from a scan row rather than from a log read, and so are the ones a resume can strand.

@@ -151,10 +151,38 @@ VANISHED = "task:vanished"
 """A started log whose worker is gone. The log's contents do not discriminate the cause — an OOM mid-run and a lost host read identically — so the class does not pretend to (scheduling.md §5.1)."""
 
 OPERATOR_LIMIT = "limit:operator"
-"""One run-wide class for operator-terminated samples, deliberately: upstream's taxonomy has exactly one operator limit type, every instance is the same kind of act, and `limit_reason` is free text the key must not touch — it rides in evidence (workflow.md §14).
+"""One class for operator-terminated samples, deliberately: upstream's taxonomy has exactly one operator limit type, every instance is the same kind of act, and `limit_reason` is free text the key must not touch — it rides in evidence (workflow.md §14). Run-wide over the manifest's tasks; the operator-terminated samples of dynamic tasks are the one other class, `dynamic_class(OPERATOR_LIMIT)`.
 
 Detected and journalled like every class, and **surfaced only at adjudication**: an operator kill is somebody's own deliberate act, so its window asks no inline question — it waits in the fold for the signoff conversation, where the residue it left in the data gets its ruling (`_tend.items._anomalies`).
 """
+
+
+DYNAMIC = "dynamic"
+"""The last segment of the class key of a failure whose sample is in a dynamic task (`dynamic_class`). The same word as the task's state (`TaskState.DYNAMIC`)."""
+
+
+def dynamic_class(class_key: str) -> str:
+    """The class a sample-level failure is in when its sample belongs to a dynamic task.
+
+    A ruling applies to a whole class, and Steward can act on a sample of a dynamic task in fewer ways than on a sample of a manifest task: it cannot re-run it or run its scorer for a zero. So what Steward can do with a sample is part of the class's identity, for every class read out of a log: the same failure is one class over the manifest's tasks and another over dynamic tasks, and neither holds a sample of the other. The kind (`kind_of`) is unchanged, so everything decided by kind treats the two alike.
+
+    The key says which class it is; it is not parsed to learn that. A function named `dynamic` gives a manifest task's error a key with the same ending, so the fact travels beside the key (`InstanceBatch.dynamic`, `Anomaly.dynamic`).
+
+    Args:
+        class_key: The key the failure has in a manifest task, for example `error:{type}@{frame}` or `limit:operator`.
+
+    Returns:
+        The key with `DYNAMIC` as its last segment, for example `limit:operator:dynamic`.
+    """
+    return f"{class_key}:{DYNAMIC}"
+
+
+def manifest_class(class_key: str) -> str:
+    """The key the failure of a dynamic task's class has in a manifest task: `dynamic_class` undone.
+
+    Only for a key `dynamic_class` composed, which the caller knows from the class (`Anomaly.dynamic`) and not from the key.
+    """
+    return class_key.removesuffix(f":{DYNAMIC}")
 
 
 def zero_class(name: str, identifier: str) -> str:
@@ -401,6 +429,7 @@ def substrate(parsed: ParsedError | None, message: str | None) -> bool:
 __all__ = [
     "CONSTRUCTION_LABELS",
     "INTEGRITY_SCANNER",
+    "DYNAMIC",
     "MESSAGE_CAP",
     "OPERATOR_LIMIT",
     "UNCLASSED",
@@ -409,8 +438,10 @@ __all__ = [
     "cancelled",
     "construction",
     "digest8",
+    "dynamic_class",
     "error_class",
     "kind_of",
+    "manifest_class",
     "matching_keys",
     "no_log_class",
     "parse_error",

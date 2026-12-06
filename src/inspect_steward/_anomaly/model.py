@@ -9,7 +9,7 @@ An errored sample is not a bug to fix, it is a question with exactly four honest
 Everything is frozen and pure: state is a fold over the journal (`fold.read_anomalies`), which is what makes crash recovery the ordinary code path and `status` an honest preview.
 """
 
-from collections.abc import Mapping, Set
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -244,6 +244,11 @@ class Anomaly:
     substrate: bool = False
     """Whether the failure is the machinery under the run. A substrate class gets no re-run proposal until an operator has looked (execution.md §9.1)."""
 
+    dynamic: bool = False
+    """Whether this is a class of dynamic tasks' samples, as detection recorded when the window opened.
+
+    A dynamic task is one a running task added to the eval, so it is not in the manifest. Detection keeps the samples of dynamic tasks in classes of their own (`_evalset.classify.dynamic_class`), so this is a fact about the whole class and every sample in it, and `needs_manifest_task` refuses on it."""
+
     generation: int = 1
     """Which window this is, 1-based. A ruling closes a window; recurrence opens the next generation."""
 
@@ -294,21 +299,19 @@ A `rerun` runs the samples again in the worker Steward launched for their task. 
 """
 
 
-def dynamic_tasks_of(anomaly: Anomaly, dynamic_tasks: Set[str]) -> list[str]:
-    """The dynamic tasks an anomaly has samples in.
+def needs_manifest_task(anomaly: Anomaly, disposition: Disposition) -> bool:
+    """Whether a disposition cannot be carried out for a class because its samples are in dynamic tasks.
 
-    `steward rule`, `steward propose` and pre-authorized patterns call this before recording a disposition in `NEEDS_MANIFEST_TASK`, and refuse it if the result is not empty. Detection puts the errored samples of dynamic tasks in their own class (`_tend.detect`), so the refusal does not block the same disposition for samples of manifest tasks that failed the same way.
-
-    Only tasks that are dynamic now count. A task that was dropped from the definition after its samples were classed stays in an anomaly's evidence, and does not block a `rerun` of the anomaly's other tasks.
+    `steward rule`, `steward propose` and pre-authorized patterns refuse a disposition this is true for. It reads the class's own record (`Anomaly.dynamic`), so the answer is the same wherever it is asked and does not depend on which logs are in the directory now. The same failure in manifest tasks is a different class, and this is never true for it.
 
     Args:
-        anomaly: The anomaly a disposition would be recorded against.
-        dynamic_tasks: Identifiers of the tasks whose state is `TaskState.DYNAMIC`.
+        anomaly: The window a disposition would be recorded against.
+        disposition: The answer being considered.
 
     Returns:
-        Identifiers of the anomaly's tasks that are dynamic, in evidence order.
+        Whether Steward would have to run a manifest task to carry it out, and the class has none.
     """
-    return [task for task in anomaly.evidence.tasks if task in dynamic_tasks]
+    return anomaly.dynamic and disposition in NEEDS_MANIFEST_TASK
 
 
 @dataclass(frozen=True)
@@ -431,5 +434,5 @@ __all__ = [
     "Ruling",
     "composed_effect",
     "honest",
-    "dynamic_tasks_of",
+    "needs_manifest_task",
 ]

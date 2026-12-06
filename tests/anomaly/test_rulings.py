@@ -19,7 +19,11 @@ from inspect_steward._anomaly.model import (
     Evidence,
     Ruling,
 )
-from inspect_steward._evalset.classify import kind_of
+from inspect_steward._evalset.classify import (
+    OPERATOR_LIMIT,
+    dynamic_class,
+    kind_of,
+)
 from inspect_steward._evalset.instances import Instance, InstanceBatch
 from inspect_steward._evalset.observe import (
     LogAttempt,
@@ -73,6 +77,7 @@ def window(
     generation: int = 1,
     failed_resolutions: int = 0,
     refs: frozenset[str] = frozenset(),
+    dynamic: bool = False,
 ) -> Anomaly:
     return Anomaly(
         class_key=CLASS,
@@ -80,6 +85,7 @@ def window(
         state=state,
         evidence=Evidence(count=1, tasks=tasks),
         substrate=substrate,
+        dynamic=dynamic,
         generation=generation,
         failed_resolutions=failed_resolutions,
         refs=refs,
@@ -506,7 +512,7 @@ def absorbing(**kwargs: Any) -> Anomalies:
 
 
 def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
-    pending, notes = policy_rulings(absorbing(), {"error:*Timeout*": "rerun"}, set())
+    pending, notes = policy_rulings(absorbing(), {"error:*Timeout*": "rerun"})
 
     (entry,) = pending
     assert entry.type == RULING
@@ -519,7 +525,7 @@ def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
 
 def test_the_first_pattern_wins_in_file_order() -> None:
     pending, _ = policy_rulings(
-        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, set()
+        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}
     )
 
     (entry,) = pending
@@ -529,9 +535,7 @@ def test_the_first_pattern_wins_in_file_order() -> None:
 
 
 def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
-    pending, notes = policy_rulings(
-        absorbing(substrate=True), {"error:*": "rerun"}, set()
-    )
+    pending, notes = policy_rulings(absorbing(substrate=True), {"error:*": "rerun"})
 
     assert pending == []
     (note,) = notes
@@ -539,27 +543,51 @@ def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
 
 
 @pytest.mark.parametrize(
-    ("action", "tasks", "granted"),
+    ("action", "dynamic", "granted"),
     [
         # Steward runs a re-run and a zero's scorer through a manifest task, so
-        # neither can be carried out for a sample of a dynamic task
-        ("rerun", ("rollouts",), False),
-        ("zero", ("rollouts",), False),
-        ("exclude", ("rollouts",), True),
-        # a task that left the definition is not dynamic, and does not stop a
-        # re-run of the class's other tasks
-        ("rerun", (IDENT, "dropped"), True),
+        # neither can be carried out for a class of dynamic tasks' samples
+        ("rerun", True, False),
+        ("zero", True, False),
+        ("exclude", True, True),
+        # the same failure in manifest tasks is another class, and is re-run
+        ("rerun", False, True),
     ],
 )
 def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
-    action: str, tasks: tuple[str, ...], granted: bool
+    action: str, dynamic: bool, granted: bool
 ) -> None:
     pending, notes = policy_rulings(
-        absorbing(tasks=tasks), {"error:*": action}, {"rollouts"}
+        absorbing(tasks=("rollouts",), dynamic=dynamic), {"error:*": action}
     )
 
     assert [entry.fields["disposition"] for entry in pending] == [action] * granted
     assert ["rollouts" in note for note in notes] == [True] * (not granted)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "dynamic", "matched"),
+    [
+        # a pattern names a failure, and covers it in dynamic tasks too: the
+        # class of their samples has the same key with one more segment
+        (OPERATOR_LIMIT, True, True),
+        (OPERATOR_LIMIT, False, True),
+        # naming the dynamic tasks' key covers that class alone
+        (dynamic_class(OPERATOR_LIMIT), True, True),
+        (dynamic_class(OPERATOR_LIMIT), False, False),
+        ("limit:*", True, True),
+    ],
+)
+def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
+    pattern: str, dynamic: bool, matched: bool
+) -> None:
+    key = dynamic_class(OPERATOR_LIMIT) if dynamic else OPERATOR_LIMIT
+    one = replace(window(state=AnomalyState.OPEN, kind="limit"), class_key=key)
+    anomalies = Anomalies(open=(replace(one, dynamic=dynamic),))
+
+    pending, _ = policy_rulings(anomalies, {pattern: "score"})
+
+    assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
 def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
@@ -572,7 +600,7 @@ def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
         ),
     )
 
-    pending, notes = policy_rulings(history, {"error:*": "rerun"}, set())
+    pending, notes = policy_rulings(history, {"error:*": "rerun"})
 
     assert pending == []
     (note,) = notes
@@ -590,15 +618,13 @@ def test_a_pending_authorized_rerun_makes_the_pattern_wait_silently() -> None:
         )
     )
 
-    pending, notes = policy_rulings(both, {"error:*": "rerun"}, set())
+    pending, notes = policy_rulings(both, {"error:*": "rerun"})
 
     assert (pending, notes) == ([], [])
 
 
 def test_a_grant_the_kind_cannot_honestly_carry_is_declined() -> None:
-    pending, notes = policy_rulings(
-        absorbing(kind="task"), {"error:*": "exclude"}, set()
-    )
+    pending, notes = policy_rulings(absorbing(kind="task"), {"error:*": "exclude"})
 
     assert pending == []
     (note,) = notes
@@ -1053,6 +1079,17 @@ def folded(windows: tuple[Anomaly, ...]) -> Anomalies:
             Disposition.EXCLUDE,
             "excluded",
         ),
+        # the operator limits of dynamic tasks are a class of their own, and
+        # land in the same cells
+        (
+            dynamic_class(OPERATOR),
+            "Tool call approver requested termination.",
+            True,
+            None,
+            "approver",
+        ),
+        (dynamic_class(OPERATOR), "", True, None, "scored_early"),
+        (dynamic_class(OPERATOR), "", False, None, "terminated"),
         (SCAN, "", False, None, None),
         (SCAN, "", False, Disposition.DISMISS, None),
         (SCAN, "", False, Disposition.ACCEPT, None),
