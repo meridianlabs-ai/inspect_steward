@@ -54,7 +54,7 @@ Agents will prompt you for a ruling with one of six answers:
 
 The next tend carries out a `rerun`. Samples in a running task are requeued in place, and a landed log has the ruled samples invalidated so the task re-runs them and reuses everything else. Authorized re-runs are scheduled ahead of ordinary queued work.
 
-`rerun` and `zero` are refused for the samples of a dynamic task (a task that another task added to the running eval, see [Log Directory](workflow.qmd#log-directory)). Steward carries out both by running a task from the definition, and a dynamic task is not in it. Those samples are in a class of their own, whose key ends in `:dynamic`.
+`rerun` and `zero` are refused for the samples of a dynamic task (a task that another task added to the running eval, see [Log Directory](workflow.qmd#log-directory)). Steward carries out both by running a task from the definition, and a dynamic task is not in it. Those samples are in classes of their own, whose keys end in `:dynamic` (for example `limit:operator:dynamic`), so the same failure in a task from the definition can still be re-run. If the worker running a dynamic task dies, that task's log never finishes and nothing can be written into it. `exclude` is then refused for its samples as well, and an `exclude` recorded before the worker died comes back as an open question; `score` and `dismiss` are the answers that fit.
 
 The next tend carries out an `exclude` and a `zero` too, by writing them into the log: each edited score keeps its history and records who decided and why, and the log's metrics are recomputed over what remains. An exclusion lands within a turn. A zero needs the task's scorer, since what a zero is depends on it, so Steward runs the task on just those samples in a scratch directory under `.steward/`, with Inspect's `empty_attempt()` solver in place of the task's own, and copies the scorer's verdict into the log. Until a ruling is written the report's entry for it says *not yet written into the log*, and `steward signoff` refuses with the same words.
 
@@ -69,7 +69,7 @@ preauthorized:
   'error:ReadTimeout@*': rerun
 ```
 
-When a new class matches a pattern, the tend records a ruling with `by: policy` naming the pattern and applies it in the same turn. No anomaly ruling is pre-authorized by default, and if a pre-authorized re-run fails, the pattern stops matching that class until an operator has looked.
+When a new class matches a pattern, the tend records a ruling with `by: policy` naming the pattern and applies it in the same turn. No anomaly ruling is pre-authorized by default, and if a pre-authorized re-run fails, the pattern stops matching that class until an operator has looked. A pattern also matches the same failure in a dynamic task, whose class key ends in `:dynamic`.
 
 Anything more nuanced than a pattern goes in `policies:` as prose, which your agent applies when one is in session:
 

@@ -27,6 +27,7 @@ from .._anomaly.model import (
     Anomaly,
     AnomalyState,
     Disposition,
+    Outcome,
     Proposal,
     Ruling,
 )
@@ -1455,6 +1456,13 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     base = _anomaly_id(anomaly)
     key = anomaly.class_key
     summary = anomaly_summary(anomaly, named)
+    if (
+        anomaly.resolution is not None
+        and anomaly.resolution.outcome is Outcome.UNWRITABLE
+    ):
+        # the samples were ruled before, and the window is back because that
+        # ruling could not be written for them; the detail says why
+        summary = f"{summary}; {anomaly.resolution.detail}"
     if construction(key):
         summary = f"{summary}; {CONSTRUCTION_NOTE}"
         action = f"steward rule '{key}' --disposition score --by agent --reason ..."

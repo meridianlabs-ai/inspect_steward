@@ -20,6 +20,7 @@ from inspect_steward._schedule.reconcile import (
 from inspect_steward._tend.coverage import coverage
 from inspect_steward._tend.detect import (
     UNIFORM_ZERO_MIN,
+    Detection,
     detect,
     scan_attempts,
     task_health,
@@ -565,6 +566,48 @@ class TestDynamic:
             },
         }
         assert {batch.kind for batch in detection.batches} == {"error"}
+        assert [batch.dynamic for batch in detection.batches] == [False, True]
+
+    def test_an_operator_limited_sample_of_a_dynamic_task_gets_its_own_class(
+        self, tmp_path: Path
+    ) -> None:
+        """One approver-terminated rollout must not put the manifest task's operator-killed samples beyond a re-run: every class read out of a dynamic task's log is its own class, whatever its kind."""
+        creator = SynthTask("search", samples=3)
+        write_log(
+            tmp_path,
+            creator,
+            run_id="run-1",
+            samples=[
+                SynthSample(1, limit="operator", limit_reason="killed", score=0.0),
+                SynthSample(2, limit="operator", limit_reason="killed", score=0.0),
+                SynthSample(3, score=1.0),
+            ],
+        )
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            samples=[
+                SynthSample(
+                    1,
+                    limit="operator",
+                    limit_reason="Tool call approver requested termination",
+                    score=0.0,
+                ),
+                SynthSample(2, score=1.0),
+            ],
+            total=2,
+        )
+
+        detection = run(tmp_path, [creator])
+
+        assert [
+            (batch.class_key, batch.kind, batch.dynamic, len(batch.instances))
+            for batch in detection.batches
+        ] == [
+            ("limit:operator", "limit", False, 2),
+            ("limit:operator:dynamic", "limit", True, 1),
+        ]
 
     @pytest.mark.parametrize(
         ("creator_run", "classed"),
@@ -671,3 +714,103 @@ class TestDynamic:
 
         assert (covered.scanned, covered.landed) == (1, 4)
         assert covered.scanners == {"thorough": 4, "sparse": 1}
+
+
+class TestAbandoned:
+    """A dynamic task's log that its eval left unfinished is read like a finished one.
+
+    A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with a new identifier, so the dead worker's log stays `started` for good. Nothing writes it again and no later attempt replaces it, so its errored samples are the record of those samples.
+    """
+
+    CREATOR = SynthTask("search", samples=2)
+    FED = SynthTask("rollouts", samples=8, fed=True)
+    EARLY, LATER = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
+    KEY = "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic"
+
+    def killed(self, log_dir: Path) -> Path:
+        """Both logs of the first `eval()` call, as a killed worker leaves them."""
+        write_log(
+            log_dir, self.CREATOR, status="started", run_id="run-1", created=self.EARLY
+        )
+        return write_log(
+            log_dir,
+            self.FED,
+            status="started",
+            run_id="run-1",
+            created=self.EARLY,
+            samples=[
+                SynthSample(
+                    n, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK
+                )
+                for n in range(1, 6)
+            ]
+            + [SynthSample(n, score=1.0) for n in range(6, 9)],
+        )
+
+    def worker(self) -> InFlight:
+        return InFlight(
+            running=[
+                RunningWorker(
+                    worker="w1",
+                    identifiers=(self.CREATOR.identifier,),
+                    pid=4242,
+                    host="here",
+                )
+            ]
+        )
+
+    def errors(self, detection: Detection) -> list[tuple[str, int]]:
+        return [
+            (batch.class_key, len(batch.instances))
+            for batch in detection.batches
+            if batch.kind == "error"
+        ]
+
+    def test_errored_samples_are_classed_once_the_worker_is_gone(
+        self, tmp_path: Path
+    ) -> None:
+        dead = self.killed(tmp_path)
+
+        detection = run(tmp_path, [self.CREATOR])
+
+        assert self.errors(detection) == [(self.KEY, 5)]
+        assert detection.abandoned == {dead.as_uri()}
+        assert detection.stranded == {self.KEY: (self.FED.identifier,)}
+
+    def test_a_log_its_worker_is_still_writing_is_not_abandoned(
+        self, tmp_path: Path
+    ) -> None:
+        """The worker is in the `eval()` call that wrote both logs, and it reports no errors, so the log is left unread as any running log is."""
+        self.killed(tmp_path)
+
+        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
+
+        assert detection.abandoned == frozenset()
+        assert self.errors(detection) == []
+
+    def test_a_resumed_creator_does_not_revive_the_dead_log(
+        self, tmp_path: Path
+    ) -> None:
+        """The worker that resumed the creator is in a later `eval()` call: its newest log has another `run_id`, and nothing is writing the first call's dynamic log."""
+        dead = self.killed(tmp_path)
+        write_log(
+            tmp_path,
+            self.CREATOR,
+            status="started",
+            run_id="run-2",
+            created=self.LATER,
+        )
+
+        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
+
+        assert detection.abandoned == {dead.as_uri()}
+        assert self.errors(detection) == [(self.KEY, 5)]
+
+    def test_no_log_is_abandoned_while_one_cannot_be_read(self, tmp_path: Path) -> None:
+        """The unreadable file may be the newest log of a running task, which is what says which call its worker is in."""
+        self.killed(tmp_path)
+        (tmp_path / "2026-08-23T22-00-00+00-00_search_broken.eval").write_bytes(b"no")
+
+        detection = run(tmp_path, [self.CREATOR], inflight=self.worker())
+
+        assert detection.abandoned == frozenset()

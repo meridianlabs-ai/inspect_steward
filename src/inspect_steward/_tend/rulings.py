@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -27,18 +27,23 @@ from .._anomaly.applied import RULING_APPLIED, Applied
 from .._anomaly.fold import Pending, covered_refs, unapplied
 from .._anomaly.model import (
     ABSORBING,
-    NEEDS_MANIFEST_TASK,
     SAMPLE_MARKED,
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
     Disposition,
     Ruling,
     composed_effect,
-    dynamic_tasks_of,
     honest,
+    needs_manifest_task,
 )
-from .._evalset.classify import OPERATOR_LIMIT, task_error_class
+from .._evalset.classify import (
+    OPERATOR_LIMIT,
+    dynamic_class,
+    manifest_class,
+    task_error_class,
+)
 from .._evalset.instances import Instance, InstanceBatch, in_results
 from .._evalset.observe import ObservedTasks, TaskObservation
 from .._marks import MARK_ATTEMPTS, MarkRun, Runs, Target, resolve_runs, spawn_runner
@@ -143,14 +148,16 @@ def affected_refs(
 def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
-    dynamic_tasks: Set[str],
     affected: Mapping[str, frozenset[str]] | None = None,
+    stranded: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class with samples in one of `dynamic_tasks` (the identifiers of the run's dynamic tasks), because Steward cannot carry either out for a dynamic task (`NEEDS_MANIFEST_TASK`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
+
+    Five grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). An `exclude` or a `zero` of a class with samples in an abandoned log, which nothing can be written into (`stranded`, from `detect.Detection.stranded`): recorded, it would be handed back the next turn and granted again, every turn. A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -168,11 +175,12 @@ def policy_rulings(
         if anomaly.state not in ABSORBING:
             continue
         key = anomaly.class_key
+        names = (key, manifest_class(key)) if anomaly.dynamic else (key,)
         matched = next(
             (
                 (pattern, action)
                 for pattern, action in preauthorized.items()
-                if fnmatchcase(key, pattern)
+                if any(fnmatchcase(name, pattern) for name in names)
             ),
             None,
         )
@@ -186,16 +194,22 @@ def policy_rulings(
                 f"which cannot mark {key} (a {anomaly.kind} class) — skipped"
             )
             continue
-        if decided in NEEDS_MANIFEST_TASK:
-            dynamic = dynamic_tasks_of(anomaly, dynamic_tasks)
-            if dynamic:
-                notes.append(
-                    f"preauthorized pattern '{pattern}' grants {decided.value}, "
-                    f"and {key} has samples in a dynamic task "
-                    f"({', '.join(dynamic)}), for which Steward cannot carry "
-                    f"it out (skipped)"
-                )
-                continue
+        if needs_manifest_task(anomaly, decided):
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and the samples of {key} are in a dynamic task "
+                f"({', '.join(anomaly.evidence.tasks)}), for which Steward "
+                f"cannot carry it out (skipped)"
+            )
+            continue
+        if decided in WRITTEN_MARKS and stranded is not None and key in stranded:
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and {key} has samples in a log its worker left unfinished "
+                f"({', '.join(stranded[key])}), which nothing can be written "
+                f"into (skipped)"
+            )
+            continue
         if decided is Disposition.RERUN:
             if anomaly.substrate:
                 notes.append(
@@ -432,7 +446,9 @@ def _mark(
         elif observation.current.status == "started":
             # a dynamic task is never in `running`, which holds manifest tasks,
             # and a runner sent to a log that is still being written finishes
-            # without writing and counts as a spent attempt
+            # without writing and counts as a spent attempt. The wait ends:
+            # the log finishes, or its worker dies and the sample is handed
+            # back for a fresh decision (`_anomaly.fold.absorb`)
             deferred.append(_deferral(instance, "its log is still being written"))
         else:
             targets.append(
@@ -1106,7 +1122,7 @@ def _outcome(kind: str, bucket: str, instance: Instance) -> str | None:
         return bucket
     if kind == "error":
         return "terminated" if OPERATOR_INTERRUPT in instance.message else "errored"
-    if kind == "limit" and instance.class_key == OPERATOR_LIMIT:
+    if instance.class_key in (OPERATOR_LIMIT, dynamic_class(OPERATOR_LIMIT)):
         if APPROVER_TERMINATION in instance.message.lower():
             return "approver"
         return "scored_early" if instance.scored else "terminated"

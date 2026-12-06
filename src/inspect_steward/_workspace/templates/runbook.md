@@ -205,7 +205,9 @@ A task can add another task to the running eval (`enqueue_task()`). The added ta
 
 Steward recognises one kind of dynamic task: a fed task, which gets its samples from its creator through a handle (`samples_from_handle()`). A task added with a dataset of its own is not recognised, and its log is archived as an orphan.
 
-An errored sample of a dynamic task is classed like any other errored sample, in a separate class whose key ends in `:dynamic`. The same failure in a task that is in the definition is a different class. The creator of a fed task has already received the error and carried on, so read the creator's samples to see what the failures cost. `rerun` and `zero` are refused for a `:dynamic` class. Steward re-runs a sample, and runs the scorer for a zero, through a task in the definition, and a dynamic task is not in it; only the creator can send a fed task a sample again. `exclude`, `score` and `dismiss` work as for any errored sample. As for any task, `exclude` needs the task to have a scorer.
+An errored sample of a dynamic task is classed like any other errored sample, and so is one an operator or a tool-call approval guard terminated. Each is in a separate class whose key ends in `:dynamic` (`error:ValueError@evals/rollouts.py:solve:dynamic`, `limit:operator:dynamic`). The same failure in a task that is in the definition is a different class, and a ruling on one does not touch the other. `limit:operator:dynamic` is quiet in the same way `limit:operator` is. The creator of a fed task has already received the error and carried on, so read the creator's samples to see what the failures cost. `rerun` and `zero` are refused for a class of a dynamic task's samples. Steward re-runs a sample, and runs the scorer for a zero, through a task in the definition, and a dynamic task is not in it; only the creator can send a fed task a sample again. `exclude`, `score` and `dismiss` work as for any errored sample. As for any task, `exclude` needs the task to have a scorer.
+
+If the worker running a dynamic task dies, that task's log never finishes: the resumed creator adds a fresh dynamic task with a log of its own. The errored samples in the unfinished log are still classed and raised. Nothing can be written into that log, so `exclude` is refused too for a class with samples in it, and `score` and `dismiss` are the answers that fit. If an `exclude` was ruled before the worker died, the samples it could not be written for come back as a new open window of the same class, whose item says the ruling was not carried out. It needs a new answer before signoff.
 
 ### Scan windows
 
@@ -256,7 +258,7 @@ A smoke that fails twice is a stop. Notify it explicitly: nothing posts before t
 | disposition | it says | honest for |
 |---|---|---|
 | `rerun` | run these samples again | anything but `scanerror:`, and not samples of a dynamic task |
-| `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:` |
+| `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:`, and not samples in a dynamic task's log that never finished |
 | `zero` | score these samples as the task's scorer scores an empty attempt: Steward runs the scorer for them | `error:`, `limit:`, `scan:`, and not samples of a dynamic task |
 | `score` | score these samples as recorded | `error:`, `limit:`, `scan:` |
 | `accept` | the data stands, with a caveat the report carries (`--effect`) | anything but `error:` |

@@ -29,7 +29,7 @@ from typing import Any, Literal, cast
 
 from .._anomaly.applied import read_applied
 from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
-from .._anomaly.model import Anomalies
+from .._anomaly.model import Anomalies, Outcome
 from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
@@ -426,6 +426,14 @@ class TendResult:
 
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
+
+    stranded: dict[str, tuple[str, ...]] = field(
+        default_factory=dict[str, tuple[str, ...]]
+    )
+    """Per class, the dynamic tasks whose abandoned log holds samples of it (`detect.Detection.stranded`).
+
+    An abandoned log is one a dynamic task's worker left unfinished. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` for a class named here.
+    """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
     """Which stuck pending tool calls the agent may cancel, normalized — `True` for any, a tuple of function names, `None` for none (a withdrawn grant, or a degraded turn whose file could not be read). What routes a `stuck` item's owner at rung 1."""
@@ -1249,7 +1257,13 @@ def _turn(
         unverified=unverified,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
-    pending = absorb(anomalies, detection.batches, task_health(observed), applied)
+    pending = absorb(
+        anomalies,
+        detection.batches,
+        task_health(observed),
+        applied,
+        abandoned=detection.abandoned,
+    )
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
     # standing pre-authorizations are part of the turn's decision, so they are
@@ -1261,11 +1275,9 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    dynamic_tasks = {
-        task.identifier for task in observed.tasks if task.state is TaskState.DYNAMIC
-    }
+    stranded = detection.stranded
     policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, dynamic_tasks, affected
+        anomalies, settings.preauthorized, affected, stranded
     )
     if policy:
         anomalies = read_anomalies(
@@ -1372,6 +1384,7 @@ def _turn(
         anomalies=anomalies,
         anomaly_pending=pending,
         dispositions=folded,
+        stranded=stranded,
         stuck_cancel=_cancel_authority(settings.stuck_cancel),
         stuck_action=settings.stuck_action,
         retried=history.retried,
@@ -1437,6 +1450,12 @@ def _turn(
     # whatever did not land rather than double-counting what did
     for entry in pending:
         append_event(workspace.journal, entry.type, **entry.fields)
+        if entry.fields.get("outcome") == Outcome.UNWRITABLE.value:
+            steward_log(
+                workspace.log,
+                f"handed back for a fresh decision on {entry.fields['class']}: "
+                f"{entry.fields['detail']}",
+            )
 
     # the standing pre-authorizations the shared path computed become ordinary
     # rulings now, before the applier reads the fold, so a pattern's ruling

@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). An errored sample of a task that is not in the manifest (a dynamic task) gets its own class, with the task's state as the last segment of the key (`error:{type}@{frame}:dynamic`), because Steward cannot re-run or zero it and a ruling applies to a whole class (`_split_classes_by_manifest`).
+- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). Every one of these read out of a dynamic task's log is in a class of its own, whose key ends in `:dynamic` (`error:{type}@{frame}:dynamic`, `limit:operator:dynamic`), because Steward cannot re-run or zero a sample of a dynamic task and a ruling applies to a whole class (`_evalset.classify.dynamic_class`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -12,9 +12,11 @@ Six signatures, each read at the cheapest tier that can answer it:
 - `scan:{scanner}[:{label}]` — a sample a **boolean** scanner flagged, read off the folded scan rows (`_scan.findings`). The one signature this module does not compose itself: the rows carry the whole of an instance's identity, so the reading is `_scan`'s and only the composition is here.
 
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
+
+**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it. What an abandoned log cannot take is a mark: Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for its samples, and one ruled before the worker died is handed back for a fresh decision (`_anomaly.fold.absorb`).
 """
 
-from collections.abc import Sequence
+from collections.abc import Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
     cancelled,
+    dynamic_class,
     kind_of,
     no_log_class,
     parse_error,
@@ -65,6 +68,22 @@ class Detection:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
+    abandoned: frozenset[str] = frozenset()
+    """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
+
+    @property
+    def stranded(self) -> dict[str, tuple[str, ...]]:
+        """Per class, the tasks whose abandoned log holds samples of it, in census order.
+
+        What refuses an `exclude` or a `zero` for the class: neither can be written into an abandoned log.
+        """
+        tasks: dict[str, dict[str, None]] = {}
+        for batch in self.batches:
+            for instance in batch.instances:
+                if instance.location in self.abandoned:
+                    tasks.setdefault(batch.class_key, {})[instance.task] = None
+        return {class_key: tuple(listed) for class_key, listed in tasks.items()}
+
 
 def detect(
     observed: ObservedTasks,
@@ -93,11 +112,28 @@ def detect(
         One batch per class, and what could not be read.
     """
     tracked = _tracked(observed, logs)
+    abandoned = _abandoned(observed, logs, inflight)
     classed = classed_instances(
-        tracked, errored_running=_errored_running(tracked, fleet), cache=cache
+        tracked,
+        errored_running=_errored_running(tracked, fleet),
+        cache=cache,
+        abandoned=abandoned,
     )
 
-    instances = _split_classes_by_manifest(classed.instances, observed)
+    dynamic_tasks = {
+        task.identifier for task in observed.tasks if task.state is TaskState.DYNAMIC
+    }
+    instances = [
+        replace(instance, class_key=dynamic_class(instance.class_key))
+        if instance.task in dynamic_tasks
+        else instance
+        for instance in classed.instances
+    ]
+    # every class read out of a dynamic task's log, and no other class: no
+    # other signature below is composed for a dynamic task
+    dynamic = {
+        instance.class_key for instance in instances if instance.task in dynamic_tasks
+    }
     context = _memory_context(memory_before)
     instances.extend(
         _task_failures(
@@ -110,30 +146,36 @@ def detect(
     instances.extend(_uniform_zeros(observed, classed.zero))
     instances.extend(findings or [])
 
-    return Detection(batches=_batched(instances), unreadable=classed.unreadable)
+    return Detection(
+        batches=_batched(instances, dynamic),
+        unreadable=classed.unreadable,
+        abandoned=abandoned,
+    )
 
 
-def _split_classes_by_manifest(
-    instances: Sequence[Instance], observed: ObservedTasks
-) -> list[Instance]:
-    """Give the errored samples of tasks that are not in the manifest their own error classes.
+def _abandoned(
+    observed: ObservedTasks, logs: ObservedLogs, inflight: InFlight
+) -> frozenset[str]:
+    """Locations of the dynamic tasks' logs that their eval left unfinished.
 
-    A ruling applies to a whole class, and `rerun` and `zero` are refused for a class with samples in a dynamic task, because Steward cannot carry them out for a task that is not in the manifest (`_anomaly.model.NEEDS_MANIFEST_TASK`). If such a sample shared a class with a sample of a manifest task that failed the same way, the manifest task's sample could not be re-run either. So the class key of such a sample gets the state of its task as a last segment, for example `error:{type}@{frame}:dynamic`. The kind is still `error`, so every other disposition applies as usual.
+    A dynamic task's log is written by the `eval()` call its creator runs in, and both logs carry that call's `run_id`. A running worker is in the call that wrote the newest log of each task it runs. So a dynamic task's `started` log whose `run_id` is not one of those has nothing writing it: its worker died, and whatever resumed the creator is in a later call, which adds a dynamic task with a new identifier and a log of its own.
 
-    `limit:operator` is not split, because it is deliberately one class for the whole run (`OPERATOR_LIMIT`).
+    A worker that has only just been respawned has not written its log yet, so the newest log of its task is still the dead call's, and that call's dynamic logs wait one more tend. While any log in the directory cannot be read, none is abandoned: the unreadable log may be the newest one of a running task.
     """
-    # state of each task that is not in the manifest, by identifier
-    states = {
-        task.identifier: task.state.value
-        for task in observed.tasks
-        if task.task is None
+    if logs.unreadable:
+        return frozenset()
+    writing = {
+        attempts[0].run_id
+        for identifier in inflight.running_identifiers
+        if (attempts := logs.attempts.get(identifier))
     }
-    return [
-        replace(instance, class_key=f"{instance.class_key}:{states[instance.task]}")
-        if instance.kind == "error" and instance.task in states
-        else instance
-        for instance in instances
-    ]
+    return frozenset(
+        attempt.location
+        for task in observed.tasks
+        if task.state is TaskState.DYNAMIC
+        for attempt in logs.attempts[task.identifier]
+        if attempt.status == "started" and attempt.run_id not in writing
+    )
 
 
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
@@ -360,7 +402,8 @@ def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Insta
     return instances
 
 
-def _batched(instances: list[Instance]) -> list[InstanceBatch]:
+def _batched(instances: list[Instance], dynamic: Set[str]) -> list[InstanceBatch]:
+    """One batch per class. `dynamic` holds the keys of the classes of dynamic tasks' samples."""
     grouped: dict[str, list[Instance]] = {}
     for instance in instances:
         grouped.setdefault(instance.class_key, []).append(instance)
@@ -371,6 +414,7 @@ def _batched(instances: list[Instance]) -> list[InstanceBatch]:
             # eager by design: one substrate-flagged instance colours the class
             substrate=any(instance.substrate for instance in listed),
             instances=tuple(listed),
+            dynamic=class_key in dynamic,
         )
         for class_key, listed in sorted(grouped.items())
     ]

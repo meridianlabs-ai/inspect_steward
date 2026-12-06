@@ -129,6 +129,25 @@ def test_a_healthy_running_log_costs_no_reads(tmp_path: Path) -> None:
     assert cache.running == {}
 
 
+def test_an_abandoned_log_is_read_once_like_a_settled_one(tmp_path: Path) -> None:
+    """A `started` log that nothing will write again needs no live worker to gate it open, and is served from the cache afterwards."""
+    write_log(tmp_path, TASK, status="started", samples=[errored("s1")])
+    cache = ClassedCache()
+    logs = observe_logs(tmp_path)
+
+    first = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=locations(logs)
+    )
+    again = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=locations(logs)
+    )
+
+    assert [i.class_key for i in first.instances] == [TIMEOUT_KEY]
+    assert again == first
+    assert cache.hits == 1
+    assert cache.running == {}
+
+
 def test_a_running_log_with_errors_is_read_and_memoized(tmp_path: Path) -> None:
     write_log(tmp_path, TASK, status="started", samples=[errored("s1")])
     cache = ClassedCache()

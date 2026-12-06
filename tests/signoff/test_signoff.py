@@ -13,8 +13,11 @@ import pytest
 from click.testing import CliRunner
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.archive import archive_dir
+from inspect_steward._evalset.instances import ClassedCache
 from inspect_steward._evalset.manifest import write_manifest
+from inspect_steward._evalset.observe import observe_logs, observe_tasks
 from inspect_steward._scan import initialize_scan, scan_dir_location
+from inspect_steward._schedule.reconcile import InFlight, RunningWorker
 from inspect_steward._signoff import (
     EMPTY,
     FAILED,
@@ -33,13 +36,17 @@ from inspect_steward._signoff import (
 from inspect_steward._signoff.sign import _uncovered_exception
 from inspect_steward._tend import Verdict, collect_markdown, status
 from inspect_steward._tend.coverage import Coverage, TaskCoverage
+from inspect_steward._tend.detect import detect
 from inspect_steward._tend.items import UNREADABLE
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
+from inspect_steward._worker.live import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
     ACTION,
     AGENT_ARMED,
     ARMED,
+    INSTANCE,
+    OPENED,
     PAUSED,
     RULING,
     Workspace,
@@ -50,7 +57,7 @@ from inspect_steward._workspace import (
     read_signoff,
 )
 
-from .._logs import SynthSample, SynthTask, write_log
+from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
 from ..schedule.test_tend import prepared, turn
@@ -229,6 +236,124 @@ def test_an_exclusion_not_yet_in_the_log_refuses_until_the_runner_lands_it(
 
     assert signed.blockers == []
     assert signed.signature is not None
+
+
+def test_an_exclusion_of_samples_in_a_log_its_worker_left_unfinished_is_not_signed_as_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mark that can never be written is handed back for a decision, and the signature names the decision that was carried out.
+
+    The `exclude` was recorded while the worker was alive and reporting the errors. The worker was then killed, which leaves the dynamic task's log `started` for good: a resumed creator feeds a fresh dynamic task under a new identifier, so nothing finishes this log and no mark run can write into it.
+    """
+    creator = SynthTask("search", samples=2)
+    fed = SynthTask("rollouts", samples=8, fed=True)
+    early, later = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
+    traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "/app/evals/rollouts.py", line 10, in solve\n'
+        '    raise ValueError("boom")\n'
+        "ValueError: boom\n"
+    )
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [creator])
+    write_log(workspace.logs, creator, status="started", run_id="run-1", created=early)
+    write_log(
+        workspace.logs,
+        fed,
+        status="started",
+        run_id="run-1",
+        created=early,
+        samples=[
+            SynthSample(n, error="ValueError('boom')", traceback=traceback)
+            for n in range(1, 6)
+        ]
+        + [SynthSample(n, score=1.0) for n in range(6, 9)],
+    )
+    # what the tends recorded while the worker was alive and its live row
+    # reported the five errors, and the operator's answer to them
+    observed_logs = observe_logs(workspace.logs)
+    alive = detect(
+        observe_tasks(synth_manifest([creator]), observed_logs),
+        observed_logs,
+        InFlight(
+            running=[
+                RunningWorker(
+                    worker="w1", identifiers=(creator.identifier,), pid=4242, host="h"
+                )
+            ]
+        ),
+        LiveFleet(
+            tasks={
+                creator.identifier: LiveTask(pid=4242, identifier=creator.identifier),
+                fed.identifier: LiveTask(
+                    pid=4242, identifier=fed.identifier, samples=LiveSamples(errored=5)
+                ),
+            }
+        ),
+        workers_dir=workspace.workers,
+        cache=ClassedCache(),
+    )
+    (batch,) = [batch for batch in alive.batches if batch.kind == "error"]
+    key = batch.class_key
+    recorded: list[tuple[str, dict[str, Any]]] = [
+        (OPENED, {"kind": "error", "substrate": False, "dynamic": True}),
+        (
+            INSTANCE,
+            {
+                "count": 5,
+                "refs": [instance.ref for instance in batch.instances],
+                "tasks": [fed.identifier],
+                "exemplar": "ValueError('boom')",
+            },
+        ),
+        (
+            RULING,
+            {
+                "disposition": "exclude",
+                "reason": "rollouts that hit the bug",
+                "by": "kaia",
+                "effect": "5 samples excluded from scoring",
+            },
+        ),
+    ]
+    for event, fields in recorded:
+        payload: dict[str, Any] = {"class": key, **fields}
+        append_event(workspace.journal, event, **payload)
+    # the worker was killed; the creator was resumed in a second `eval()` call
+    # and finished
+    write_log(workspace.logs, creator, run_id="run-2", created=later)
+    turn(workspace)
+    turn(workspace)
+
+    refused = sign(workspace)
+
+    assert OPEN_WINDOW in kinds(refused)
+    assert refused.signature is None
+    assert [caveat.decision for caveat in refused.turn.caveats] == []
+    assert not list(workspace.marks_runs.glob("*"))
+    assert "handed back for a fresh decision" in workspace.log.read_text()
+
+    monkeypatch.chdir(workspace.root)
+    excluded = run(
+        "rule", key, "--disposition", "exclude", "--by", "kaia", "--reason", "why"
+    )
+    scored = run(
+        "rule", key, "--disposition", "score", "--by", "kaia", "--reason", "why"
+    )
+    turn(workspace)
+    signed = sign(workspace)
+
+    assert excluded.exit_code != 0
+    assert "a log that never finished" in " ".join(excluded.output.split())
+    assert scored.exit_code == 0, scored.output
+    assert signed.blockers == []
+    assert signed.signature is not None
+    assert signed.signature.exceptions == (key,)
+    assert [
+        (caveat.subject, caveat.decision, caveat.effect)
+        for caveat in signed.turn.caveats
+    ] == [(key, "score", "5 samples scored as recorded")]
+    assert "excluded" not in workspace.anomalies.read_text()
 
 
 def test_a_log_that_will_not_read_is_refused_until_somebody_names_it(

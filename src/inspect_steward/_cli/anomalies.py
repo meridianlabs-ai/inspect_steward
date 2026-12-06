@@ -15,18 +15,18 @@ import click
 from .._anomaly.fold import Pending
 from .._anomaly.model import (
     SAMPLE_MARKS,
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     Disposition,
+    Outcome,
     Ruling,
-    dynamic_tasks_of,
     honest,
+    needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
-from .._evalset.observe import TaskState
 from .._tend.items import finding_label, precedent_line
-from .._tend.progress import Progress, display_keys
-from .._workspace import INSTANCE, OPENED, append_event
+from .._workspace import INSTANCE, OPENED, RESOLUTION, append_event
 
 DOCTRINE = (
     "an errored sample has exactly four honest answers — rerun, exclude, zero, "
@@ -64,48 +64,59 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     )
 
 
-def refuse_for_dynamic_tasks(
-    anomalies: Anomalies, progress: Progress, targets: list[str], decided: Disposition
+def refuse_out_of_reach(
+    anomalies: Anomalies,
+    stranded: Mapping[str, Sequence[str]],
+    named: Mapping[str, str],
+    targets: list[str],
+    decided: Disposition,
 ) -> None:
-    """Refuse a disposition that Steward cannot carry out for a dynamic task.
+    """Refuse a disposition that Steward cannot carry out for the samples of a class.
 
-    Called for the dispositions in `NEEDS_MANIFEST_TASK` (`rerun` and `zero`). `refuse_dishonest` checks a disposition against the kind of the class; this checks it against the tasks the samples of the class are in.
+    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into a log its worker left unfinished.
 
     Args:
         anomalies: The run's anomalies.
-        progress: The run's task rows, which say which tasks are dynamic.
+        stranded: Per class, the tasks whose abandoned log holds samples of it (`TendResult.stranded`).
+        named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
-        decided: The disposition, one of `NEEDS_MANIFEST_TASK`.
+        decided: The disposition.
 
     Raises:
-        click.ClickException: Naming the first class that has samples in a dynamic task, and those tasks.
+        click.ClickException: Naming the first class the disposition cannot be carried out for, and the tasks its samples are in.
     """
-    dynamic_tasks = {
-        row.identifier for row in progress.rows if row.state is TaskState.DYNAMIC
-    }
-    display = display_keys(progress)
-    cannot = (
-        "re-run samples"
-        if decided is Disposition.RERUN
-        else "run the scorer for a zero"
-    )
     for anomaly in anomalies.open:
-        if anomaly.class_key not in targets:
+        key = anomaly.class_key
+        if key not in targets:
             continue
-        dynamic = dynamic_tasks_of(anomaly, dynamic_tasks)
-        if dynamic:
-            # two dynamic tasks can have one display key, so say each once
-            tasks = ", ".join(
-                dict.fromkeys(display.get(task, task) for task in dynamic)
+        if needs_manifest_task(anomaly, decided):
+            cannot = (
+                "re-run samples"
+                if decided is Disposition.RERUN
+                else "run the scorer for a zero"
             )
             raise click.ClickException(
-                f"{decided.value} is refused for {anomaly.class_key}: its "
-                f"samples are in a dynamic task ({tasks}), which was added "
-                f"while the run was running and is not in the run's "
+                f"{decided.value} is refused for {key}: its samples are in a "
+                f"dynamic task ({_tasks(anomaly.evidence.tasks, named)}), which "
+                f"was added while the run was running and is not in the run's "
                 f"definition, and Steward can only {cannot} of a task in the "
                 f"definition — score and dismiss are the answers that fit, "
                 f"and exclude if the task has a scorer"
             )
+        if decided in WRITTEN_MARKS and key in stranded:
+            raise click.ClickException(
+                f"{decided.value} is refused for {key}: it has samples in a "
+                f"log that never finished ({_tasks(stranded[key], named)}). "
+                f"The worker writing it stopped, a dynamic task is not started "
+                f"again, and Steward does not write into an unfinished log, so "
+                f"the ruling could never be carried out for those samples — "
+                f"score and dismiss are the answers that fit"
+            )
+
+
+def _tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> str:
+    """Tasks by display key, each said once: two dynamic tasks can have one display key."""
+    return ", ".join(dict.fromkeys(named.get(task, task) for task in identifiers))
 
 
 def persist_windows(
@@ -113,10 +124,15 @@ def persist_windows(
 ) -> None:
     """Put the windows a decision applies to on the record, before the decision.
 
-    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write. Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, and an `instance` whose refs are all absorbed changes nothing.
+    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write — and their pending `unwritable` resolutions, which open a window too (the generation that holds samples an earlier mark could not be written for). Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, an `instance` whose refs are all absorbed changes nothing, and an `unwritable` whose refs have already left the ruled window moves nothing.
     """
     for entry in pending:
-        if entry.type in (OPENED, INSTANCE) and entry.fields.get("class") in targets:
+        if entry.fields.get("class") not in targets:
+            continue
+        if entry.type in (OPENED, INSTANCE) or (
+            entry.type == RESOLUTION
+            and entry.fields.get("outcome") == Outcome.UNWRITABLE.value
+        ):
             append_event(journal, entry.type, **entry.fields)
 
 
@@ -203,5 +219,6 @@ __all__ = [
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
+    "refuse_out_of_reach",
     "settled_ruling",
 ]
