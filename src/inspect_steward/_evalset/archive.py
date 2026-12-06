@@ -49,7 +49,7 @@ def restore_log(location: str, log_dir: str) -> str:
 
     The inverse, and what makes the archive a cache rather than only a graveyard: edit a task's args, launch, decide the edit was wrong, revert, launch again — the original identifier is back in the manifest and its log is sitting here, so satisfying it is a move rather than a re-run of a task that already ran (workflow.md §2.2).
 
-    **Only `launch` calls this, and only for an identifier the new manifest asks for.** A tend must not: `reconcile` archives orphans, and a converging loop that also un-archived would have two rules that can disagree about one file, which is a loop rather than a fixed point. Restoring is a decision about *desired state*, and desired state is committed at exactly one place.
+    **Only `launch` calls this, and only for an identifier the new manifest asks for and for the dynamic task logs that were written with its log.** A tend must not: `reconcile` archives orphans, and a converging loop that also un-archived would have two rules that can disagree about one file, which is a loop rather than a fixed point. Restoring is a decision about *desired state*, and desired state is committed at exactly one place.
 
     Args:
         location: The archived log, as `observe_logs` reported it from `archive_dir`.
