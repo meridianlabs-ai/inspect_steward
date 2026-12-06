@@ -295,7 +295,7 @@ class Summary:
     """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running."""
 
     orphans_running: list[str]
-    """Orphaned identifiers that still have a live worker. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act."""
+    """Orphaned identifiers that still have a live worker: a task a worker was given, and a dynamic task whose creator a worker was given. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act."""
 
     archiving: int
     """Logs being moved to the archive this turn."""
@@ -504,7 +504,8 @@ def reconcile(
 
     # a paused run makes no changes to itself, and a move is a change. Reaping
     # is not: it records what already happened, which stays true either way
-    archiving = [] if paused else _archiving(observed, running)
+    held = _orphans_running(observed, running)
+    archiving = [] if paused else _archiving(observed, set(held))
 
     actions: list[Action] = [ReapWorker(worker) for worker in inflight.departed]
     actions.extend(archiving)
@@ -517,6 +518,7 @@ def reconcile(
         summary=_summarize(
             observed,
             running=running,
+            orphans_running=held,
             workers=len(inflight.running),
             spawning=spawning,
             queued=len(queued),
@@ -600,15 +602,31 @@ def pour(
     )
 
 
-def _archiving(observed: ObservedTasks, running: set[str]) -> list[ArchiveLog]:
-    """Every log of every orphan, except the orphans something is still running.
+def _orphans_running(observed: ObservedTasks, running: set[str]) -> list[str]:
+    """The orphans a live worker is still writing, in observation order.
+
+    An orphan a worker was given, and a dynamic task's orphan whose creator a worker was given. A dynamic task is never given to a worker: its creator starts it inside its own `eval()` call, so the worker running a task that one of its creator logs belongs to (`TaskObservation.creator_logs`) is the worker writing its log. Holding the two on one rule is what makes a dynamic task's log leave the directory with its creator's log and not before it. That matters most straight after a launch that drops the creator: the launch asks the creator's worker to stop and does not wait for it to exit, so the tend it then runs meets both logs still being written.
+    """
+    return [
+        task.identifier
+        for task in observed.tasks
+        if task.state == TaskState.ORPHANED
+        and (
+            task.identifier in running
+            or any(log.identifier in running for log in task.creator_logs)
+        )
+    ]
+
+
+def _archiving(observed: ObservedTasks, held: AbstractSet[str]) -> list[ArchiveLog]:
+    """Every log of every orphan, except the orphans something is still running (`_orphans_running`).
 
     All of an orphan's attempts rather than only its current one: the identifier has left the definition entirely, so there is no attempt history left to reason about and leaving the superseded ones behind would defeat the point, which is that `logs/` holds the current definition's results and nothing else.
     """
     return [
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
-        if task.state == TaskState.ORPHANED and task.identifier not in running
+        if task.state == TaskState.ORPHANED and task.identifier not in held
         for attempt in _attempts(task)
     ]
 
@@ -1020,6 +1038,7 @@ def _summarize(
     observed: ObservedTasks,
     *,
     running: set[str],
+    orphans_running: list[str],
     workers: int,
     spawning: list[SpawnWorker],
     queued: int,
@@ -1054,7 +1073,7 @@ def _summarize(
         queued=queued,
         stalled=stalled,
         orphans=orphans,
-        orphans_running=[identifier for identifier in orphans if identifier in running],
+        orphans_running=orphans_running,
         archiving=archiving,
         unreadable=len(observed.unreadable),
         max_workers=pool.max_workers,
