@@ -128,6 +128,12 @@ class RunningWorker:
     `None` means the process exists but has not reached its `eval_set()` boundary yet — the window where it has no log and no discovery entry either. That makes the window a state a summary can report rather than something inferred from absence (execution.md, *The in-flight record is an accelerator*).
     """
 
+    started: str = ""
+    """When the spawn began, from the in-flight record, or empty for a worker the record does not hold.
+
+    What says which logs this process can have written: every log of an attempt is created after the process that runs it was spawned. A worker respawned for a task therefore did not write the logs its predecessor left, however new they are (`_tend.detect`). Empty means the instant is not known, and such a worker is taken to be able to have written any log of its tasks.
+    """
+
 
 @dataclass(frozen=True)
 class DepartedWorker:

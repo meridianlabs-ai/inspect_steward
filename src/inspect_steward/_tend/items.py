@@ -1319,7 +1319,7 @@ def _anomalies(
 
     The routing (workflow.md §12.5): an OPEN window is the agent's to investigate; an INVESTIGATING one is the agent's, informationally, so a fresh session does not re-open what the last one was mid-way through; a PROPOSED one is suppressed under **one consolidated item per live proposal** — the operator answers a decision, not a list; a RULED one produces nothing while the outcome is pending, because the tend applies the ruling itself and machinery in flight is not anyone's work; and a re-run that failed again is the operator's review, because it means the ruling's premise did not hold.
 
-    **An OPEN `limit:` window produces no item at all.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces.
+    **An OPEN `limit:` window produces no item, unless its samples were handed back.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces. A window that holds samples an `exclude` or a `zero` could not be written for (`_handed_back`) is not waiting for that conversation: somebody already decided, the decision was not carried out, and the item is what says so.
 
     **The id is the re-notification policy** twice over here: the generation is in it, so a recurrence after a ruling is a new item over the precedent; and the weight rides in an order-of-magnitude bucket, so a population crossing 10, 100, 1000 re-arms the edge without every new instance being news.
     """
@@ -1329,7 +1329,11 @@ def _anomalies(
         if anomaly.state is AnomalyState.PROPOSED and anomaly.proposal:
             covered.setdefault(anomaly.proposal, []).append(anomaly)
             continue
-        if anomaly.state is AnomalyState.OPEN and anomaly.kind == "limit":
+        if (
+            anomaly.state is AnomalyState.OPEN
+            and anomaly.kind == "limit"
+            and _handed_back(anomaly) is None
+        ):
             continue
         if anomaly.state is AnomalyState.OPEN and waiting_to_land(anomaly, landed):
             continue
@@ -1459,6 +1463,14 @@ One constant shared by the item and the collect window line so the two cannot wo
 """
 
 
+def _handed_back(anomaly: Anomaly) -> str | None:
+    """Why this window holds samples an earlier `exclude` or `zero` could not be written for (`_anomaly.fold.absorb`), or `None` where it holds none."""
+    resolution = anomaly.resolution
+    if resolution is None or resolution.outcome is not Outcome.UNWRITABLE:
+        return None
+    return resolution.detail
+
+
 def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     """One window's item, worded as the finding rather than as the window.
 
@@ -1469,13 +1481,10 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     base = _anomaly_id(anomaly)
     key = anomaly.class_key
     summary = anomaly_summary(anomaly, named)
-    if (
-        anomaly.resolution is not None
-        and anomaly.resolution.outcome is Outcome.UNWRITABLE
-    ):
+    if (why := _handed_back(anomaly)) is not None:
         # the samples were ruled before, and the window is back because that
-        # ruling could not be written for them; the detail says why
-        summary = f"{summary}; {anomaly.resolution.detail}"
+        # ruling could not be written for them
+        summary = f"{summary}; {why}"
     if construction(key):
         summary = f"{summary}; {CONSTRUCTION_NOTE}"
         action = f"steward rule '{key}' --disposition score --by agent --reason ..."

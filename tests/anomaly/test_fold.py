@@ -418,7 +418,7 @@ class TestAbsorb:
             )
         ]
 
-        pending = absorb(read_anomalies([]), census, {})
+        pending = absorb(read_anomalies([]), census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         assert pending[1].fields["count"] == 3
@@ -431,9 +431,9 @@ class TestAbsorb:
 
     def test_absorbing_the_same_census_twice_journals_nothing(self) -> None:
         census = [batch(inst(sample_id="s1"), inst(sample_id="s2"))]
-        first = absorb(read_anomalies([]), census, {})
+        first = absorb(read_anomalies([]), census, {}, abandoned=frozenset())
 
-        second = absorb(folded([], first), census, {})
+        second = absorb(folded([], first), census, {}, abandoned=frozenset())
 
         assert second == []
 
@@ -441,7 +441,7 @@ class TestAbsorb:
         census = [batch(*(inst(sample_id=f"s{n}") for n in range(5)))]
         state = read_anomalies([opened(), instance(count=3)])
 
-        pending = absorb(state, census, {})
+        pending = absorb(state, census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [INSTANCE]
         assert pending[0].fields["count"] == 2
@@ -451,9 +451,9 @@ class TestAbsorb:
     def test_task_attempts_dedupe_by_ref(self) -> None:
         cls = "task:no-log-exit:ModuleNotFoundError@work/evalset.py:<module>"
         census = [batch(inst(cls, eval_id="w1"), inst(cls, eval_id="w2", task="taskB"))]
-        first = absorb(read_anomalies([]), census, {})
+        first = absorb(read_anomalies([]), census, {}, abandoned=frozenset())
 
-        second = absorb(folded([], first), census, {})
+        second = absorb(folded([], first), census, {}, abandoned=frozenset())
 
         assert [p.type for p in first] == [OPENED, INSTANCE]
         assert sorted(first[1].fields["refs"]) == ["taskA@w1", "taskB@w2"]
@@ -462,7 +462,7 @@ class TestAbsorb:
     def test_sample_evidence_is_capped_but_counts_are_not(self) -> None:
         census = [batch(*(inst(sample_id=f"s{n:03d}") for n in range(50)))]
 
-        pending = absorb(read_anomalies([]), census, {})
+        pending = absorb(read_anomalies([]), census, {}, abandoned=frozenset())
 
         assert pending[1].fields["count"] == 50
         assert len(pending[1].fields["samples"]) == SAMPLE_CAP
@@ -473,7 +473,9 @@ class TestAbsorb:
         cls = "error:NoCredentialsError@aiobotocore/credentials.py:load"
         census = [batch(inst(cls), substrate=True)]
 
-        state = folded([], absorb(read_anomalies([]), census, {}))
+        state = folded(
+            [], absorb(read_anomalies([]), census, {}, abandoned=frozenset())
+        )
 
         assert state.open[0].substrate is True
 
@@ -486,7 +488,9 @@ class TestDynamicClasses:
     def test_dynamic_travels_from_census_to_window(self) -> None:
         census = [batch(inst(self.DYNAMIC), dynamic=True), batch(inst(CLASS))]
 
-        state = folded([], absorb(read_anomalies([]), census, {}))
+        state = folded(
+            [], absorb(read_anomalies([]), census, {}, abandoned=frozenset())
+        )
 
         assert {one.class_key: one.dynamic for one in state.open} == {
             self.DYNAMIC: True,
@@ -495,7 +499,10 @@ class TestDynamicClasses:
 
     def test_the_next_generation_is_dynamic_too(self) -> None:
         first = absorb(
-            read_anomalies([]), [batch(inst(self.DYNAMIC), dynamic=True)], {}
+            read_anomalies([]),
+            [batch(inst(self.DYNAMIC), dynamic=True)],
+            {},
+            abandoned=frozenset(),
         )
         events = as_events(first, T0) + [ruling(self.DYNAMIC, disposition="score")]
         census = [
@@ -506,7 +513,9 @@ class TestDynamicClasses:
             )
         ]
 
-        state = folded(events, absorb(read_anomalies(events), census, {}))
+        state = folded(
+            events, absorb(read_anomalies(events), census, {}, abandoned=frozenset())
+        )
 
         (recurrence,) = state.open
         assert (recurrence.generation, recurrence.dynamic) == (2, True)
@@ -628,7 +637,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [RESOLUTION]
         assert pending[0].fields["outcome"] == "reran_failed"
@@ -652,7 +661,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -671,7 +680,7 @@ class TestRoutingAfterARuling:
         ]
         census = [batch(inst(sample_id="s2", created=T0))]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -688,7 +697,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -712,7 +721,7 @@ class TestRoutingAfterARuling:
         ]
         census = [batch(inst(cls, eval_id="w2", task="taskA", created=T2))]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         assert pending[0].fields["refs"] == ["taskA@w2"]
@@ -749,7 +758,9 @@ class TestRoutingAfterARuling:
             eval_id="ev2",
         )
 
-        pending = absorb(read_anomalies(events), [batch(again)], {})
+        pending = absorb(
+            read_anomalies(events), [batch(again)], {}, abandoned=frozenset()
+        )
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         state = folded(events, pending)
@@ -768,9 +779,9 @@ class TestRoutingAfterARuling:
                 inst(eval_id="ev2", sample_id="s1", created=T2),
             )
         ]
-        first = absorb(read_anomalies(events), census, {})
+        first = absorb(read_anomalies(events), census, {}, abandoned=frozenset())
 
-        second = absorb(folded(events, first), census, {})
+        second = absorb(folded(events, first), census, {}, abandoned=frozenset())
 
         assert [p.type for p in first] == [RESOLUTION]
         assert second == []
@@ -787,7 +798,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
 
-        pending = absorb(read_anomalies(events), [], health)
+        pending = absorb(read_anomalies(events), [], health, abandoned=frozenset())
 
         assert [p.type for p in pending] == [RESOLUTION]
         assert pending[0].fields["outcome"] == "reran_passed"
@@ -801,7 +812,7 @@ class TestResolutionDetection:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"]), ruling(ts=T2)]
         health = {"taskA": TaskHealth(complete=True, settled=T1)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, abandoned=frozenset()) == []
 
     def test_new_instances_hold_the_pass_back(self) -> None:
         events = [
@@ -817,7 +828,7 @@ class TestResolutionDetection:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, health)
+        pending = absorb(read_anomalies(events), census, health, abandoned=frozenset())
 
         # the re-run failed; recovered-looking tasks do not make it a pass
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
@@ -839,10 +850,10 @@ class TestResolutionDetection:
             )
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
-        first = absorb(read_anomalies(events), census, health)
+        first = absorb(read_anomalies(events), census, health, abandoned=frozenset())
         after = folded(events, first)
 
-        second = absorb(after, census, health)
+        second = absorb(after, census, health, abandoned=frozenset())
 
         assert [p.fields.get("outcome") for p in first] == ["reran_failed"]
         assert second == []
@@ -875,7 +886,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T4)}
 
-        pending = absorb(read_anomalies(events), census, health)
+        pending = absorb(read_anomalies(events), census, health, abandoned=frozenset())
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_passed"]
 
@@ -891,7 +902,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T0)}
 
-        pending = absorb(read_anomalies(events), [], health)
+        pending = absorb(read_anomalies(events), [], health, abandoned=frozenset())
 
         assert [p.type for p in pending] == [RESOLUTION]
         state = folded(events, pending)
@@ -905,13 +916,13 @@ class TestResolutionDetection:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"])]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, abandoned=frozenset()) == []
 
     def test_an_incomplete_task_holds_everything_back(self) -> None:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"]), ruling(ts=T1)]
         health = {"taskA": TaskHealth(complete=False)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, abandoned=frozenset()) == []
 
 
 class TestWarmBoundaries:
@@ -942,7 +953,9 @@ class TestWarmBoundaries:
         )
         census = [batch(inst(sample_id="s1", created=T0), fresh)]
 
-        pending = absorb(read_anomalies(events), census, {}, warm)
+        pending = absorb(
+            read_anomalies(events), census, {}, warm, abandoned=frozenset()
+        )
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         assert folded(events, pending).open[0].failed_resolutions == 1
@@ -985,8 +998,20 @@ class TestWarmBoundaries:
             tasks=frozenset({"taskB"}),
         )
 
-        partial = absorb(read_anomalies(events), census, health, self.applied(one))
-        whole = absorb(read_anomalies(events), census, health, self.applied(one, other))
+        partial = absorb(
+            read_anomalies(events),
+            census,
+            health,
+            self.applied(one),
+            abandoned=frozenset(),
+        )
+        whole = absorb(
+            read_anomalies(events),
+            census,
+            health,
+            self.applied(one, other),
+            abandoned=frozenset(),
+        )
 
         assert partial == []
         assert [p.fields.get("outcome") for p in whole] == ["reran_passed"]
@@ -1014,8 +1039,10 @@ class TestWarmBoundaries:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T4)}
 
-        held = absorb(read_anomalies(events), [], health)
-        rearmed = absorb(read_anomalies([*events, ruling(ts=T3)]), [], health)
+        held = absorb(read_anomalies(events), [], health, abandoned=frozenset())
+        rearmed = absorb(
+            read_anomalies([*events, ruling(ts=T3)]), [], health, abandoned=frozenset()
+        )
 
         assert held == []
         assert [p.fields.get("outcome") for p in rearmed] == ["reran_passed"]

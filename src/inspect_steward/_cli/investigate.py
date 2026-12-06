@@ -14,8 +14,10 @@ from .._workspace import INVESTIGATING, append_event
 from .anomalies import (
     listed,
     match_class,
+    open_beyond,
     open_classes,
     persist_windows,
+    settled_exactly,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
@@ -54,14 +56,17 @@ def investigate_command(class_key: str, note: str, by: str) -> None:
 
 
 def _matched(anomalies: Anomalies, token: str) -> str:
-    matched = match_class(open_classes(anomalies), token)
-    if matched is not None:
-        return matched
-    settled = settled_ruling(anomalies, token)
+    settled = settled_exactly(anomalies, token)
+    if settled is None:
+        matched = match_class(open_classes(anomalies), token)
+        if matched is not None:
+            return matched
+        settled = settled_ruling(anomalies, token)
     if settled is not None:
         raise click.ClickException(
             f"'{token}' is already settled — ruled {settled.disposition.value} "
             f"by {settled.by} at {settled.ts}. There is nothing to investigate"
+            + open_beyond(anomalies, token)
         )
     keys = open_classes(anomalies)
     shown = "\n".join(listed(keys)) if keys else "  (none are open)"

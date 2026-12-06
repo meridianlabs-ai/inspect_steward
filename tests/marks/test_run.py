@@ -17,7 +17,12 @@ from inspect_steward._anomaly.applied import RULING_APPLIED, read_applied
 from inspect_steward._anomaly.fold import read_anomalies
 from inspect_steward._anomaly.model import Anomalies, AnomalyState, Disposition
 from inspect_steward._evalset.instances import Instance
-from inspect_steward._evalset.observe import ObservedTasks, TaskObservation, TaskState
+from inspect_steward._evalset.observe import (
+    ObservedTasks,
+    RunMatch,
+    TaskObservation,
+    TaskState,
+)
 from inspect_steward._marks import MARK_ATTEMPTS, Target, read_runs, resolve_runs
 from inspect_steward._marks.edit import provenance
 from inspect_steward._marks.run import (
@@ -53,6 +58,7 @@ from ..anomaly.test_rulings import (
     attempt,
     census,
     inst,
+    manifest_row,
     over,
     workspace_at,
 )
@@ -429,11 +435,14 @@ def excluded(*instances: Instance) -> Anomalies:
     )
 
 
-def landed() -> ObservedTasks:
+def landed(location: str = "logs/a.eval") -> ObservedTasks:
     return ObservedTasks(
         tasks=[
             TaskObservation(
-                identifier=IDENT, state=TaskState.COMPLETE, task=None, current=attempt()
+                identifier=IDENT,
+                state=TaskState.COMPLETE,
+                task=manifest_row(),
+                current=attempt(location),
             )
         ]
     )
@@ -460,11 +469,17 @@ def test_a_log_still_being_written_defers_the_run(tmp_path: Path) -> None:
     sample = inst("s1")
     writing = ObservedTasks(
         tasks=[
+            # as the directory read reports a dynamic task whose creator's log
+            # is a manifest task's: no manifest row, and matched to the run
             TaskObservation(
                 identifier=IDENT,
                 state=TaskState.DYNAMIC,
                 task=None,
                 current=replace(attempt(), status="started"),
+                creator_logs=(
+                    replace(attempt("logs/creator.eval"), identifier="creator"),
+                ),
+                run_match=RunMatch.MATCHED,
             )
         ]
     )
@@ -537,16 +552,7 @@ def test_an_instance_no_longer_in_the_results_is_not_a_target(
         census(sample),
         anomalies=excluded(sample),
         running=(),
-        observed=ObservedTasks(
-            tasks=[
-                TaskObservation(
-                    identifier=IDENT,
-                    state=TaskState.COMPLETE,
-                    task=None,
-                    current=attempt("logs/b.eval"),
-                )
-            ]
-        ),
+        observed=landed("logs/b.eval"),
     )
 
     assert read_runs(workspace.marks_runs) == {}

@@ -18,6 +18,7 @@ A task completing is the run happening; a task retried because its worker died i
 from dataclasses import dataclass, field
 from typing import cast
 
+from .._anomaly.model import Outcome
 from .._workspace import (
     ACKNOWLEDGED,
     ACTION,
@@ -31,6 +32,7 @@ from .._workspace import (
     RAISED,
     RAMP_HELD,
     RAMP_RESUMED,
+    RESOLUTION,
     RESUMED,
     RULING,
     SIGNOFF,
@@ -54,6 +56,7 @@ _ADMITTED = frozenset(
         LAUNCHED,
         NOTED,
         RULING,
+        RESOLUTION,
         SIGNOFF,
     }
 )
@@ -187,6 +190,21 @@ def _describe(event: JournalEvent) -> str:
         if effect:
             line += f" ({effect})"
         return f"{line} · `{class_key}`"
+    if event.type == RESOLUTION:
+        # one outcome only: the samples a ruling could not be written for,
+        # handed back for a fresh decision. It undoes part of the ruled line
+        # above it, so a history without it says the ruling stands for samples
+        # it no longer covers. A re-run's outcome is the run happening, and is
+        # read off the ruled and applied lines
+        class_key = _text(payload, "class")
+        detail = _text(payload, "detail")
+        handed_back = _text(payload, "outcome") == Outcome.UNWRITABLE.value
+        if not handed_back or not class_key or not detail:
+            return ""
+        return (
+            f"handed back for a fresh decision on {finding_label(class_key)}: "
+            f"{detail} · `{class_key}`"
+        )
     if event.type == SIGNOFF:
         # the last line of the story, and the one a reader arriving months
         # later is looking for: who accepted these numbers, and what they

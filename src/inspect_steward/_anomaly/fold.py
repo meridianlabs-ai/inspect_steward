@@ -11,7 +11,7 @@ Two halves, one discipline. `read_anomalies` replays the journal into `Anomalies
 **Tasks heal mechanically; samples never do.** An un-ruled `task:` window resolves itself (`reran_passed`) once every involved task is `COMPLETE` again and the class has gone quiet — Steward already respawns workers without asking, and a transient death that its own retry absorbed must not gate signoff. Sample, limit, and score windows never auto-resolve: their residue is in the data, and the four-answer question stands until an operator rules (workflow.md §12).
 """
 
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -567,7 +567,8 @@ def absorb(
     batches: Sequence[InstanceBatch],
     health: Mapping[str, TaskHealth],
     applied: Applied | None = None,
-    abandoned: Set[str] = frozenset(),
+    *,
+    abandoned: Set[str],
 ) -> list[Pending]:
     """Diff a turn's detection against the fold: the events this turn owes.
 
@@ -624,6 +625,28 @@ def covered_refs(anomaly: Anomaly, ruling_ts: str) -> frozenset[str]:
     """
     return anomaly.refs | frozenset(
         ref for ref, ts in anomaly.failed_refs.items() if not _after(ts, ruling_ts)
+    )
+
+
+def unwritable_tasks(
+    windows: Iterable[Anomaly], stranded: Mapping[str, str]
+) -> tuple[str, ...]:
+    """The tasks whose abandoned log holds samples that a ruling made now on these windows would cover.
+
+    What refuses an `exclude` or a `zero`: neither can be written into an abandoned log, so a ruling that covered such a sample would be handed straight back (`_unwritable`). Asked of the windows a ruling would close and never of the class key: a class outlives its windows, and the abandoned log stays in the directory for good, so a sample an earlier window settled would otherwise refuse the mark for every later window of the class.
+
+    Args:
+        windows: The windows a ruling would close: the class's windows that are not terminal.
+        stranded: The class's samples in an abandoned log, ref to task (`_tend.detect.Detection.stranded`).
+
+    Returns:
+        The tasks, each once, in the order `stranded` holds their samples. Empty where the ruling would cover no sample in an abandoned log.
+    """
+    covered = frozenset[str]().union(
+        *(anomaly.refs | anomaly.failed_refs.keys() for anomaly in windows)
+    )
+    return tuple(
+        dict.fromkeys(task for ref, task in stranded.items() if ref in covered)
     )
 
 
@@ -911,4 +934,5 @@ __all__ = [
     "covered_refs",
     "read_anomalies",
     "unapplied",
+    "unwritable_tasks",
 ]

@@ -6,7 +6,7 @@ Optional ceremony, never a gate: with no agent, classes stand alone and `steward
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import click
@@ -24,11 +24,13 @@ from .._workspace import PROPOSAL, append_event
 from .anomalies import (
     listed,
     match_class,
+    open_beyond,
     open_classes,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
     refuse_out_of_reach,
+    settled_exactly,
     settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
@@ -157,14 +159,17 @@ def _generation(anomalies: Anomalies, key: str) -> int:
 
 
 def _matched(anomalies: Anomalies, token: str) -> str:
-    matched = match_class(open_classes(anomalies), token)
-    if matched is not None:
-        return matched
-    settled = settled_ruling(anomalies, token)
+    settled = settled_exactly(anomalies, token)
+    if settled is None:
+        matched = match_class(open_classes(anomalies), token)
+        if matched is not None:
+            return matched
+        settled = settled_ruling(anomalies, token)
     if settled is not None:
         raise click.ClickException(
             f"'{token}' is already settled — ruled {settled.disposition.value} "
             f"by {settled.by} at {settled.ts}. There is nothing to propose"
+            + open_beyond(anomalies, token)
         )
     keys = open_classes(anomalies)
     shown = "\n".join(listed(keys)) if keys else "  (none are open)"
@@ -173,7 +178,7 @@ def _matched(anomalies: Anomalies, token: str) -> str:
 
 def _refused(
     anomalies: Anomalies,
-    stranded: Mapping[str, Sequence[str]],
+    stranded: Mapping[str, Mapping[str, str]],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,

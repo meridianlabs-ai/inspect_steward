@@ -12,7 +12,7 @@ from pathlib import Path
 
 import click
 
-from .._anomaly.fold import Pending
+from .._anomaly.fold import Pending, unwritable_tasks
 from .._anomaly.model import (
     SAMPLE_MARKS,
     WRITTEN_MARKS,
@@ -66,7 +66,7 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
 
 def refuse_out_of_reach(
     anomalies: Anomalies,
-    stranded: Mapping[str, Sequence[str]],
+    stranded: Mapping[str, Mapping[str, str]],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,
@@ -75,9 +75,11 @@ def refuse_out_of_reach(
 
     `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into a log its worker left unfinished.
 
+    Both are asked of the open windows, which hold the samples the ruling would cover. A sample of the class that an earlier ruling settled is not covered again, so where it is refuses nothing.
+
     Args:
         anomalies: The run's anomalies.
-        stranded: Per class, the tasks whose abandoned log holds samples of it (`TendResult.stranded`).
+        stranded: Per class, the samples in an abandoned log, ref to task (`TendResult.stranded`).
         named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
         decided: The disposition.
@@ -103,10 +105,15 @@ def refuse_out_of_reach(
                 f"definition — score and dismiss are the answers that fit, "
                 f"and exclude if the task has a scorer"
             )
-        if decided in WRITTEN_MARKS and key in stranded:
+        unwritable = (
+            unwritable_tasks([anomaly], stranded.get(key, {}))
+            if decided in WRITTEN_MARKS
+            else ()
+        )
+        if unwritable:
             raise click.ClickException(
                 f"{decided.value} is refused for {key}: it has samples in a "
-                f"log that never finished ({_tasks(stranded[key], named)}). "
+                f"log that never finished ({_tasks(unwritable, named)}). "
                 f"The worker writing it stopped, a dynamic task is not started "
                 f"again, and Steward does not write into an unfinished log, so "
                 f"the ruling could never be carried out for those samples — "
@@ -204,6 +211,34 @@ def settled_ruling(anomalies: Anomalies, token: str) -> Ruling | None:
     return max(matched, key=lambda anomaly: anomaly.generation).ruling
 
 
+def settled_exactly(anomalies: Anomalies, token: str) -> Ruling | None:
+    """The ruling in force on the class whose whole key is this token, where that class has no open window.
+
+    Asked before a token is matched against the open classes. A token that is a class's whole key names that class, open or settled. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named.
+    """
+    if any(anomaly.class_key == token for anomaly in anomalies.open):
+        return None
+    matched = [
+        anomaly
+        for anomaly in anomalies.settled
+        if anomaly.class_key == token and anomaly.ruling is not None
+    ]
+    if not matched:
+        return None
+    return max(matched, key=lambda anomaly: anomaly.generation).ruling
+
+
+def open_beyond(anomalies: Anomalies, token: str) -> str:
+    """What a refusal over a settled class adds where open classes have keys that begin with its key: those classes, to be named whole. Empty where there are none."""
+    longer = [key for key in open_classes(anomalies) if key.startswith(f"{token}:")]
+    if not longer:
+        return ""
+    return (
+        "\nThese open classes are different classes whose key begins with it; "
+        "name one by its whole key:\n" + "\n".join(listed(longer))
+    )
+
+
 def precedent_lines(anomaly: Anomaly) -> list[str]:
     """Prior rulings on this class, as the short lines a decision is shown beside."""
     return [precedent_line(ruling, anomaly.class_key) for ruling in anomaly.precedent]
@@ -215,10 +250,12 @@ __all__ = [
     "listed",
     "match_class",
     "match_task",
+    "open_beyond",
     "open_classes",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
     "refuse_out_of_reach",
+    "settled_exactly",
     "settled_ruling",
 ]

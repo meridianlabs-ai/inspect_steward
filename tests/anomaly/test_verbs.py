@@ -41,7 +41,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     create_workspace(tmp_path, git=False)
     done = DONE
     workspace, _ = prepared(tmp_path, [done])
-    write_log(workspace.logs, done)
+    write_log(workspace.logs, done, run_id="run-1")
     opened(workspace, CLASS_A, count=3)
     opened(workspace, CLASS_B, count=2)
     monkeypatch.chdir(workspace.root)
@@ -380,8 +380,10 @@ class TestRule:
         refused: bool,
         workspace: Workspace,
     ) -> None:
+        # added by the `eval()` call that wrote the manifest task's log, which
+        # is what makes it a dynamic task of this run
         rollouts = SynthTask("rollouts", fed=True)
-        write_log(workspace.logs, rollouts)
+        write_log(workspace.logs, rollouts, run_id="run-1")
         key = "error:ValueError@evals/rollouts.py:solve:dynamic"
         opened(
             workspace,
@@ -1168,6 +1170,107 @@ class TestDynamicTaskLogs:
         assert rulings(workspace) == []
         assert self.rule(key, "score")[0] == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == ["score"]
+
+    def test_a_mark_is_taken_for_a_later_window_of_a_class_with_an_abandoned_sample(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What refuses an `exclude` is a sample the ruling would cover. The abandoned log stays in the directory for good, and the sample in it was settled by an earlier ruling, so a later failure of the same class in a finished log can be excluded."""
+        create_workspace(tmp_path, git=False)
+        other = SynthTask("survey", samples=2)
+        later = SynthTask("rollouts", args={"n": 2}, samples=2, fed=True)
+        workspace, _ = prepared(tmp_path, [self.CREATOR, other])
+        traceback = (
+            "Traceback (most recent call last):\n"
+            '  File "/app/evals/rollouts.py", line 10, in solve\n'
+            '    raise ValueError("boom")\n'
+            "ValueError: boom\n"
+        )
+        failed = SynthSample(1, error="ValueError('boom')", traceback=traceback)
+        early, resumed = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
+        # the first `eval()` call was killed with a failed rollout in its
+        # unfinished log, and the creator was resumed and finished
+        write_log(
+            workspace.logs,
+            self.CREATOR,
+            status="started",
+            run_id="run-1",
+            created=early,
+        )
+        write_log(
+            workspace.logs,
+            self.FED,
+            status="started",
+            run_id="run-1",
+            created=early,
+            samples=[failed, SynthSample(2, score=1.0)],
+        )
+        write_log(workspace.logs, self.CREATOR, run_id="run-2", created=resumed)
+        monkeypatch.chdir(workspace.root)
+        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        assert self.rule(key, "score")[0] == 0
+        # the same failure, in a rollout of another task that finished
+        write_log(workspace.logs, other, run_id="run-9", created=resumed)
+        write_log(
+            workspace.logs,
+            later,
+            run_id="run-9",
+            created=resumed,
+            samples=[failed, SynthSample(2, score=1.0)],
+        )
+
+        code, output = self.rule(key, "exclude")
+
+        assert code == 0, output
+        assert [entry["disposition"] for entry in rulings(workspace)] == [
+            "score",
+            "exclude",
+        ]
+
+    @pytest.mark.parametrize("verb", ["rule", "propose", "investigate"])
+    def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(
+        self, verb: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`limit:operator` is the manifest tasks' class and the start of the dynamic tasks' key. Once it is settled, typing the same command again must say so, and must not act on the dynamic tasks' class."""
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [self.CREATOR])
+        killed = SynthSample(1, limit="operator", limit_reason="killed", score=0.0)
+        write_log(
+            workspace.logs,
+            self.CREATOR,
+            run_id="run-1",
+            samples=[killed, *(SynthSample(n, score=1.0) for n in (2, 3, 4))],
+        )
+        write_log(
+            workspace.logs,
+            self.FED,
+            run_id="run-1",
+            samples=[killed, SynthSample(2, score=1.0), SynthSample(3, score=1.0)],
+        )
+        monkeypatch.chdir(workspace.root)
+        assert self.rule("limit:operator", "exclude")[0] == 0
+
+        code, output = run(
+            verb,
+            "limit:operator",
+            *{
+                "rule": ["--disposition", "exclude", "--by", "kaia", "--reason", "why"],
+                "propose": ["--action", "exclude", "--reason", "why"],
+                "investigate": ["--note", "looking"],
+            }[verb],
+        )
+        output = " ".join(output.split())
+
+        assert code != 0
+        assert "'limit:operator' is already settled" in output
+        assert "limit:operator:dynamic" in output
+        assert [entry["class"] for entry in rulings(workspace)] == ["limit:operator"]
+        assert not [
+            event
+            for event in read_journal(workspace.journal).events
+            if event.type == PROPOSAL
+            or event.payload.get("class") == "limit:operator:dynamic"
+            and event.type not in (OPENED, INSTANCE)
+        ]
 
 
 class TestWhatAnAgentMayDecideAlone:

@@ -416,12 +416,46 @@ def composed_effect(
             for anomaly in anomalies.open
             if anomaly.class_key == key
         )
+    return effect_sentence(decided, count)
+
+
+def effect_sentence(decided: Disposition, count: int) -> str:
+    """The sentence a sample mark composes over a number of samples: `2 samples excluded from scoring`.
+
+    Args:
+        decided: One of `SAMPLE_MARKS`.
+        count: The samples the mark covers.
+    """
     plural = "" if count == 1 else "s"
     if decided is Disposition.EXCLUDE:
         return f"{count} sample{plural} excluded from scoring"
     if decided is Disposition.ZERO:
         return f"{count} sample{plural} scored zero"
     return f"{count} sample{plural} scored as recorded"
+
+
+def standing_effect(ruling: Ruling, count: int) -> str:
+    """A ruling's effect as it stands now, over the samples it still covers in the data.
+
+    A ruling records its effect once, when it is made, and the samples it covers can change afterwards: some are handed back because the mark could not be written for them (`fold.absorb`), some are re-run, some leave the run with their log. A count recorded then would go on being printed in `anomalies.md`, the document a signature refers to, beside a scope line that counts what is covered now.
+
+    So a sentence Steward composed is composed again over the current count. One an operator wrote (`--effect`, and every `accept`) is theirs and stays word for word: it is recognised by not being a sentence `effect_sentence` composes for this disposition.
+
+    Args:
+        ruling: The ruling in force.
+        count: The samples the decision covers in the data now.
+
+    Returns:
+        The sentence to print for the ruling, or empty where the ruling recorded none.
+    """
+    number = ruling.effect.partition(" ")[0]
+    if (
+        ruling.disposition in SAMPLE_MARKS
+        and number.isdecimal()
+        and ruling.effect == effect_sentence(ruling.disposition, int(number))
+    ):
+        return effect_sentence(ruling.disposition, count)
+    return ruling.effect
 
 
 __all__ = [
@@ -443,6 +477,8 @@ __all__ = [
     "Resolution",
     "Ruling",
     "composed_effect",
+    "effect_sentence",
     "honest",
     "needs_manifest_task",
+    "standing_effect",
 ]

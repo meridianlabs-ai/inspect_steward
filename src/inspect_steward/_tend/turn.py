@@ -431,12 +431,12 @@ class TendResult:
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
 
-    stranded: dict[str, tuple[str, ...]] = field(
-        default_factory=dict[str, tuple[str, ...]]
+    stranded: dict[str, dict[str, str]] = field(
+        default_factory=dict[str, dict[str, str]]
     )
-    """Per class, the dynamic tasks whose abandoned log holds samples of it (`detect.Detection.stranded`).
+    """Per class, its samples in an abandoned log, ref to the dynamic task (`detect.Detection.stranded`).
 
-    An abandoned log is one a dynamic task's worker left unfinished. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` for a class named here.
+    An abandoned log is one a dynamic task's worker left unfinished. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
     """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
@@ -1233,6 +1233,7 @@ def _turn(
         workers_dir=workspace.workers,
         cache=classed,
         findings=found.instances,
+        findings_unread=bool(found.unreadable),
         memory_before=history.memory[-1] if history.memory else None,
     )
     if detection.unreadable or found.unreadable:
@@ -1281,7 +1282,7 @@ def _turn(
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
     stranded = detection.stranded
     policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, affected, stranded
+        anomalies, settings.preauthorized, affected, stranded=stranded
     )
     if policy:
         anomalies = read_anomalies(
@@ -1347,6 +1348,7 @@ def _turn(
         _current_locations(observed),
         reused,
         applied=applied,
+        sight=detection.sight,
     )
 
     result = TendResult(
@@ -1405,7 +1407,7 @@ def _turn(
             _current_locations(observed),
             _cleared(observed),
             reused,
-            folded.pending,
+            marks=folded.marks,
         ),
         signature=history.signature,
         launched=history.launched,
@@ -1462,6 +1464,9 @@ def _turn(
                 f"handed back for a fresh decision on {entry.fields['class']}: "
                 f"{entry.fields['detail']}",
             )
+            # part of what happened to this run, which the history this turn
+            # writes reports (`history._describe`), so the journal is read again
+            acted.journalled = True
 
     # the standing pre-authorizations the shared path computed become ordinary
     # rulings now, before the applier reads the fold, so a pattern's ruling
@@ -1490,6 +1495,7 @@ def _turn(
                 _current_locations(observed),
                 reused,
                 applied=applied,
+                sight=detection.sight,
             ),
         )
 
@@ -1538,6 +1544,7 @@ def _turn(
                 _current_locations(observed),
                 reused,
                 applied=read_applied(history.events),
+                sight=detection.sight,
             ),
         )
     result = _projected(
