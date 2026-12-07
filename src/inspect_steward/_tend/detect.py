@@ -222,15 +222,15 @@ def _abandoned(
 
     A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone, and it stays abandoned whatever is spawned afterwards: a respawned worker is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
 
-    Judged per log, from that log's own creator logs, so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`RunMatch.MATCHED`): one kept because its creator's log may be the unreadable one has no creator log to judge it by, and its samples are not in the census either way (`_tracked`).
+    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`TaskObservation.run_dynamic`): one kept because the log it belongs with may be the unreadable one has no log of a manifest task to judge it by, and its samples are not in the census either way (`_tracked`).
     """
     return frozenset(
         attempt.location
         for task in observed.tasks
-        if task.state is TaskState.DYNAMIC and task.run_match is RunMatch.MATCHED
+        if task.run_dynamic
         for attempt in task.attempts
         if attempt.status == "started"
-        and not _being_written(attempt, task.creator_logs, inflight, fleet)
+        and not _being_written(attempt, task.call_logs, inflight, fleet)
     )
 
 

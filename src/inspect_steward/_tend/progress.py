@@ -26,6 +26,7 @@ from .._evalset.observe import (
     RunMatch,
     TaskObservation,
     TaskState,
+    belongs_to_run,
 )
 from .._util.size import format_bytes
 from .._worker import (
@@ -197,9 +198,9 @@ class TaskProgress:
     def run_dynamic(self) -> bool:
         """Whether this row's samples are the run's dynamic work: the row of a dynamic task whose log is known to belong to the run (`TaskObservation.run_dynamic`).
 
-        These are the rows whose errored samples are classed, so they are the rows the dynamic clause of the totals line and the scoring note's sentence about dynamic tasks are over. Never true of a row that is `counted`, since the two read one state.
+        These are the rows whose errored samples are classed, so they are the rows the dynamic clause of the totals line and the scoring note's sentence about dynamic tasks are over. Never true of a row that is `counted`: only a dynamic task has a match, and its state is `DYNAMIC` whenever the match says it belongs.
         """
-        return self.state is TaskState.DYNAMIC and self.run_match is RunMatch.MATCHED
+        return belongs_to_run(self.run_match)
 
 
 def task_progress(

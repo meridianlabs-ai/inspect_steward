@@ -371,3 +371,34 @@ def test_a_status_writes_nothing_about_an_unplaced_row(
     status(workspace)
 
     assert not workspace.log.exists()
+
+
+def test_a_dropped_task_s_item_says_when_its_worker_s_dynamic_logs_stay_with_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dynamic task's log is kept through every task its worker ran, so dropping the task that added it does not remove it while another task of that worker is in the definition.
+
+    A log does not record which task added a dynamic task, only the `eval()` call that wrote it. The item for the dropped task says the dynamic task's log stays, because nothing else explains why it is still in the results.
+    """
+    create_workspace(tmp_path, git=False)
+    kept, dropped = SynthTask("kept", samples=400), SynthTask("search", samples=400)
+    added = fed(0)
+    workspace, _ = prepared(tmp_path, [kept])
+    for task in (kept, dropped, added):
+        write_running_eval(workspace.logs, task, run_id="run-1")
+    working(monkeypatch, (kept, dropped))
+    reporting(
+        monkeypatch,
+        LiveFleet(tasks={task.identifier: row(task, 9) for task in (kept, dropped)}),
+    )
+
+    result = turn(workspace)
+
+    (item,) = [item for item in result.items if item.kind == ORPHAN_RUNNING]
+    assert item.subject == dropped.identifier
+    assert (
+        "the log of 1 dynamic task its worker ran stays with the run after that, "
+        "because the worker also ran a task the definition still names"
+    ) in item.summary
+    assert "until that worker exits" not in item.summary
+    assert result.summary.held_dynamic == {dropped.identifier: []}
