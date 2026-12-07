@@ -220,16 +220,14 @@ def _signoff(
     _journal_curated(workspace, curated)
 
     # **the terminal half of the scan bracket, here and only here.** Every tend
-    # folds with `complete=False`, which deliberately prunes nothing and cleans
-    # nothing while a sibling worker might still be recording; this is the one
-    # moment the run is quiescent and single-writer, so it is the only moment
-    # the prune is honest. It runs *after* curation because the prune keeps a
-    # row for as long as its sample is in any log in the directory: the logs
-    # curation moved are gone, so the rows that go are those of samples no
-    # log left behind still holds. The logs that stay beside the results (a
-    # dynamic task's, and a superseded attempt kept with one) keep their rows,
-    # which is why the coverage below is counted over the run's results and
-    # never over every row (`_scan.summary`, execution.md §4.3)
+    # folds with `complete=False`, which cleans nothing while a sibling worker
+    # might still be recording; this is the one moment the run is quiescent
+    # and single-writer, so it is the only moment cleaning the buffer and
+    # marking the scan complete is honest. It deletes no row and reads no log
+    # (`_scan.summary`): the rows of a log curation has just archived stay, as
+    # do those of the logs kept beside the results (a dynamic task's, and a
+    # superseded attempt kept with one), which is why the coverage below is
+    # counted over the run's results and never over every row
     #
     # **and it refuses rather than warns**, on `FAILED`'s reasoning and not on
     # `curate`'s: a move that did not happen leaves a tidy-up undone, while a
