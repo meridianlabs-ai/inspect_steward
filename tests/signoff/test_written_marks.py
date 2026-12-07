@@ -15,9 +15,9 @@ from inspect_steward._evalset.observe import observe_logs, observe_tasks
 from inspect_steward._scan import sync_scan
 from inspect_steward._schedule.reconcile import InFlight, RunningWorker
 from inspect_steward._signoff import OPEN_WINDOW, UNDECIDED, UNWRITTEN
-from inspect_steward._tend import collect_markdown
+from inspect_steward._tend import collect_markdown, status
 from inspect_steward._tend.detect import detect
-from inspect_steward._tend.items import ANOMALY
+from inspect_steward._tend.items import ANOMALY, Item, Owner
 from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._tend.turn import TendResult
 from inspect_steward._worker.live import LiveFleet, LiveSamples, LiveTask
@@ -312,7 +312,7 @@ def test_the_history_says_which_samples_went_back(
 def test_the_window_the_samples_went_back_into_raises_an_item(
     limit: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Somebody already decided about these samples and the decision was not carried out, so the window asks again, for an operator limit as for an error. An operator limit nobody has ruled on waits for the signoff conversation and raises nothing."""
+    """Somebody already decided about these samples and the decision was not carried out, so the window asks again, for an operator limit as for an error. An operator limit nobody has ruled on waits for the signoff conversation and raises nothing. The hand-back is part of the item's id, so the item is raised anew when the samples join a window that was already open."""
     _, key, result = partly_handed_back(tmp_path, monkeypatch, limit=limit)
 
     (window,) = [window for window in result.anomalies.open if window.class_key == key]
@@ -321,6 +321,7 @@ def test_the_window_the_samples_went_back_into_raises_an_item(
         item for item in result.items if item.kind == ANOMALY and item.subject == key
     ]
     assert "the ruling was not carried out for them" in item.summary
+    assert item.id.rpartition(":")[2].startswith("back")
 
 
 # --- a ruled sample is placed by where its log is --------------------------
@@ -615,3 +616,70 @@ def test_an_exclude_in_the_log_of_a_task_accepted_as_it_stands_is_handed_back(
         "accept",
         "score",
     ]
+
+
+@pytest.mark.parametrize("proposed", [False, True])
+def test_samples_handed_back_into_an_open_window_raise_its_item_again(
+    proposed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class already has an open window when the samples of an earlier `exclude` are handed back, so they join it. The item for that window was raised before; it is raised again, under a new id, saying the ruling was not carried out. Where the window is under a proposal, the proposal's item is the one."""
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [PROBE, OTHER])
+    write_log(
+        workspace.logs,
+        PROBE,
+        status="started",
+        run_id="run-1",
+        created=EARLY,
+        samples=[failed(1), failed(2)] + [SynthSample(n, score=1.0) for n in (3, 4)],
+    )
+    key = excluded_while_alive(workspace, [PROBE, OTHER], PROBE, errored=2)
+    # the same failure then turned up in a task that finished, which opened
+    # the class's next window
+    write_log(
+        workspace.logs,
+        OTHER,
+        created=LATER,
+        samples=[failed(1), SynthSample(2, score=1.0)],
+    )
+    monkeypatch.chdir(workspace.root)
+    if proposed:
+        proposal = run(
+            "propose", key, "--action", "score", "--reason", "the score stands"
+        )
+        assert proposal.exit_code == 0, proposal.output
+
+    def question(result: TendResult) -> Item:
+        (item,) = [
+            item
+            for item in result.items
+            if item.kind == ANOMALY and item.subject != "task:vanished"
+        ]
+        return item
+
+    before = question(status(workspace))
+    accepted = run(
+        "rule",
+        "task:vanished",
+        "--disposition",
+        "accept",
+        "--by",
+        "kaia",
+        "--reason",
+        "the host is gone, the results stand without the rest",
+        "--effect",
+        "probe is reported over the samples that finished",
+    )
+    assert accepted.exit_code == 0, accepted.output
+
+    result = turn(workspace)
+
+    after = question(result)
+    (window,) = result.anomalies.open
+    assert (window.class_key, window.evidence.count) == (key, 3)
+    assert (before.owner, after.owner) == (
+        (Owner.OPERATOR, Owner.OPERATOR) if proposed else (Owner.AGENT, Owner.AGENT)
+    )
+    assert "not carried out" not in before.summary
+    assert "the ruling was not carried out for them" in after.summary
+    assert after.id != before.id and after.id.startswith(f"{before.id}:back")
