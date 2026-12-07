@@ -71,7 +71,7 @@ def test_a_zero_is_the_scorers_verdict_on_an_empty_attempt(
     append_event(workspace.journal, RULING, **decision)
 
     spawned = turn(workspace)
-    assert spawned.dispositions.pending == {window.class_key: 2}
+    assert len(spawned.dispositions.owed) == 2
     (run,) = read_runs(workspace.marks_runs)
 
     # wait on the runner recording its own exit, not on the journal edit: the
@@ -122,7 +122,7 @@ def test_a_zero_is_the_scorers_verdict_on_an_empty_attempt(
     assert len(list_eval_logs(str(workspace.logs))) == 1
     assert workspace.inflight.read_text(encoding="utf-8") == inflight_before
     settled = turn(workspace)
-    assert settled.dispositions.pending == {}
+    assert settled.dispositions.owed == {}
     assert UNWRITTEN not in [blocker.kind for blocker in check(settled, None)]
     assert settled.failures == []
 

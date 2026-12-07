@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 from inspect_ai._util._async import run_coroutine
+from inspect_ai.log import read_eval_log
 from inspect_scout import Result
 from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._scanner.result import Error, ResultReport
@@ -130,11 +131,14 @@ def record(
     stack: str = "",
     scanner: str = SCANNER,
     sample_id: str | None = None,
+    source_id: str | None = None,
 ) -> None:
     """One row, written exactly as a record-only worker writes it.
 
-    `error` is the shape a scanner that threw leaves behind: no result at all, and the exception in its place. `sample_id` is what the row names as the transcript's sample, where a test needs it to be a sample the log actually holds; by default it is the uuid, which is all a row-level test needs.
+    `error` is the shape a scanner that threw leaves behind: no result at all, and the exception in its place. `sample_id` is what the row names as the transcript's sample, where a test needs it to be a sample the log actually holds; by default it is the uuid, which is all a row-level test needs. `source_id` is the eval id the row records for its log. By default it is read from the log's header, which is what a worker records; a test whose row names a log that is not on disk passes one.
     """
+    if source_id is None:
+        source_id = read_eval_log(log, header_only=True).eval.eval_id
     recorder = FileRecorder()
     scan_dir = scan_dir_location(
         log_dir=str(workspace.logs), scan_id=SCAN_ID, scans=None
@@ -145,7 +149,7 @@ def record(
             TranscriptInfo(
                 transcript_id=uuid,
                 source_type="eval_log",
-                source_id="eval-1",
+                source_id=source_id,
                 source_uri=log,
                 task_id=sample_id if sample_id is not None else uuid,
                 task_repeat=1,
@@ -784,7 +788,14 @@ class TestCoverage:
         self.scanned(workspace, log, samples[:own_rows])
         if departed_row:
             gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
-            record(workspace, gone, uuid="elsewhere", value=False, label=None)
+            record(
+                workspace,
+                gone,
+                uuid="elsewhere",
+                value=False,
+                label=None,
+                source_id="eval-gone",
+            )
             sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
         read: list[str] = []
 

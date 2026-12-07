@@ -32,7 +32,7 @@ STANDING = "standing"
 UNSIGNED = "unsigned"
 """Not a gate blocker at all, and the odd one out on purpose.
 
-Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and something un-signed it between recording and returning — the only path being a finding that the terminal scan finalize revealed after the gate had passed (`sign._signoff`). It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
+Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and the turn that ran after it met a blocker the gate had not seen (`sign._signoff`), which is named beside this one. Signoff acts between the gate and that turn: it moves superseded attempts to the archive and folds the last of the scan results. It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
 """
 
 
@@ -167,18 +167,19 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                 ),
             )
         )
-    marks = result.dispositions.marks.values()
-    if unwritten := sum(counts.owed for counts in marks):
+    if owed := result.dispositions.owed:
         # **a mark is a decision whose effect has not landed.** The journal
         # says excluded; the log still scores the sample; the headline is
         # over the wrong population until the runner writes it. Signing now
         # would sign numbers the ruling itself says are not the numbers.
-        # Counted from the journal's record of what was written, so a ruled
-        # sample this turn could not look at is owed here and not passed over
+        # Counted from the journal's record of what was written, each sample
+        # once, so a ruled sample this turn could not place is owed here and
+        # not passed over
+        unwritten = len(owed)
         hidden: dict[str, int] = {}
-        for counts in marks:
-            for why, count in counts.hidden.items():
-                hidden[why] = hidden.get(why, 0) + count
+        for why in owed.values():
+            if why:
+                hidden[why] = hidden.get(why, 0) + 1
         blockers.append(
             Blocker(
                 kind=UNWRITTEN,
@@ -197,10 +198,11 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                     "when its side run lands; one that keeps failing is an "
                     "`action_failed` item"
                     + (
-                        ". A sample in a log this turn did not read is written "
-                        "once that log finishes and reads; where a file that "
-                        "cannot be read is the reason, repair it or move it out "
-                        "of the log directory"
+                        ". A sample in a log that has not finished is written "
+                        "once that log finishes, and needs no write once a "
+                        "later attempt of its task replaces the log. Where a "
+                        "log that cannot be read is the reason, repair that "
+                        "log or move it out of the log directory"
                         if hidden
                         else ""
                     )
