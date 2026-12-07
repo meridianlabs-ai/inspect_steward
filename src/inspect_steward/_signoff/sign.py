@@ -63,9 +63,9 @@ Its `written` list is what makes withdrawal answerable: *this project put these 
 """
 
 WITHDRAWN = "withdrawn"
-"""The `ACTION` a withdrawal that happened is recorded under.
+"""The `ACTION` a withdrawal is recorded under, for the logs a store was seen not to hold any more.
 
-The other half of the provenance record: `PUBLISHED` says a log of this workspace went into a store, and this says it came back out. Folded together by `_publications`, they are the publication ledger: what this workspace still has in each store. A withdrawal the store refused writes nothing, so the log stays on the ledger and the next signoff owes it again.
+The other half of the provenance record: `PUBLISHED` says a log of this workspace went into a store, and this says it is no longer there. It names two lists, and each is what the store reported for that log (`_store.Withdrawn`): `logs`, which this signoff took out, and `absent`, which the store was found not to hold. Folded together by `_publications`, the two actions are the publication ledger: what this workspace still has in each store. A log the store could not be asked about, or still holds, is in neither list, so it stays on the ledger and the next signoff owes it again.
 """
 
 CURATED = "curated"
@@ -118,6 +118,9 @@ class Signoff:
 
     published: Published | None = None
     """What `--publish` put into the log store, or `None` where nothing was asked for or nothing was signed."""
+
+    withdrawn: int = 0
+    """Logs this signoff took back out of a log store because they are no longer results. Counted from what each store reported, and possible on a refusal: a signoff that finds the run already signed still pays a withdrawal an earlier one could not make."""
 
     unpublished: str | None = None
     """Why a store this workspace configures holds nothing from this signature, or `None`.
@@ -354,7 +357,7 @@ def _signoff(
     # -- the failure §5.5 exists to prevent, arriving through the one door left
     # open. So nothing reaches the store until the run is signed and verified
     published = _publish(workspace, result, store, publish, warnings)
-    _withdraw(workspace, result, warnings)
+    withdrawn = _withdraw(workspace, result, warnings)
     unpublished = _unpublished(store, publish, published, warnings)
 
     # **after the signature, and it raises where a failed move does not.** A
@@ -387,6 +390,7 @@ def _signoff(
         signature=signature,
         curated=curated,
         published=published,
+        withdrawn=withdrawn,
         unpublished=unpublished,
         disarmed=disarmed,
         disarmed_agent=disarmed_agent,
@@ -562,7 +566,7 @@ def _publish(
     return published
 
 
-def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> None:
+def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> int:
     """Take back out of each store every log this project has there that is not one of the run's results.
 
     **What is owed is the publication ledger less the run's results, and nothing else decides it.** A store row claims a result may be reused, so a log this workspace published is owed a withdrawal from the moment it stops being a result. The ledger (`_publications`) says what this workspace still has in each store, and the turn says what the results are (`ObservedTasks.results`). Where the log is now, and what moved it, do not enter into it: a superseded attempt this signoff's curation has just archived, one an earlier signoff archived before it was refused, one kept in the directory beside a dynamic task's log, a log a tend archived because its task left the definition, and a log that no longer reads are all owed alike. A log that is a result again is not owed, however long ago its withdrawal was first attempted.
@@ -573,7 +577,7 @@ def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> 
 
     **And it is withdrawn from the store that holds it, which is not the same as the store configured today.** Withdrawing from whatever `log_store` currently says fails in two directions. Repointing a workspace from A to B would leave the row in A untouched forever, because nothing would ever ask A about it again. And a directory store matches on the log's own filename, so a project that **reused** a log from a shared store and later replaced that attempt would move the *producer's* copy into `withdrawn/`, ending reuse of it for everybody, over a log it had never published. So each store on the ledger is asked only about its own entries.
 
-    **A withdrawal that happened is journalled (`WITHDRAWN`), which takes the log off the ledger and is what makes it happen once.** Without the record the log would be withdrawn again at every later signoff, by filename, from a store where that name may by then be another project's copy. **A withdrawal the store refused is journalled nowhere**: the log is still on the ledger and still not a result, so the next signoff owes it again and tries again.
+    **What the store reported is journalled (`WITHDRAWN`), log by log, and nothing else is.** A log the store says it took out, and a log a store that is there says it does not hold, both come off the ledger, each under its own name in the event (`_store.Withdrawn`). That record is what makes a withdrawal happen once: without it the log would be withdrawn again at every later signoff, by filename, from a store where that name may by then be another project's copy. **A log the store still holds, or a store that could not be found or opened, is journalled nowhere**: the log is still on the ledger and still not a result, so the next `steward signoff` owes it again and tries again — with or without `--again`, since a signoff that finds the run already signed pays what is owed before it says so (`_signoff`).
 
     **The journal is the provenance record and it needs no publisher field**, because it is this workspace's journal: anything in it was written here.
 
@@ -583,34 +587,69 @@ def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> 
         workspace: The workspace, for the ledger and the journal.
         result: The turn that was signed, for the run's results.
         warnings: Accumulated warnings, appended to in place.
+
+    Returns:
+        How many logs were taken out of a store.
     """
     assert result.observed is not None
     results = {log_key(log.location) for log in result.observed.results}
     ledger = _publications(read_journal(workspace.journal).events)
+    taken = 0
     for store in sorted(ledger):
         owed = sorted(log for log in ledger[store] if log_key(log) not in results)
         if not owed:
             continue
         try:
-            open_store(store, root=workspace.root).withdraw(owed)
+            outcome = open_store(store, root=workspace.root).withdraw(owed)
         except StoreError as ex:
             warnings.append(
-                f"{len(owed)} log(s) that are no longer results could not be "
-                f"withdrawn from {store}: {ex} — until they are, that store can "
-                f"hand out a result this project has replaced. They stay on "
-                f"this workspace's record of what it has published, and the "
-                f"next signoff tries again"
+                f"{_logs(len(owed))} that {'is' if len(owed) == 1 else 'are'} "
+                f"no longer {'a result' if len(owed) == 1 else 'results'} "
+                f"could not be withdrawn from {store}: {ex}. {_STILL_OWED}"
             )
-        else:
+            continue
+        if outcome.removed or outcome.absent:
             append_event(
-                workspace.journal, ACTION, action=WITHDRAWN, store=store, logs=owed
+                workspace.journal,
+                ACTION,
+                action=WITHDRAWN,
+                store=store,
+                logs=sorted(outcome.removed),
+                absent=sorted(outcome.absent),
             )
+            taken += len(outcome.removed)
+        if outcome.failed:
+            location, why = outcome.failed[0]
+            more = len(outcome.failed) - 1
+            warnings.append(
+                f"{len(outcome.failed)} of {_logs(len(owed))} that are no longer "
+                f"results could not be withdrawn from {store}: "
+                f"{basename(location)} ({why})"
+                f"{f' and {more} more' if more else ''}. {_STILL_OWED}"
+            )
+    return taken
+
+
+_STILL_OWED = (
+    "Until it is done, that store can hand out a result this project has "
+    "replaced. What was not withdrawn stays on this workspace's record of "
+    "what it has published, and the next `steward signoff` tries again, with "
+    "or without `--again`. A store that is not at that path any more has to "
+    "be reachable there for that to work: mount it, or link the path to where "
+    "the store now is"
+)
+"""What a warning about a withdrawal that did not happen says after its cause: what it costs, that it is retried and by what, and the one thing a retry cannot do for itself."""
+
+
+def _logs(count: int) -> str:
+    """`1 log` or `N logs`."""
+    return f"{count} log{'' if count == 1 else 's'}"
 
 
 def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
     """The publication ledger: which logs this workspace has in which store, folded over every signoff.
 
-    **Accumulating rather than newest-wins.** Publications and withdrawals are *events*, replayed in file order: a log published two signoffs ago is still in the store two signoffs later, until a `WITHDRAWN` event names it, and a later publication of the same log puts it back. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
+    **Accumulating rather than newest-wins.** Publications and withdrawals are *events*, replayed in file order: a log published two signoffs ago is still in the store two signoffs later, until a `WITHDRAWN` event names it (as taken out, or as found absent), and a later publication of the same log puts it back. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
 
     **A journal from before withdrawals were journalled is read by what signoff did then.** It withdrew the published logs its curation had just moved and recorded nothing for a withdrawal that worked, so a `CURATED` event without the `WITHDRAWN_APART` flag takes the logs it moved off every store's ledger. A withdrawal the store refused was recorded as a snapshot of what that store was still owed (`WITHDRAWALS`), so each snapshot puts its logs back on that store's ledger and takes off those of the snapshot before it that it no longer names. Reading such a journal without this would list as published every log that signoff had long since withdrawn, and withdraw each again by file name. What it cannot recover is a signoff of that time that curated and then stopped before it reached the store: its event reads the same as one that withdrew, so a log left in a store that way stays there.
 
@@ -638,21 +677,29 @@ def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
         if action not in (PUBLISHED, WITHDRAWN, WITHDRAWALS):
             continue
         store = payload.get("store")
-        logs = payload.get("written" if action == PUBLISHED else "logs")
+        logs: object = payload.get("written" if action == PUBLISHED else "logs")
         if not isinstance(store, str) or not isinstance(logs, list):
             # a payload this version does not understand is data, not damage
             continue
-        named = {one for one in cast(list[object], logs) if isinstance(one, str)}
+        named = _strings(cast(list[object], logs))
         published = ledger.setdefault(store, set())
         if action == PUBLISHED:
             published.update(named)
         elif action == WITHDRAWN:
             published.difference_update(named)
+            published.difference_update(_strings(payload.get("absent")))
         else:
             published.difference_update(unpaid.get(store, set()))
             published.update(named)
             unpaid[store] = named
     return ledger
+
+
+def _strings(logs: object) -> set[str]:
+    """The strings in a journalled list, or nothing where the field is not a list (an event written before the field existed, or one this version does not understand)."""
+    if not isinstance(logs, list):
+        return set()
+    return {one for one in cast(list[object], logs) if isinstance(one, str)}
 
 
 def _moved(logs: object) -> set[str]:

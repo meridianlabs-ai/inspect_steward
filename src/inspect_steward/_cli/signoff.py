@@ -141,6 +141,8 @@ def _echo_signoff(result: Signoff, root: Path) -> None:
             # the first one
             for line in _wrapped(blocker.remedy):
                 click.echo(f"    {line}")
+        if (withdrew := _withdrew_line(result)) is not None:
+            click.echo(withdrew)
         return
 
     signature = result.signature
@@ -175,6 +177,8 @@ def _echo_signoff(result: Signoff, root: Path) -> None:
             f"  {act} {published.count} log{'s' if published.count != 1 else ''} "
             f"into the log store — other projects can reuse this work"
         )
+    if (withdrew := _withdrew_line(result)) is not None:
+        click.echo(withdrew)
     if result.unpublished is not None:
         click.echo(f"  {result.unpublished}")
     if result.disarmed is not None:
@@ -197,6 +201,22 @@ def _echo_signoff(result: Signoff, root: Path) -> None:
     where = "" if root == Path.cwd() else f" in {root.name}"
     click.echo(
         f"  nothing further will be written — the journal{where} is yours to commit"
+    )
+
+
+def _withdrew_line(result: Signoff) -> str | None:
+    """What was taken back out of a log store, or `None` where nothing was.
+
+    Said on a refusal too: a signoff that finds the run already signed still makes a withdrawal an earlier one could not, and an operator who was told it would be tried again is owed the news that it worked.
+    """
+    if not result.withdrawn:
+        return None
+    one = result.withdrawn == 1
+    return (
+        f"  withdrew {result.withdrawn} log{'' if one else 's'} that "
+        f"{'is' if one else 'are'} no longer {'a result' if one else 'results'} "
+        f"from the log store — other projects will not be handed "
+        f"{'it' if one else 'them'}"
     )
 
 
@@ -249,6 +269,7 @@ def _signoff_json(result: Signoff) -> str:
                 # be able to tell nine of nine from nine of ten
                 "failed": list(result.published.failed),
             },
+            "withdrawn": result.withdrawn,
             "unpublished": result.unpublished,
             "disarmed": result.disarmed,
             "disarmed_agent": result.disarmed_agent,

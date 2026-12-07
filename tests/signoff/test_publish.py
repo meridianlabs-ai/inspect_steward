@@ -16,7 +16,7 @@ from inspect_steward._evalset.archive import archive_log
 from inspect_steward._evalset.manifest import read_manifest, write_manifest
 from inspect_steward._signoff import UNFINALIZED
 from inspect_steward._signoff.sign import CURATED, WITHDRAWALS, WITHDRAWN
-from inspect_steward._store import DirectoryStore, StoreError, directory
+from inspect_steward._store import DirectoryStore, StoreError, Withdrawn, directory
 from inspect_steward._tend.items import SIGNOFF_READY, Item
 from inspect_steward._workspace import (
     ACTION,
@@ -119,10 +119,10 @@ def refuse_withdrawal(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
     refusing = [True]
     real = DirectoryStore.withdraw
 
-    def refuse(self: DirectoryStore, locations: Sequence[str]) -> None:
+    def refuse(self: DirectoryStore, locations: Sequence[str]) -> Withdrawn:
         if refusing[0]:
             raise StoreError("the rows would not come out")
-        real(self, locations)
+        return real(self, locations)
 
     monkeypatch.setattr(DirectoryStore, "withdraw", refuse)
 

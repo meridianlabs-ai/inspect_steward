@@ -13,7 +13,7 @@ from inspect_ai._util.file import FileSystem, basename, filesystem
 
 from .._evalset.observe import LogAttempt, observe_logs
 from .copy import copy_log
-from .store import Published, StoreError
+from .store import Published, StoreError, Withdrawn
 
 WITHDRAWN = "withdrawn"
 """Where a withdrawn log goes — inside the store, and invisible to a flat read."""
@@ -113,7 +113,7 @@ class DirectoryStore:
             written=tuple(written),
         )
 
-    def withdraw(self, locations: Sequence[str]) -> None:
+    def withdraw(self, locations: Sequence[str]) -> Withdrawn:
         """Move these logs into `withdrawn/`, out of every reader's reach.
 
         **A move, on `logs-archive/`'s bargain exactly**: a published copy is the only one of itself in this store, so deleting it would be Steward destroying a result — and leaving it would be Steward handing out a result somebody withdrew. Moving it does neither, and `withdrawn/` sits *inside* the store rather than beside it because the store's own location is the only path this object is given.
@@ -122,34 +122,63 @@ class DirectoryStore:
 
         **An earlier version of this did nothing at all**, arguing that `search`'s quality rule would outrank a superseded copy. It does not: quality is completed samples before recency, so a revoked four-sample log beats the two-sample one that supersedes it — including the case that matters most, where the replacement is short *because* an operator accepted a hole in it. Every project reading the store would go on getting the withdrawn result.
 
+        **A log that is not at the root is absent only from a store that is there, and a store is there when its location holds something** (`_present`). A file missing from the root has three explanations: an earlier withdrawal moved it and was interrupted before anybody recorded that, somebody removed it by hand, or this is not the store — its mount is not mounted, or it was moved. The first two leave nothing to withdraw. The third leaves the log being served from wherever the store now is, and it looks like a location that is missing or empty. So an empty or missing location is refused as a whole, and only a location with something in it is taken at its word about what it does not hold.
+
+        **One log at a time, so one log's failure is one log's failure**, as in `publish`: a move that fails is reported for that log and the rest are attempted, and the logs that did move are reported as moved.
+
         Args:
             locations: Logs that are no longer results, by the location they had in `logs/` when they were published. Matched here on the filename, which is what `publish` wrote.
 
+        Returns:
+            The logs moved into `withdrawn/`, the logs the root did not hold, and the logs that would not move.
+
         Raises:
-            StoreError: The store could not be written.
+            StoreError: The store's location is missing, empty or not a directory, or would not read.
         """
         if not locations:
-            return
+            return Withdrawn()
         try:
             fs = filesystem(self._location)
             root = self._location.rstrip(fs.sep)
-            present = {
-                basename(location): f"{root}{fs.sep}{basename(location)}"
-                for location in locations
-            }
-            withdrawing = {
-                name: source for name, source in present.items() if fs.exists(source)
-            }
-            if not withdrawing:
-                return
-            destination = f"{root}{fs.sep}{WITHDRAWN}"
-            fs.mkdir(destination, exist_ok=True)
-            for name, source in withdrawing.items():
-                fs.mv(source, _free(fs, destination, name))
+            present = _present(fs, root)
         except Exception as ex:
             raise StoreError(
-                f"logs could not be withdrawn from {self._location}: {ex}"
+                f"{self._location} could not be read as a log store: {ex}"
             ) from ex
+        if not present:
+            raise StoreError(
+                f"{self._location} is not a directory with anything in it, "
+                f"which is how a store looks when its mount is not mounted or "
+                f"it has been moved"
+            )
+        destination = f"{root}{fs.sep}{WITHDRAWN}"
+        removed: list[str] = []
+        absent: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for location in locations:
+            name = basename(location)
+            source = f"{root}{fs.sep}{name}"
+            try:
+                if not fs.exists(source):
+                    absent.append(location)
+                    continue
+                fs.mkdir(destination, exist_ok=True)
+                fs.mv(source, _free(fs, destination, name))
+            except Exception as ex:
+                failed.append((location, f"{type(ex).__name__}: {ex}"))
+            else:
+                removed.append(location)
+        return Withdrawn(
+            removed=tuple(removed), absent=tuple(absent), failed=tuple(failed)
+        )
+
+
+def _present(fs: FileSystem, root: str) -> bool:
+    """Whether a store is at `root`: the location is a directory that holds at least one entry.
+
+    One rule for every backend. An object store has no empty directories, so a prefix with nothing under it already does not exist; on a filesystem the same emptiness is an existing directory, which is also exactly what a mount point looks like with nothing mounted on it. A store this project withdraws from is one it published into, so its location held something once, and a withdrawal leaves `withdrawn/` behind: a store that is really there is not empty.
+    """
+    return fs.exists(root) and fs.info(root).type == "directory" and bool(fs.ls(root))
 
 
 def _free(fs: FileSystem, destination: str, name: str) -> str:
