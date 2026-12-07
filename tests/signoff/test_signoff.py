@@ -599,6 +599,41 @@ def test_curation_keeps_every_log_of_a_dynamic_task(tmp_path: Path) -> None:
     assert sorted(logs(workspace)) == sorted([creator, *copies])
 
 
+def test_a_signoff_without_an_unreadable_log_archives_the_dynamic_log_kept_for_it(
+    tmp_path: Path,
+) -> None:
+    """A tend keeps a dynamic task's log that nothing readable ties to the run for as long as a log cannot be read, and the signature is where that wait ends.
+
+    The gate refuses until the unreadable log is acknowledged, which says the numbers are over what could be read. What could be read does not tie this log to the run, so it is moved out of the directory the signature covers, and no tend archives it before that on the strength of a read that failed.
+    """
+    workspace = done(tmp_path)
+    kept = write_log(workspace.logs, SynthTask("rollouts", fed=True), run_id="run-9")
+    (workspace.logs / "broken.eval").write_bytes(b"not a log")
+    waiting = turn(workspace)
+    refused = sign(workspace)
+    append_event(
+        workspace.journal,
+        ACKNOWLEDGED,
+        id="unreadable:broken.eval",
+        kind=UNREADABLE,
+        subject="broken.eval",
+        summary="could not be read",
+        by="operator",
+        reason="a partial upload; the numbers are over the rest",
+    )
+    still = kept.exists()
+
+    result = sign(workspace)
+    after = turn(workspace)
+
+    assert waiting.archived == [] and UNREAD in kinds(refused) and still
+    assert result.signature is not None
+    assert result.curated is not None
+    assert [Path(log.location).name for log, _ in result.curated.moved] == [kept.name]
+    assert not kept.exists()
+    assert after.archived == []
+
+
 def test_an_accepted_short_task_keeps_its_errored_current_log(
     tmp_path: Path,
 ) -> None:

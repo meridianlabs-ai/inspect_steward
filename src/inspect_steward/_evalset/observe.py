@@ -268,26 +268,26 @@ class TaskState(StrEnum):
     """No log at all. Spawn it fresh."""
 
     DYNAMIC = "dynamic"
-    """The logs of a dynamic task that stay with the run. Keep them: a dynamic task is never scheduled, and while it is in this state none of its logs is archived, by a tend or by signoff. A dynamic task is never retried, so where it has more than one log, none of them replaces another. `TaskObservation.run_match` says why they stay: a manifest task's log was written by the same `eval()` call, or no log of that call was found and a log in the directory is unreadable."""
+    """The logs of a dynamic task that a tend keeps. A dynamic task is never scheduled, and while it is in this state no tend archives its logs. `TaskObservation.run_match` says why they stay. A manifest task's log was written by the same `eval()` call, so they belong to the run, and signoff keeps them too. Or no such log was read while a log in the directory is unreadable, so they are kept until that log reads, is removed, or is signed over."""
 
     ORPHANED = "orphaned"
-    """A log whose identifier is not in the current definition, and for a dynamic task one that no manifest task's log was written with. Archive it."""
+    """A log whose identifier is not in the current definition, and for a dynamic task one that no manifest task's log was written with in a directory that read whole. Archive it."""
 
 
 class RunMatch(StrEnum):
     """What the logs of a dynamic task's `eval()` call say about whether its log belongs to the run.
 
-    A detail of a dynamic task's observation, beside its state: `MATCHED` and `UNDETERMINED` are both `TaskState.DYNAMIC` because both logs are kept, and only a `MATCHED` log is known to hold samples of the run.
+    A detail of a dynamic task's observation, beside its state: `MATCHED` and `UNDETERMINED` are both `TaskState.DYNAMIC` because a tend keeps both, and only a `MATCHED` log is known to hold samples of the run.
     """
 
     MATCHED = "matched"
     """A log of its `eval()` call is the log of a manifest task, so the log belongs to the run."""
 
     UNDETERMINED = "undetermined"
-    """It has no creator log, and a log in the directory could not be read. The unreadable log may be its creator's, so the log is kept, and nothing in it is reported as the run's."""
+    """No log of its `eval()` call that was read is the log of a manifest task, and a log in the directory could not be read. The unreadable log may be one, so the log is kept, and nothing in it is reported as the run's. `TaskObservation.waiting_on` names the files it is kept for."""
 
     UNMATCHED = "unmatched"
-    """None of its creator logs is the log of a manifest task: every one that was read belongs to a task that was dropped from the definition, or every log in the directory was read and none has its `run_id`. The log is an orphan, and it leaves with those creator logs, which are orphans too. An unreadable log does not hold it once a creator log was read."""
+    """Every log in the directory was read, and none of its `eval()` call is the log of a manifest task: each belongs to a task that was dropped from the definition, or there is none. The log is an orphan, and it leaves with those logs, which are orphans too."""
 
 
 class IncompleteReason(StrEnum):
@@ -355,6 +355,9 @@ class TaskObservation:
 
     run_match: RunMatch | None = None
     """For a dynamic task, what `call_logs` say about whether its log belongs to the run. `None` for any other task."""
+
+    waiting_on: tuple[str, ...] = ()
+    """For a dynamic task whose `run_match` is `UNDETERMINED`, the locations of the unreadable files it is kept for: every file in the directory that could not be read, since any of them may be the log of a manifest task of its `eval()` call. Empty for any other task."""
 
     @property
     def dynamic(self) -> bool:
@@ -580,7 +583,7 @@ def _observe_unnamed(
 
     **Where the logs of a dynamic task belong is decided here, for every step that keeps, archives or restores them.** They go with the logs of their `eval()` call (`call_logs`). While one of those is a manifest task's log the dynamic task is `DYNAMIC`. Otherwise its logs are orphans, like the logs of that call that were read, so the same tend archives both.
 
-    **A log that cannot be read holds a dynamic task's logs only where no creator log was found.** The unreadable log may then be the creator's, so the dynamic task's logs are kept (`DYNAMIC`) and marked `RunMatch.UNDETERMINED`, which keeps their samples out of what is reported as the run's. Where a creator log was read and belongs to no manifest task, the unreadable log is not waited for. It could be the log of a manifest task from the same `eval()` call, but while that call's worker is alive the dynamic task's logs are held through the task the worker was given (`_schedule.reconcile`), and once the worker is gone a log that still cannot be read is no task's result: its task runs again in another `eval()` call. Waiting for it would leave the dynamic task's logs in the directory without the creator log they were kept for, for as long as the unreadable file stays.
+    **Nothing is called an orphan on the strength of a read that failed.** A log that could not be read may be the log of a manifest task of the same `eval()` call, and a header that did not read is the only place that would say so. One failed read is also an ordinary event: a file caught between two writes, a remote directory that did not answer. So while any log in the directory is unreadable, a dynamic task that no manifest task's log was read for is kept (`DYNAMIC`), marked `RunMatch.UNDETERMINED`, which keeps its samples out of what is reported as the run's, and carries the files it is kept for (`TaskObservation.waiting_on`). That holds whether or not other logs of its call were read: with several tasks in one worker, the log that was read can be a dropped task's while the log that was not is the creator's. Keeping the log a tend longer costs nothing, where archiving it wrongly takes a launch to undo, and until then its samples are missing from every figure. The wait ends when the file reads, when it is removed, or at a signoff that goes ahead without it (`_signoff.curate`).
     """
     attempts = logs.attempts[identifier]
     current = logs.current(identifier)
@@ -602,7 +605,7 @@ def _observe_unnamed(
     }
     if any(log.identifier in named for log in tied.values()):
         match = RunMatch.MATCHED
-    elif not tied and logs.unreadable:
+    elif logs.unreadable:
         match = RunMatch.UNDETERMINED
     else:
         match = RunMatch.UNMATCHED
@@ -618,6 +621,11 @@ def _observe_unnamed(
             sorted(tied.values(), key=lambda log: (log.created, log.location))
         ),
         run_match=match,
+        waiting_on=(
+            tuple(log.location for log in logs.unreadable)
+            if match is RunMatch.UNDETERMINED
+            else ()
+        ),
     )
 
 

@@ -514,12 +514,12 @@ def test_the_gate_counts_the_logs_that_move_when_the_launch_also_restores(
     assert rollouts.exists() and (workspace.logs / returning.name).exists()
 
 
-def test_a_dropped_creator_s_dynamic_log_leaves_with_it_past_an_unreadable_log(
+def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
     workspace: Workspace, capture: FakeCapture
 ) -> None:
-    """A file in the directory that cannot be read does not keep a fed log whose creator's log was read.
+    """While a file in the directory cannot be read, a fed log is not archived on what the other files say, because the unreadable one may be the log of a task it ran with that the definition still names.
 
-    The creator was dropped, so its log is archived, and the fed log goes in the same tend. Held back for the unreadable file, it would sit in the directory without its creator's log until somebody removed that file.
+    The creator was dropped, so its own log is archived at once. The fed log is on the same row of the preview, so `--accept-archive` is asked about it before the commit that makes it leave, and it leaves by the first tend after the unreadable file is gone. Until then the item for that file says what is waiting on it.
     """
     search = SynthTask("search", samples=3)
     edited = SynthTask("search", args={"depth": 2}, samples=3)
@@ -535,11 +535,18 @@ def test_a_dropped_creator_s_dynamic_log_leaves_with_it_past_an_unreadable_log(
     capture.manifest = synth_manifest([ADDITION, ECHO, edited])
     refused = run("--no-timer")
     accepted = run("--no-timer", "--accept-archive")
+    held = {path.name for path in workspace.logs_archive.iterdir()}
+    kept = rollouts.exists()
+    (item,) = [item for item in status(workspace).items if item.kind == "unreadable"]
+    stray.unlink()
+    tended = CliRunner().invoke(steward, ["tend"])
 
     (line,) = archiving_lines(refused.output)
     assert line.endswith("(3 samples, 2 logs)")
     assert accepted.exit_code == 0, accepted.output
-    assert stray.exists()
+    assert held == {creator.name} and kept
+    assert "the log of 1 dynamic task stays in the log directory" in item.summary
+    assert tended.exit_code == 0, tended.output
     assert {path.name for path in workspace.logs_archive.iterdir()} == {
         creator.name,
         rollouts.name,

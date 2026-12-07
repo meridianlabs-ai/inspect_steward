@@ -33,8 +33,6 @@ from .._evalset.manifest import (
 from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
-    RunMatch,
-    TaskState,
     answers_shape,
     call_logs,
     current_attempt,
@@ -160,7 +158,7 @@ class Delta:
     rejoining: tuple[str, ...] = ()
     """Archived dynamic task logs that come back on no row, oldest first.
 
-    A log written by the same `eval()` call is already in `logs/` as a manifest task's log, so the dynamic task's log belongs there too and no task is being restored for it to come back with. That is how a launch reunites a pair that was split: a dynamic task's log that was archived on its own (a Steward release that does not recognise dynamic tasks archives their logs as orphans), or one that a restore could not move."""
+    A log written by the same `eval()` call is already in `logs/` as a manifest task's log, so the dynamic task's log belongs there too and no task is being restored for it to come back with. That is how a launch reunites a pair that was split: a dynamic task's log that was archived on its own (a Steward release that does not recognise dynamic tasks archives their logs as orphans, and a signoff that goes ahead without an unreadable log archives the dynamic task logs kept for it), or one that a restore could not move. One log for each dynamic task: where the archive holds several copies of it, the most complete."""
 
     def of(self, change: Change) -> list[TaskChange]:
         """The rows of one kind, in order.
@@ -498,7 +496,7 @@ class _DynamicMoves:
     """Archived dynamic task logs that come back to a log already in `logs/` (`Delta.rejoining`), oldest first."""
 
     leaving: dict[str, list[str]]
-    """Dynamic task logs in `logs/` that the next tend archives with a task leaving the manifest, by that task's identifier, oldest first."""
+    """Dynamic task logs in `logs/` that a tend archives because a task they were written with is leaving the manifest, by that task's identifier, oldest first."""
 
 
 def _dynamic_moves(
@@ -513,8 +511,7 @@ def _dynamic_moves(
     One observation answers for both directions, and it is the observation the next tend makes (`observe_tasks`), taken over the directory as the restore will leave it: the logs in `logs/`, the archived attempts the restore rows bring back, and for every dynamic task that has no log in `logs/` its one archived log (`_archived_dynamic`), which is there to be judged and comes back only if it is kept. Whether a dynamic task's log belongs in `logs/` is not decided here.
 
     - A dynamic task that observation matches to a manifest task's log belongs in `logs/`. Its archived log comes back: on the restore row of the task it was written with, or on no row where that task's log is already in `logs/`. A dynamic task that has a log in `logs/` is satisfied, as a manifest task with a log there is (`_restoring`), and its archived logs are not observed.
-    - A dynamic task that observation orphans is archived by the next tend. Its logs in `logs/` are listed on the row of the task leaving the manifest that it was written with. One that was written with no such task was an orphan before this launch and is no part of what the launch changes.
-    - A dynamic task kept only because a log in `logs/` cannot be read is not moved either way.
+    - A dynamic task that observation does not match is archived by a tend: by the next one, or, where a log in `logs/` cannot be read, by the first one after that log reads or is removed. Its logs in `logs/` are listed on the row of the task leaving the manifest that it was written with, so `--accept-archive` is asked about them before the commit that makes them leave. One that was written with no such task was not matched before this launch and is no part of what the launch changes.
 
     Because the restored attempts are part of what is observed, a dynamic task's log written with a task that is leaving the manifest is not listed as leaving where the same launch restores another task of its `eval()` call: the tend will find it matched through the restored log and keep it.
 
@@ -549,10 +546,12 @@ def _dynamic_moves(
     rejoining: list[str] = []
     departing: dict[str, list[str]] = {}
     for task in observe_tasks(new, after).tasks:
+        if not task.dynamic:
+            continue
         attempts = sorted(
             task.attempts, key=lambda attempt: (attempt.created, attempt.location)
         )
-        if task.run_match is RunMatch.MATCHED:
+        if task.run_dynamic:
             coming = [
                 attempt.location for attempt in attempts if attempt.location not in here
             ]
@@ -564,7 +563,7 @@ def _dynamic_moves(
                 rejoining.extend(coming)
             elif coming:
                 returning.setdefault(restored, []).extend(coming)
-        elif task.state is TaskState.ORPHANED:
+        else:
             dropped = next(
                 (log.identifier for log in task.call_logs if log.identifier in leaving),
                 None,

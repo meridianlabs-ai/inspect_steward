@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from inspect_steward._evalset.observe import RunMatch, TaskState
-from inspect_steward._tend import Progress, TendResult
+from inspect_steward._tend import Progress, TendResult, status
 from inspect_steward._tend.progress import TaskProgress, fleet_totals
 from inspect_steward._tend.render import marks_note
 from inspect_steward._tend.table import progress_table
@@ -213,3 +213,38 @@ def test_a_row_built_by_hand_is_in_one_population_at_most(
     progress = Progress(rows=[built])
 
     assert (built in progress.counted, built in progress.dynamic) == (counted, dynamic)
+
+
+def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_s_log(
+    tmp_path: Path,
+) -> None:
+    """A tend that cannot read a log archives no dynamic task's log on what the other logs say, and says on the unreadable file's item what is waiting.
+
+    One worker ran the creator, which the definition still names, and a task that was dropped since. On the tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's. Taken as proof, it would send the dynamic task's log to the archive, where only a launch brings it back, and its samples would be missing from every figure until then.
+    """
+    create_workspace(tmp_path, git=False)
+    dropped = SynthTask("removed", samples=2)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    creator = write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
+    left = write_log(workspace.logs, dropped, run_id="run-1", created=EARLY)
+    fed = finished_rollouts(workspace, run_id="run-1", created=EARLY)
+    whole = creator.read_bytes()
+
+    creator.write_bytes(whole[:20])
+    failed = status(workspace)
+    creator.write_bytes(whole)
+    read = turn(workspace)
+
+    (unreadable,) = [item for item in failed.items if item.kind == "unreadable"]
+    assert row(failed, fed).run_match is RunMatch.UNDETERMINED
+    # the dropped task's own log is an orphan whatever else reads
+    assert failed.summary.archiving == 1
+    assert (
+        "while it cannot be read, the log of 1 dynamic task stays in the log "
+        "directory and is counted nowhere"
+    ) in unreadable.summary
+    assert [Path(location).name for location in read.archived] == [left.name]
+    assert row(read, fed).run_match is RunMatch.MATCHED
+    assert fleet_totals(read.progress) == (
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+    )

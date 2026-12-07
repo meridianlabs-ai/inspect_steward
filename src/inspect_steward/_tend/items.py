@@ -906,6 +906,10 @@ def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[I
 
 
 def _unreadable(observed: ObservedTasks) -> list[Item]:
+    """One item per file that could not be read, saying what else waits on it.
+
+    While a log cannot be read, a dynamic task's log that no manifest task's log was read for is kept in the directory and counted nowhere, because the unreadable log may be the one it belongs with (`TaskObservation.waiting_on`). Nothing else on any surface says why such a log is still there, so the item for the file says it, with what ends the wait.
+    """
     return [
         Item(
             # per file rather than per count, so one bad file is one item and
@@ -919,11 +923,28 @@ def _unreadable(observed: ObservedTasks) -> list[Item]:
             subject=log.location,
             summary=(
                 f"{_basename(log.location)} could not be read as {log.what} "
-                f"({log.reason})"
+                f"({log.reason})" + _kept_for(observed, log.location)
             ),
         )
         for log in observed.unreadable
     ]
+
+
+def _kept_for(observed: ObservedTasks, location: str) -> str:
+    """The clause for the dynamic task logs kept while one file cannot be read, or nothing where none is."""
+    kept = sum(1 for task in observed.tasks if location in task.waiting_on)
+    if not kept:
+        return ""
+    one = kept == 1
+    return (
+        f"; while it cannot be read, the log{'' if one else 's'} of {kept} dynamic "
+        f"task{'' if one else 's'} stay{'s' if one else ''} in the log directory "
+        f"and {'is' if one else 'are'} counted nowhere, because this file may be "
+        f"the log of a task {'it was' if one else 'they were'} run by — "
+        f"{'it is' if one else 'they are'} counted or archived by the first "
+        f"tend after every log reads or the unreadable ones are moved out, and "
+        f"archived by a signoff that goes ahead without them"
+    )
 
 
 def _unwritten(result: "TendResult") -> list[Item]:

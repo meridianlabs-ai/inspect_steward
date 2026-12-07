@@ -259,36 +259,36 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
             "run-1",
             TaskState.DYNAMIC,
             RunMatch.MATCHED,
-            id="creator_s_log_was_read",
+            id="a_manifest_task_s_log_of_its_call_was_read",
         ),
         pytest.param(
             TASK,
             "run-2",
             TaskState.DYNAMIC,
             RunMatch.UNDETERMINED,
-            id="creator_s_log_not_found",
+            id="no_log_of_its_call_was_read",
         ),
         pytest.param(
             SynthTask("removed"),
             "run-1",
-            TaskState.ORPHANED,
-            RunMatch.UNMATCHED,
-            id="creator_s_log_was_read_and_is_an_orphan",
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+            id="only_a_dropped_task_s_log_of_its_call_was_read",
         ),
     ],
 )
-def test_a_log_that_cannot_be_read_holds_a_fed_log_only_where_its_creator_s_log_was_not_found(
+def test_a_log_that_cannot_be_read_holds_every_fed_log_no_manifest_task_s_log_was_read_for(
     tmp_path: Path,
     creator: SynthTask,
     creator_run: str,
     state: TaskState,
     match: RunMatch,
 ) -> None:
-    """The log that cannot be read may be the creator's, and an orphan is archived. So a fed log with no creator log is kept, and it is marked as not known to belong to the run.
+    """The log that cannot be read may be the log of a manifest task of the fed log's `eval()` call, and an orphan is archived. So a fed log that nothing read ties to the run is kept, marked as not known to belong to the run, and says which file it is kept for.
 
-    Where the creator's log was read, it decides. A creator that was dropped from the definition is an orphan, and its fed log is an orphan with it, so the two leave in the same tend. Kept, the fed log would stay in the directory without its creator's log for as long as the unreadable file did.
+    That holds where another log of its call was read and belongs to a dropped task. A worker that runs several tasks writes all their logs in one call, so the dropped task's log does not show that the unreadable one is not the creator's.
     """
-    write_unreadable(tmp_path)
+    broken = write_unreadable(tmp_path)
     write_log(tmp_path, creator, run_id=creator_run)
     write_log(tmp_path, FED, run_id="run-1")
 
@@ -296,6 +296,34 @@ def test_a_log_that_cannot_be_read_holds_a_fed_log_only_where_its_creator_s_log_
     fed = next(task for task in observed.tasks if task.identifier == FED.identifier)
 
     assert (fed.state, fed.run_match) == (state, match)
+    assert [Path(location).name for location in fed.waiting_on] == (
+        [broken.name] if match is RunMatch.UNDETERMINED else []
+    )
+
+
+def test_a_fed_log_is_an_orphan_only_once_every_log_reads(tmp_path: Path) -> None:
+    """One failed read never archives a fed log: the tend that cannot read the creator's log keeps the fed log, and the next one counts it again.
+
+    One worker ran the creator and a task that has since been dropped, so a log of the fed log's call is readable and is an orphan's. Read as proof that the fed log is an orphan too, it would send the fed log to the archive on the one tend the creator's log did not read, and only a launch would bring it back.
+    """
+    dropped = SynthTask("removed")
+    creator = write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, dropped, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1")
+    manifest = synth_manifest([TASK])
+    whole = creator.read_bytes()
+
+    creator.write_bytes(whole[:20])
+    failed = observe_tasks(manifest, observe_logs(tmp_path))
+    creator.write_bytes(whole)
+    read = observe_tasks(manifest, observe_logs(tmp_path))
+
+    def states(observed: Any) -> dict[str, tuple[TaskState, RunMatch | None]]:
+        return {task.key: (task.state, task.run_match) for task in observed.tasks}
+
+    assert states(failed)["rollouts"] == (TaskState.DYNAMIC, RunMatch.UNDETERMINED)
+    assert states(failed)["removed"] == (TaskState.ORPHANED, None)
+    assert states(read)["rollouts"] == (TaskState.DYNAMIC, RunMatch.MATCHED)
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(
