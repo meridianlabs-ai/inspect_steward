@@ -16,7 +16,7 @@ from typing import Any
 from upath import UPath
 
 from .._evalset.classify import MESSAGE_CAP, scan_class, scan_error_class
-from .._evalset.instances import Instance
+from .._evalset.instances import Instance, sample_ref
 from .._evalset.logkey import log_key
 from .._evalset.observe import LogAttempt, UnreadableLog
 from .summary import read_columns
@@ -218,10 +218,9 @@ def _instances(
         instances.append(
             Instance(
                 class_key=class_key,
-                # byte-identical to what `_evalset.instances._instance` composes
-                # for the same sample: the two are joined by nothing but this
-                # format, so they are pinned against each other by a test
-                ref=f"{eval_id}:{sample_id}:{epoch}:{uuid}",
+                # the reference `_evalset.instances._instance` composes for
+                # the same sample, through the one function that spells it
+                ref=sample_ref(eval_id, sample_id, epoch, uuid),
                 task=attempt.identifier,
                 location=attempt.location,
                 message=message[:MESSAGE_CAP],
