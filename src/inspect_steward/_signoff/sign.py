@@ -16,6 +16,7 @@ from inspect_ai._util.file import basename
 
 from .._evalset.logkey import log_key
 from .._evalset.manifest import ManifestError, read_manifest
+from .._evalset.observe import UnreadableLog
 from .._notify import (
     NARROW,
     Block,
@@ -27,7 +28,7 @@ from .._notify import (
     establish_channel,
     send_post,
 )
-from .._scan import finalize_scan, merged_scanners, scan_dir_location
+from .._scan import finalize_scan, merged_scanners, scan_dir_location, scan_findings
 from .._store import Published, StoreError, open_store, store_location
 from .._tend import TendError, TendResult, tend
 from .._tend.anomalies_md import outcomes_grid
@@ -62,9 +63,9 @@ Its `written` list is what makes withdrawal answerable: *this project put these 
 """
 
 WITHDRAWN = "withdrawn"
-"""The `ACTION` a withdrawal that happened is recorded under.
+"""The `ACTION` a withdrawal is recorded under, for the logs a store was seen not to hold any more.
 
-The other half of the provenance record: `PUBLISHED` says a log of this workspace went into a store, and this says it came back out. Folded together by `_publications`, they are the publication ledger: what this workspace still has in each store. A withdrawal the store refused writes nothing, so the log stays on the ledger and the next signoff owes it again.
+The other half of the provenance record: `PUBLISHED` says a log of this workspace went into a store, and this says it is no longer there. It names two lists, and each is what the store reported for that log (`_store.Withdrawn`): `logs`, which this signoff took out, and `absent`, which the store was found not to hold. Folded together by `_publications`, the two actions are the publication ledger: what this workspace still has in each store. A log the store could not be asked about, or still holds, is in neither list, so it stays on the ledger and the next signoff owes it again.
 """
 
 CURATED = "curated"
@@ -117,6 +118,9 @@ class Signoff:
 
     published: Published | None = None
     """What `--publish` put into the log store, or `None` where nothing was asked for or nothing was signed."""
+
+    withdrawn: int = 0
+    """Logs this signoff took back out of a log store because they are no longer results. Counted from what each store reported, and possible on a refusal: a signoff that finds the run already signed still pays a withdrawal an earlier one could not make."""
 
     unpublished: str | None = None
     """Why a store this workspace configures holds nothing from this signature, or `None`.
@@ -203,6 +207,21 @@ def _signoff(
     ]
     warnings = _warnings(result)
     if blockers:
+        if [blocker.kind for blocker in blockers] == [STANDING]:
+            # **a withdrawal an earlier signoff could not make is owed by this
+            # one, though it signs nothing.** The run is signed and nothing has
+            # changed since, so its results are the ones the signature covers
+            # and what the ledger holds beyond them is exactly what was owed
+            # when that signature was recorded. Taking a replaced log out of a
+            # store needs no second signature: it is not a decision about the
+            # results (`_withdraw`). Under any other blocker the run is not in
+            # a state whose results are settled, and nothing is touched
+            return Signoff(
+                turn=result,
+                blockers=blockers,
+                withdrawn=_withdraw(workspace, result, warnings),
+                warnings=warnings,
+            )
         return Signoff(turn=result, blockers=blockers, warnings=warnings)
 
     # **the moves come first, so the counts the signature records are facts.**
@@ -220,16 +239,14 @@ def _signoff(
     _journal_curated(workspace, curated)
 
     # **the terminal half of the scan bracket, here and only here.** Every tend
-    # folds with `complete=False`, which deliberately prunes nothing and cleans
-    # nothing while a sibling worker might still be recording; this is the one
-    # moment the run is quiescent and single-writer, so it is the only moment
-    # the prune is honest. It runs *after* curation because the prune keeps a
-    # row for as long as its sample is in any log in the directory: the logs
-    # curation moved are gone, so the rows that go are those of samples no
-    # log left behind still holds. The logs that stay beside the results (a
-    # dynamic task's, and a superseded attempt kept with one) keep their rows,
-    # which is why the coverage below is counted over the run's results and
-    # never over every row (`_scan.summary`, execution.md §4.3)
+    # folds with `complete=False`, which cleans nothing while a sibling worker
+    # might still be recording; this is the one moment the run is quiescent
+    # and single-writer, so it is the only moment cleaning the buffer and
+    # marking the scan complete is honest. It deletes no row and reads no log
+    # (`_scan.summary`): the rows of a log curation has just archived stay, as
+    # do those of the logs kept beside the results (a dynamic task's, and a
+    # superseded attempt kept with one), which is why the coverage below is
+    # counted over the run's results and never over every row
     #
     # **and it refuses rather than warns**, on `FAILED`'s reasoning and not on
     # `curate`'s: a move that did not happen leaves a tidy-up undone, while a
@@ -357,7 +374,7 @@ def _signoff(
     # -- the failure §5.5 exists to prevent, arriving through the one door left
     # open. So nothing reaches the store until the run is signed and verified
     published = _publish(workspace, result, store, publish, warnings)
-    _withdraw(workspace, result, warnings)
+    withdrawn = _withdraw(workspace, result, warnings)
     unpublished = _unpublished(store, publish, published, warnings)
 
     # **after the signature, and it raises where a failed move does not.** A
@@ -390,6 +407,7 @@ def _signoff(
         signature=signature,
         curated=curated,
         published=published,
+        withdrawn=withdrawn,
         unpublished=unpublished,
         disarmed=disarmed,
         disarmed_agent=disarmed_agent,
@@ -510,7 +528,7 @@ def _store_location(workspace: Workspace) -> str | None:
 
     **Re-resolved here rather than read back off the committed manifest**, and the two questions are genuinely different. What a launch recorded is *which store this run read from*, months ago on whatever machine ran it; what publication needs is *where this machine's store is now*, and an operator is standing here to have gotten that wrong in front of. The resolution is the ordinary one — the file, then the variable — minus the flag, because there is no `--log-store` on this verb.
 
-    **Resolved to a location rather than left as the setting**, which matters here more than anywhere: this is the identity a warning names, the journal records, and `_pending` matches a debt against. A relative `log_store` that stayed relative would be a different store to a signoff typed in a subdirectory than to the launch that read it — and a ledger keyed on the setting rather than the place would then hand one store's debt to another.
+    **Resolved to a location rather than left as the setting**, which matters here more than anywhere: this is the identity a warning names, the journal records, and the publication ledger is keyed on (`_publications`). A relative `log_store` that stayed relative would be a different store to a signoff typed in a subdirectory than to the launch that read it — and a ledger keyed on the setting rather than the place would then take one store's logs for another's.
     """
     directives = _directives(workspace)
     location = resolve_log_store(directives) if directives is not None else None
@@ -565,7 +583,7 @@ def _publish(
     return published
 
 
-def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> None:
+def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> int:
     """Take back out of each store every log this project has there that is not one of the run's results.
 
     **What is owed is the publication ledger less the run's results, and nothing else decides it.** A store row claims a result may be reused, so a log this workspace published is owed a withdrawal from the moment it stops being a result. The ledger (`_publications`) says what this workspace still has in each store, and the turn says what the results are (`ObservedTasks.results`). Where the log is now, and what moved it, do not enter into it: a superseded attempt this signoff's curation has just archived, one an earlier signoff archived before it was refused, one kept in the directory beside a dynamic task's log, a log a tend archived because its task left the definition, and a log that no longer reads are all owed alike. A log that is a result again is not owed, however long ago its withdrawal was first attempted.
@@ -576,7 +594,7 @@ def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> 
 
     **And it is withdrawn from the store that holds it, which is not the same as the store configured today.** Withdrawing from whatever `log_store` currently says fails in two directions. Repointing a workspace from A to B would leave the row in A untouched forever, because nothing would ever ask A about it again. And a directory store matches on the log's own filename, so a project that **reused** a log from a shared store and later replaced that attempt would move the *producer's* copy into `withdrawn/`, ending reuse of it for everybody, over a log it had never published. So each store on the ledger is asked only about its own entries.
 
-    **A withdrawal that happened is journalled (`WITHDRAWN`), which takes the log off the ledger and is what makes it happen once.** Without the record the log would be withdrawn again at every later signoff, by filename, from a store where that name may by then be another project's copy. **A withdrawal the store refused is journalled nowhere**: the log is still on the ledger and still not a result, so the next signoff owes it again and tries again.
+    **What the store reported is journalled (`WITHDRAWN`), log by log, and nothing else is.** A log the store says it took out, and a log a store that is there says it does not hold, both come off the ledger, each under its own name in the event (`_store.Withdrawn`). That record is what makes a withdrawal happen once: without it the log would be withdrawn again at every later signoff, by filename, from a store where that name may by then be another project's copy. **A log the store still holds, or a store that could not be found or opened, is journalled nowhere**: the log is still on the ledger and still not a result, so the next `steward signoff` owes it again and tries again — with or without `--again`, since a signoff that finds the run already signed pays what is owed before it says so (`_signoff`).
 
     **The journal is the provenance record and it needs no publisher field**, because it is this workspace's journal: anything in it was written here.
 
@@ -586,34 +604,69 @@ def _withdraw(workspace: Workspace, result: TendResult, warnings: list[str]) -> 
         workspace: The workspace, for the ledger and the journal.
         result: The turn that was signed, for the run's results.
         warnings: Accumulated warnings, appended to in place.
+
+    Returns:
+        How many logs were taken out of a store.
     """
     assert result.observed is not None
     results = {log_key(log.location) for log in result.observed.results}
     ledger = _publications(read_journal(workspace.journal).events)
+    taken = 0
     for store in sorted(ledger):
         owed = sorted(log for log in ledger[store] if log_key(log) not in results)
         if not owed:
             continue
         try:
-            open_store(store, root=workspace.root).withdraw(owed)
+            outcome = open_store(store, root=workspace.root).withdraw(owed)
         except StoreError as ex:
             warnings.append(
-                f"{len(owed)} log(s) that are no longer results could not be "
-                f"withdrawn from {store}: {ex} — until they are, that store can "
-                f"hand out a result this project has replaced. They stay on "
-                f"this workspace's record of what it has published, and the "
-                f"next signoff tries again"
+                f"{_logs(len(owed))} that {'is' if len(owed) == 1 else 'are'} "
+                f"no longer {'a result' if len(owed) == 1 else 'results'} "
+                f"could not be withdrawn from {store}: {ex}. {_STILL_OWED}"
             )
-        else:
+            continue
+        if outcome.removed or outcome.absent:
             append_event(
-                workspace.journal, ACTION, action=WITHDRAWN, store=store, logs=owed
+                workspace.journal,
+                ACTION,
+                action=WITHDRAWN,
+                store=store,
+                logs=sorted(outcome.removed),
+                absent=sorted(outcome.absent),
             )
+            taken += len(outcome.removed)
+        if outcome.failed:
+            location, why = outcome.failed[0]
+            more = len(outcome.failed) - 1
+            warnings.append(
+                f"{len(outcome.failed)} of {_logs(len(owed))} that are no longer "
+                f"results could not be withdrawn from {store}: "
+                f"{basename(location)} ({why})"
+                f"{f' and {more} more' if more else ''}. {_STILL_OWED}"
+            )
+    return taken
+
+
+_STILL_OWED = (
+    "Until it is done, that store can hand out a result this project has "
+    "replaced. What was not withdrawn stays on this workspace's record of "
+    "what it has published, and the next `steward signoff` tries again, with "
+    "or without `--again`. A store that is not at that path any more has to "
+    "be reachable there for that to work: mount it, or link the path to where "
+    "the store now is"
+)
+"""What a warning about a withdrawal that did not happen says after its cause: what it costs, that it is retried and by what, and the one thing a retry cannot do for itself."""
+
+
+def _logs(count: int) -> str:
+    """`1 log` or `N logs`."""
+    return f"{count} log{'' if count == 1 else 's'}"
 
 
 def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
     """The publication ledger: which logs this workspace has in which store, folded over every signoff.
 
-    **Accumulating rather than newest-wins.** Publications and withdrawals are *events*, replayed in file order: a log published two signoffs ago is still in the store two signoffs later, until a `WITHDRAWN` event names it, and a later publication of the same log puts it back. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
+    **Accumulating rather than newest-wins.** Publications and withdrawals are *events*, replayed in file order: a log published two signoffs ago is still in the store two signoffs later, until a `WITHDRAWN` event names it (as taken out, or as found absent), and a later publication of the same log puts it back. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
 
     **A journal from before withdrawals were journalled is read by what signoff did then.** It withdrew the published logs its curation had just moved and recorded nothing for a withdrawal that worked, so a `CURATED` event without the `WITHDRAWN_APART` flag takes the logs it moved off every store's ledger. A withdrawal the store refused was recorded as a snapshot of what that store was still owed (`WITHDRAWALS`), so each snapshot puts its logs back on that store's ledger and takes off those of the snapshot before it that it no longer names. Reading such a journal without this would list as published every log that signoff had long since withdrawn, and withdraw each again by file name. What it cannot recover is a signoff of that time that curated and then stopped before it reached the store: its event reads the same as one that withdrew, so a log left in a store that way stays there.
 
@@ -641,21 +694,29 @@ def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
         if action not in (PUBLISHED, WITHDRAWN, WITHDRAWALS):
             continue
         store = payload.get("store")
-        logs = payload.get("written" if action == PUBLISHED else "logs")
+        logs: object = payload.get("written" if action == PUBLISHED else "logs")
         if not isinstance(store, str) or not isinstance(logs, list):
             # a payload this version does not understand is data, not damage
             continue
-        named = {one for one in cast(list[object], logs) if isinstance(one, str)}
+        named = _strings(cast(list[object], logs))
         published = ledger.setdefault(store, set())
         if action == PUBLISHED:
             published.update(named)
         elif action == WITHDRAWN:
             published.difference_update(named)
+            published.difference_update(_strings(payload.get("absent")))
         else:
             published.difference_update(unpaid.get(store, set()))
             published.update(named)
             unpaid[store] = named
     return ledger
+
+
+def _strings(logs: object) -> set[str]:
+    """The strings in a journalled list, or nothing where the field is not a list (an event written before the field existed, or one this version does not understand)."""
+    if not isinstance(logs, list):
+        return set()
+    return {one for one in cast(list[object], logs) if isinstance(one, str)}
 
 
 def _moved(logs: object) -> set[str]:
@@ -824,13 +885,13 @@ def _finalize_scan(
 
     **A finalize that succeeded closes the fold episode, and it has to.** The episode keeps a mid-run `sync(complete=False)` running every turn until one works (`_tend.turn._findings`), which is exactly right until this call lands — after it, the buffer has been cleaned and the summary rebuilt from the rows, and one more mid-run fold would overwrite that summary with `complete=false` and the counts of a buffer that is no longer there. `_rerender`'s turn is the one that would do it, so the edge is journalled here rather than after it. A finalize that *failed* deliberately leaves the episode open: nothing was cleaned, the rows are still owed, and the next turn should go on trying.
 
-    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. `FAILED` is the precedent and the remedy is its: run it again, and one that keeps failing is a defect rather than a state to sign around.
+    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. The refusal says which results file is in the way where one is (`_unfolded`), because running it again only helps where the failure was the store's.
 
     **The *incompleteness* the finalize reports is deliberately not read here**, and the reason is that its two halves already have better homes than a second predicate over a summary file. A scanner that **errored** is a `scanerror:` window, refused by `OPEN_WINDOW` until it is ruled — read off the compacted rows both this verb and the tend share, so the gate and the census cannot come to disagree. A transcript nothing **reached** is a coverage shortfall (`_tend.coverage`), reported on the table and in the note under it and deliberately **not** refused: what would close it is scout's resume over the scan directory, which Steward has no verb for, so a blocker over a scanner added at a re-launch would wedge the run permanently — the same trap the acknowledgeable `scan_incomplete` item was retired for. The operator signing is told the number and decides.
 
-    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names. One scanner's file that will not read back counts as that scanner having reviewed nothing, and the turn after the signature refuses over the unreadable file (`_revealed`).
+    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows are kept whatever becomes of their log — the samples of a dynamic task, of a superseded attempt, and of every log in `logs-archive/` are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names.
 
-    **A scan directory that will not read back at all is a refusal too, for the finalize's reason.** The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing, and a signature recorded without it would say nothing about how much of the run was reviewed. Curation and the finalize have already happened and neither is undone; both are idempotent, and the count does not depend on the logs curation moved, so running the signoff again gives the answer this one could not.
+    **A scanner's file that will not read back is a refusal too, unless the gate has already judged that hole.** How many samples that scanner reviewed is then unknown, and the signature must not record a number for it. The turn the gate judged lists every file it could not read (`ObservedTasks.unreadable`), and the gate passed only because each was acknowledged by name; such a file is signed over, and the signature says its results could not be read (`_uncovered_exception`). A file that read for that turn and will not read now is a hole nobody has seen, so nothing is signed. The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing: curation and the finalize are idempotent, and the count does not depend on the logs curation moved, so the signoff run again either counts what this one could not or meets the file at the gate, by name.
 
     Args:
         workspace: The workspace, whose journal carries the episode's edges.
@@ -847,47 +908,84 @@ def _finalize_scan(
     scan_dir = scan_dir_location(
         log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
     )
+    scanners = tuple(sorted(merged_scanners(material)))
     try:
         finalize_scan(
             log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
         )
     except Exception as ex:
-        return Blocker(
-            kind=UNFINALIZED,
-            summary=(
-                f"the last of the scan results could not be folded "
-                f"({type(ex).__name__}: {ex}), so what was flagged is not "
-                f"settled and nothing has been signed"
-            ),
-            remedy=(
-                "run it again — the finalize is idempotent, and one that keeps "
-                "failing is a defect to look at rather than a state to sign over"
-            ),
-        ), None
+        # everything under this call is the store's or upstream's, so whatever
+        # it raises is a fold that did not happen
+        return _unfolded(ex, scan_dir, scanners), None
     if result.fold_failing is not None:
         _journal(workspace, SCAN_FOLD_RESTORED, target=scan_dir)
-    try:
-        covered = scan_coverage(
-            result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
-        )
-    except Exception as ex:
-        # the whole directory rather than one scanner's file, which
-        # `scan_findings` reports without raising: a store that will not
-        # answer, on whatever exception hierarchy its backend raises
+    covered, unread = scan_coverage(result.observed, scan_dir, scanners)
+    judged = {log.location for log in result.observed.unreadable}
+    if revealed := [log for log in unread if log.location not in judged]:
+        one = len(revealed) == 1
         return Blocker(
             kind=UNFINALIZED,
             summary=(
-                f"the scan results were folded and could not be read back "
-                f"({type(ex).__name__}: {ex}), so how much of this run the "
-                f"scanners reviewed is not known and nothing has been signed"
+                f"the scan results were folded and "
+                f"{_named(revealed)} could not be read back, so how much of "
+                f"this run {'that scanner' if one else 'those scanners'} "
+                f"reviewed is not known and nothing has been signed"
             ),
             remedy=(
-                "run it again — nothing that was done has to be undone, and a "
-                "read that keeps failing is a defect to look at rather than a "
-                "state to sign over"
+                "run `steward signoff` again — nothing that was done has to be "
+                "undone. A file that still will not read is then refused by "
+                "name, with what answers it"
             ),
         ), None
     return None, covered
+
+
+def _unfolded(ex: Exception, scan_dir: str, scanners: tuple[str, ...]) -> Blocker:
+    """The refusal for a terminal fold that failed, with the remedy that fits what is in the way.
+
+    **Two causes, and running it again answers only one of them.** A store that would not answer or take the write is answered by trying again. A scanner's results file that will not read is not: the fold merges the buffer into that file, so it fails the same way every time, including for a file whose acknowledgment got it past the gate. So the scanners' files are read here, and one that will not read is named with the two acts that do answer it. Moving the file out is a real answer and an honest one: the fold then writes a new file from whatever rows are still in the buffer, and the count says how many samples that scanner answered for, which is none where the buffer had been drained.
+
+    Args:
+        ex: What the fold raised.
+        scan_dir: The run's scan directory.
+        scanners: The scanner names this run records under.
+    """
+    summary = (
+        f"the last of the scan results could not be folded "
+        f"({type(ex).__name__}: {ex}), so what was flagged is not settled and "
+        f"nothing has been signed"
+    )
+    unread = scan_findings(scan_dir, scanners=scanners, attempts={}).unreadable
+    if not unread:
+        return Blocker(
+            kind=UNFINALIZED,
+            summary=summary,
+            remedy=(
+                f"run `steward signoff` again once {scan_dir} can be read and "
+                f"written — the fold is safe to repeat. One that keeps failing "
+                f"while the store answers is a defect to report rather than a "
+                f"state to sign over"
+            ),
+        )
+    one = len(unread) == 1
+    return Blocker(
+        kind=UNFINALIZED,
+        summary=f"{summary}; {_named(unread)} will not read",
+        remedy=(
+            f"if the same file is named when `steward signoff` is run again, "
+            f"restore {'it' if one else 'them'} or move {'it' if one else 'them'} "
+            f"out of {scan_dir} — a scanner whose results file is gone is "
+            f"counted only for the scan rows not yet folded into it, which "
+            f"may be none, and the signature records how many it reviewed"
+        ),
+    )
+
+
+def _named(unread: list[UnreadableLog]) -> str:
+    """The files a read could not open, each with its reason, as one clause."""
+    return ", ".join(
+        f"{basename(log.location)} ({log.what}: {log.reason})" for log in unread
+    )
 
 
 def _uncovered_exception(covered: Coverage | None) -> str | None:
@@ -897,17 +995,19 @@ def _uncovered_exception(covered: Coverage | None) -> str | None:
 
     **Not a refusal, deliberately, and `gate` is where that argument lives** — briefly: nothing in Steward closes a coverage gap, several perfectly correct configurations produce one, and a flag every signoff has to carry is the same as no gate. So the operator signing is told the number and the number is recorded. That is the *explicit, durable* half; the decision is the signature itself.
 
-    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number.
+    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number. A scanner whose results would not read is said apart too and given no number: what it reviewed is unknown, and *reviewed 0* would be a statement about rows nobody read.
 
     Args:
         covered: The run's coverage as counted after the terminal finalize (`_finalize_scan`), or `None` where this run does not scan.
 
     Returns:
-        One line naming every scanner that reviewed less than the run landed and how many tasks could not be checked, or `None` where every scanner reached everything.
+        One line naming every scanner whose results could not be read, every scanner that reviewed less than the run landed, and how many tasks could not be checked, or `None` where every scanner reached everything.
     """
     if covered is None:
         return None
     parts: list[str] = []
+    if covered.unread:
+        parts.append(f"the results of {', '.join(covered.unread)} could not be read")
     short = sorted(
         (name, reviewed)
         for name, reviewed in covered.scanners.items()

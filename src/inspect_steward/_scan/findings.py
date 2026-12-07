@@ -16,7 +16,7 @@ from typing import Any
 from upath import UPath
 
 from .._evalset.classify import MESSAGE_CAP, scan_class, scan_error_class
-from .._evalset.instances import Instance
+from .._evalset.instances import Instance, sample_ref
 from .._evalset.logkey import log_key
 from .._evalset.observe import LogAttempt, UnreadableLog
 from .summary import read_columns
@@ -52,6 +52,9 @@ class ScanFindings:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Scanners whose rows would not read. Merged into the turn's unreadable set, which is what makes them a blocker rather than a silence."""
 
+    unread: set[str] = field(default_factory=set[str])
+    """The names of those scanners. What such a scanner answered for is unknown, which is not the same as nothing: `answered` holds an empty entry for it so that it covers nothing, and this is what lets a count say *could not be read* where it would otherwise say zero (`_tend.coverage.Coverage.unread`)."""
+
     recorded: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
     """Per task identifier, the transcripts every scanner has recorded — coverage's numerator.
 
@@ -61,7 +64,7 @@ class ScanFindings:
     answered: dict[str, dict[str, set[str]]] = field(
         default_factory=dict[str, dict[str, set[str]]]
     )
-    """Per scanner, per task identifier, the transcripts that scanner has recorded. `recorded` is the intersection of these across scanners; coverage reads them apart to say which scanner fell short (`_tend.coverage.Coverage.scanners`). One entry per configured scanner, empty for one with no rows or with rows that would not read."""
+    """Per scanner, per task identifier, the transcripts that scanner has recorded. `recorded` is the intersection of these across scanners; coverage reads them apart to say which scanner fell short (`_tend.coverage.Coverage.scanners`). One entry per configured scanner, empty for one with no rows or with rows that would not read (`unread` says which of the two)."""
 
     unplaced: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
     """Per scanner, the transcripts of its rows that name a log which is not in the log directory.
@@ -88,25 +91,17 @@ def scan_findings(
         beside: The basenames of the logs in the directory that are not the run's own: an orphan's, on its way to the archive, and a dynamic task's. A row naming one of them is dropped, because its sample is in no log of the run's tasks and its findings are not this run's. Naming them only saves work: a row left out of both mappings is kept in `ScanFindings.unplaced` and counted for a task only where that task's current log holds its sample, which a sample of one of these logs never is.
 
     Returns:
-        The findings, the transcripts each task has recorded, the transcripts of rows naming a log that is in neither `attempts` nor `beside` (`ScanFindings.unplaced`), and any scanner whose parquet would not read.
+        The findings, the transcripts each task has recorded, the transcripts of rows naming a log that is in neither `attempts` nor `beside` (`ScanFindings.unplaced`), and any scanner whose parquet would not read. Never raises over the store: every read of it is one scanner's, and a failure is that scanner's entry in `ScanFindings.unreadable`.
     """
     root = UPath(scan_dir)
     found = ScanFindings()
     for scanner in scanners:
         parquet = root / f"{scanner}.parquet"
-        if not parquet.exists():
-            # **an empty answer, not an absent one**, and the difference is the
-            # whole of what coverage is for. A scanner in the committed merge
-            # with no file at all has answered for nothing, so it covers
-            # nothing -- and dropping it from the intersection would let one
-            # scanner that ran report the run as fully scanned while another
-            # never started. That is the added-scanner gap (exec §13 item 9)
-            # and it is exactly what must stay visible
-            found.answered[scanner] = {}
-            found.unplaced[scanner] = set()
-            continue
         try:
-            rows = read_columns(parquet, FINDING_COLUMNS)
+            # asking whether the file is there is a read of the store like any
+            # other, so a store that will not answer costs each scanner its own
+            # entry here rather than raising out of the whole read
+            rows = read_columns(parquet, FINDING_COLUMNS) if parquet.exists() else None
         except Exception as ex:
             # a file this version cannot project costs its own scanner and
             # never the census -- but it is reported rather than swallowed,
@@ -118,11 +113,21 @@ def scan_findings(
                     what=f"{scanner}'s scan results",
                 )
             )
+            found.unread.add(scanner)
             # and it covers nothing either, for the stronger version of the
-            # same reason: what this file said is unknown, so nothing in it can
-            # be counted as answered. The run is already refused over the
-            # unreadable file; the coverage figure simply does not claim
-            # otherwise while it stands
+            # reason an absent file covers nothing: what this file said is
+            # unknown, so nothing in it can be counted as answered
+            found.answered[scanner] = {}
+            found.unplaced[scanner] = set()
+            continue
+        if rows is None:
+            # **an empty answer, not an absent one**, and the difference is the
+            # whole of what coverage is for. A scanner in the committed merge
+            # with no file at all has answered for nothing, so it covers
+            # nothing -- and dropping it from the intersection would let one
+            # scanner that ran report the run as fully scanned while another
+            # never started. That is the added-scanner gap (exec §13 item 9)
+            # and it is exactly what must stay visible
             found.answered[scanner] = {}
             found.unplaced[scanner] = set()
             continue
@@ -213,10 +218,9 @@ def _instances(
         instances.append(
             Instance(
                 class_key=class_key,
-                # byte-identical to what `_evalset.instances._instance` composes
-                # for the same sample: the two are joined by nothing but this
-                # format, so they are pinned against each other by a test
-                ref=f"{eval_id}:{sample_id}:{epoch}:{uuid}",
+                # the reference `_evalset.instances._instance` composes for
+                # the same sample, through the one function that spells it
+                ref=sample_ref(eval_id, sample_id, epoch, uuid),
                 task=attempt.identifier,
                 location=attempt.location,
                 message=message[:MESSAGE_CAP],

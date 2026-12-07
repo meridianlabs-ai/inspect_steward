@@ -14,12 +14,13 @@ import pytest
 from inspect_ai._util.file import FileSystem
 from inspect_steward._evalset.archive import archive_log
 from inspect_steward._evalset.manifest import read_manifest, write_manifest
-from inspect_steward._signoff import UNFINALIZED
+from inspect_steward._signoff import STANDING, UNFINALIZED, UNSETTLED
 from inspect_steward._signoff.sign import CURATED, WITHDRAWALS, WITHDRAWN
-from inspect_steward._store import DirectoryStore, StoreError, directory
+from inspect_steward._store import DirectoryStore, StoreError, Withdrawn, directory
 from inspect_steward._tend.items import SIGNOFF_READY, Item
 from inspect_steward._workspace import (
     ACTION,
+    SIGNOFF,
     Workspace,
     append_event,
     create_workspace,
@@ -30,7 +31,7 @@ from .._logs import SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
 from ..schedule.test_tend import prepared, turn
-from .test_signoff import TASK, done, kinds, logs, ruling, scanned, sign
+from .test_signoff import TASK, done, kinds, logs, ruling, run, scanned, sign
 
 OTHER = SynthTask("second", samples=2)
 
@@ -58,6 +59,15 @@ def withdrawn(workspace: Workspace) -> list[list[str]]:
     """The file names each `withdrawn` event in the journal names, oldest first."""
     return [
         [Path(one).name for one in event.payload["logs"]]
+        for event in read_journal(workspace.journal).events
+        if event.type == "action" and event.payload.get("action") == WITHDRAWN
+    ]
+
+
+def absent(workspace: Workspace) -> list[list[str]]:
+    """The file names each `withdrawn` event records as found absent from the store, oldest first."""
+    return [
+        [Path(one).name for one in event.payload["absent"]]
         for event in read_journal(workspace.journal).events
         if event.type == "action" and event.payload.get("action") == WITHDRAWN
     ]
@@ -119,10 +129,10 @@ def refuse_withdrawal(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
     refusing = [True]
     real = DirectoryStore.withdraw
 
-    def refuse(self: DirectoryStore, locations: Sequence[str]) -> None:
+    def refuse(self: DirectoryStore, locations: Sequence[str]) -> Withdrawn:
         if refusing[0]:
             raise StoreError("the rows would not come out")
-        real(self, locations)
+        return real(self, locations)
 
     monkeypatch.setattr(DirectoryStore, "withdraw", refuse)
 
@@ -537,6 +547,176 @@ class TestAWithdrawalThatDidNotHappen:
 
         assert (elsewhere / name).exists()
         assert not (elsewhere / "withdrawn").exists()
+
+    def test_a_plain_signoff_over_the_standing_signature_finishes_it_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the run is signed and nothing has changed, so there is nothing to
+        # sign. What is owed to the store needs no second signature
+        workspace, relent = self.owed(tmp_path, monkeypatch)
+        store = tmp_path / "store"
+        name = served(store)[0]
+        signatures = len(signoffs(workspace))
+        relent()
+
+        result = sign(workspace)
+
+        assert kinds(result) == [STANDING]
+        assert result.withdrawn == 1
+        assert served(store) == []
+        assert withdrawn(workspace) == [[name]]
+        assert len(signoffs(workspace)) == signatures
+
+    def test_and_the_command_says_that_it_did(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        workspace, relent = self.owed(tmp_path, monkeypatch)
+        relent()
+        monkeypatch.chdir(workspace.root)
+
+        result = run("signoff", "--by", "kaia")
+
+        assert result.exit_code != 0
+        assert "withdrew 1 log that is no longer a result" in result.output
+
+    def test_a_signoff_refused_over_the_run_withdraws_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # a task the definition gained has no log yet, so the run's results
+        # are not settled and what is owed against them is not either
+        workspace, relent = self.owed(tmp_path, monkeypatch)
+        relent()
+        prepared(tmp_path, [TASK, OTHER])
+
+        result = sign(workspace)
+
+        assert UNSETTLED in kinds(result)
+        assert result.withdrawn == 0
+        assert withdrawn(workspace) == []
+
+
+class TestTheJournalRecordsWhatTheStoreReported:
+    """A withdrawal is journalled log by log from what the store was seen to do, and never from its not having raised.
+
+    A directory store that is not where it was holds no file of any name, and so does one where every withdrawal already happened. Only the second may be recorded.
+    """
+
+    @pytest.mark.parametrize("state", ["missing", "empty"])
+    def test_a_store_that_is_not_there_leaves_the_withdrawal_owed(
+        self, tmp_path: Path, state: str
+    ) -> None:
+        # the store is on a mount that is not mounted today: its directory is
+        # gone, or is the empty mount point
+        workspace, store, published = published_then_superseded(tmp_path)
+        away = Path(shutil.move(store, tmp_path / "unmounted"))
+        if state == "empty":
+            store.mkdir()
+
+        result = sign(workspace, again=True)
+
+        assert result.signature is not None
+        assert withdrawn(workspace) == []
+        assert result.withdrawn == 0
+        [warning] = [one for one in result.warnings if "withdrawn" in one]
+        assert "not a directory with anything in it" in warning
+        assert "mount it, or link the path" in warning
+        assert not (store / "withdrawn").exists()
+
+        # the mount comes back, and the next signoff finds the log still owed
+        if store.exists():
+            store.rmdir()
+        shutil.move(away, store)
+        retried = sign(workspace)
+
+        assert kinds(retried) == [STANDING]
+        assert served(store) == []
+        assert (store / "withdrawn" / published.name).exists()
+        assert withdrawn(workspace) == [[published.name]]
+
+    def both_superseded(self, tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
+        """Two published logs, each superseded by a newer attempt.
+
+        Returns:
+            The workspace, the store, and the two superseded logs.
+        """
+        workspace = done(tmp_path, TASK, OTHER)
+        store = tmp_path / "store"
+        configured(workspace, store)
+        sign(workspace, publish=True)
+        first = next(one for one in logs(workspace) if TASK.name in one.name)
+        second = next(one for one in logs(workspace) if OTHER.name in one.name)
+        write_log(workspace.logs, TASK, created="2030-01-01T00:00:00+00:00")
+        write_log(workspace.logs, OTHER, created="2030-01-01T00:00:00+00:00")
+        return workspace, store, first, second
+
+    def test_a_withdrawal_that_moved_one_log_and_failed_on_the_next_records_the_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        workspace, store, first, second = self.both_superseded(tmp_path)
+        real = directory._free  # pyright: ignore[reportPrivateUsage]
+        refusing = [True]
+
+        def refuses_one(fs: FileSystem, destination: str, name: str) -> str:
+            if refusing and name == second.name:
+                raise PermissionError("the store said no")
+            return real(fs, destination, name)
+
+        monkeypatch.setattr(directory, "_free", refuses_one)
+        result = sign(workspace, again=True)
+
+        assert withdrawn(workspace) == [[first.name]]
+        assert served(store) == [second.name]
+        [warning] = [one for one in result.warnings if "withdrawn" in one]
+        assert warning.startswith("1 of 2 logs")
+        assert second.name in warning and "the store said no" in warning
+
+        # and the one that did not move is all the next signoff owes
+        refusing.clear()
+        retried = sign(workspace)
+
+        assert retried.withdrawn == 1
+        assert served(store) == []
+        assert withdrawn(workspace) == [[first.name], [second.name]]
+
+    def test_a_log_somebody_took_out_of_the_store_is_recorded_as_absent(
+        self, tmp_path: Path
+    ) -> None:
+        # the store is there, since it holds the other log, and it does not
+        # hold this one. Nothing is left to withdraw, and the record says
+        # that rather than that this signoff moved it
+        workspace, store, first, second = self.both_superseded(tmp_path)
+        (store / first.name).unlink()
+
+        result = sign(workspace, again=True)
+
+        assert withdrawn(workspace) == [[second.name]]
+        assert absent(workspace) == [[first.name]]
+        assert result.withdrawn == 1
+        assert not any("withdrawn" in one for one in result.warnings)
+
+    def test_and_is_not_withdrawn_when_another_project_puts_that_name_there(
+        self, tmp_path: Path
+    ) -> None:
+        # off the ledger, so a later signoff does not reach for the name
+        workspace, store, first, _ = self.both_superseded(tmp_path)
+        kept = (store / first.name).read_bytes()
+        (store / first.name).unlink()
+        sign(workspace, again=True)
+        (store / first.name).write_bytes(kept)
+
+        sign(workspace, again=True)
+
+        assert (store / first.name).exists()
+        assert len(withdrawn(workspace)) == 1
+
+
+def signoffs(workspace: Workspace) -> list[Any]:
+    """Every signature the journal holds, oldest first."""
+    return [
+        event
+        for event in read_journal(workspace.journal).events
+        if event.type == SIGNOFF
+    ]
 
 
 def reshape(workspace: Workspace, limit: int) -> None:

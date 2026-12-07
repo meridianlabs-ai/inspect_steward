@@ -344,6 +344,11 @@ Then, when they answer:
 
 It runs a final turn, archives superseded attempts, records who signed and over what, and disarms the timer. It does not commit the journal; the workspace is the operator's repository, so say so and do not commit for them.
 
+Two things a signoff can say that need you:
+
+- **Refused as `unfinalized`.** The scan results could not be folded or could not be read back, and nothing was signed. Run the same command again; nothing has to be undone. If it is refused again and names a results file, the file itself is the problem: follow the remedy it prints.
+- **A warning that logs could not be withdrawn from the log store.** A log this project published is no longer a result, and the store can still hand it to other projects. Tell the operator. Once the store is reachable at the path the warning names, run `steward signoff` again: on a run that is already signed it is refused with *nothing needs signing*, signs nothing, and withdraws what is owed, saying how many logs it withdrew.
+
 ### Context discipline
 
 - Take the log directory from `steward collect`; never assume `logs/`.
