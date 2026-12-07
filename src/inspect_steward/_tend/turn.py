@@ -21,16 +21,17 @@ They cannot drift, because they are the same code path with one flag. That is wo
 import hashlib
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .._anomaly.applied import read_applied
+from .._anomaly.applied import Applied, read_applied
 from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
 from .._anomaly.model import Anomalies, Outcome
-from .._evalset.archive import archive_log
+from .._evalset.archive import archive_dir, archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
     read_classed_cache,
@@ -152,6 +153,7 @@ from .items import (
     Item,
     Supervision,
     Verdict,
+    settled_by_decision,
     signed_off,
     tend_items,
     unfinished,
@@ -434,9 +436,9 @@ class TendResult:
     stranded: dict[str, dict[str, str]] = field(
         default_factory=dict[str, dict[str, str]]
     )
-    """Per class, its samples in an abandoned log, ref to the dynamic task (`detect.Detection.stranded`).
+    """Per class, its samples in an unfinished log that will never finish, ref to the task whose log it is (`detect.Detection.stranded`).
 
-    An abandoned log is one a dynamic task's worker left unfinished. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
+    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
     """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
@@ -1225,6 +1227,10 @@ def _turn(
         folded_at=history.folded_at,
         scan_fold_interval=settings.scan_fold_interval,
     )
+    # one read, two readers: the uuid set a resumed task's current log actually
+    # holds is both coverage's denominator and the narrowing every scan-shaped
+    # report needs -- and computing it twice is how the two come to disagree
+    reused, unverified = reused_samples(observed, found)
     detection = detect(
         observed,
         logs,
@@ -1233,8 +1239,10 @@ def _turn(
         workers_dir=workspace.workers,
         cache=classed,
         findings=found.instances,
-        findings_unread=bool(found.unreadable),
         memory_before=history.memory[-1] if history.memory else None,
+        settled=settled_by_decision(decision.summary, history.acknowledged),
+        archived=_archived_evals(log_dir),
+        uuids=_held_uuids(observed, reused),
     )
     if detection.unreadable or found.unreadable:
         # summaries damage joins the header damage on the item surface; the
@@ -1250,10 +1258,6 @@ def _turn(
                 *found.unreadable,
             ],
         )
-    # one read, two readers: the uuid set a resumed task's current log actually
-    # holds is both coverage's denominator and the narrowing every scan-shaped
-    # report needs -- and computing it twice is how the two come to disagree
-    reused, unverified = reused_samples(observed, found)
     scanned = coverage(
         observed,
         found.answered,
@@ -1267,7 +1271,7 @@ def _turn(
         detection.batches,
         task_health(observed),
         applied,
-        abandoned=detection.abandoned,
+        unwritable=detection.unwritable,
     )
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
@@ -1280,7 +1284,7 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    stranded = detection.stranded
+    stranded = detection.stranded(anomalies)
     policy, declined = policy_rulings(
         anomalies, settings.preauthorized, affected, stranded=stranded
     )
@@ -1339,17 +1343,35 @@ def _turn(
         # baseline from before it
         plan = replace(plan, moves=[], proposals=[], lines=[])
 
-    # the dispositions fold once, for the table, the gate and the caveats: the
-    # marks not yet written are read off the applied fold, and the caveat that
-    # says *pending* must count the same samples the gate refuses over
-    folded = dispositions(
-        detection.batches,
-        anomalies,
-        _current_locations(observed),
-        reused,
-        applied=applied,
-        sight=detection.sight,
-    )
+    def reported(
+        anomalies: Anomalies, applied: Applied
+    ) -> tuple[Dispositions, list[Caveat]]:
+        """The dispositions and the caveats over one state of the journal.
+
+        Folded together, for the table, the gate and the report: the marks not yet written are read off the applied fold, and the caveat that says *not yet written* must count the same samples the gate refuses over. Every re-read of the journal later in the turn folds both again, so the two never describe different states.
+        """
+        folded = dispositions(
+            detection.batches,
+            anomalies,
+            _current_locations(observed),
+            reused,
+            applied=applied,
+            sight=detection.sight,
+        )
+        listed = caveats(
+            anomalies,
+            history.acknowledged,
+            detection.batches,
+            display_keys(progress),
+            _current_locations(observed),
+            _cleared(observed),
+            reused,
+            marks=folded.marks,
+            sight=detection.sight,
+        )
+        return folded, listed
+
+    folded, listed = reported(anomalies, applied)
 
     result = TendResult(
         summary=decision.summary,
@@ -1399,16 +1421,7 @@ def _turn(
         observed=observed,
         acknowledged=dict(history.acknowledged),
         current_logs=_current_locations(observed),
-        caveats=caveats(
-            anomalies,
-            history.acknowledged,
-            detection.batches,
-            display_keys(progress),
-            _current_locations(observed),
-            _cleared(observed),
-            reused,
-            marks=folded.marks,
-        ),
+        caveats=listed,
         signature=history.signature,
         launched=history.launched,
     )
@@ -1486,17 +1499,9 @@ def _turn(
         # `utc_now()` here would make `ruling_applied.for` name a ruling the
         # journal does not contain, and the next turn would apply it again
         anomalies = read_anomalies(read_journal(workspace.journal).events)
+        folded, listed = reported(anomalies, applied)
         result = replace(
-            result,
-            anomalies=anomalies,
-            dispositions=dispositions(
-                detection.batches,
-                anomalies,
-                _current_locations(observed),
-                reused,
-                applied=applied,
-                sight=detection.sight,
-            ),
+            result, anomalies=anomalies, dispositions=folded, caveats=listed
         )
 
     # the executor: warm requeues and landed invalidations, applied against the
@@ -1519,6 +1524,7 @@ def _turn(
         acted=acted,
         reused=reused,
         paused=history.paused is not None,
+        sight=detection.sight,
     )
     retuned = _retune(workspace, plan, acted)
 
@@ -1536,17 +1542,8 @@ def _turn(
         history = replace(history, events=_reread(workspace, history.events))
         # and the marks with it: a runner's application lands between turns,
         # but a signoff's own tend must see what this turn's re-read holds
-        result = replace(
-            result,
-            dispositions=dispositions(
-                detection.batches,
-                anomalies,
-                _current_locations(observed),
-                reused,
-                applied=read_applied(history.events),
-                sight=detection.sight,
-            ),
-        )
+        folded, listed = reported(anomalies, read_applied(history.events))
+        result = replace(result, dispositions=folded, caveats=listed)
     result = _projected(
         replace(
             result,
@@ -2709,6 +2706,46 @@ def _findings(
             ),
             folded_at,
         )
+
+
+def _archived_evals(log_dir: str) -> Callable[[], frozenset[str]]:
+    """A reader of the eval id of every log in the run's archive, for placing a ruled sample (`placement.Sight.archived`).
+
+    The archive is not read on an ordinary turn. The reader is called only for a ruled sample whose log is not in the log directory while a file there cannot be read, where the archive is what says the sample's log is not that file. It reads the headers once however often it is called. A run with no archive has nothing in it, and a file in the archive whose header will not read names no log.
+    """
+
+    @cache
+    def read() -> frozenset[str]:
+        archived = observe_logs(archive_dir(log_dir))
+        return frozenset(
+            attempt.eval_id
+            for attempts in archived.attempts.values()
+            for attempt in attempts
+        )
+
+    return read
+
+
+def _held_uuids(
+    observed: ObservedTasks, reused: Mapping[str, frozenset[str]]
+) -> Callable[[str], frozenset[str] | None]:
+    """A reader of the sample uuids a log holds, by its location, for placing a ruled scan finding (`placement.Sight.uuids`).
+
+    A current log this turn already read for `reused_samples` is answered from that read. Any other costs one summaries read, once however often it is asked for.
+    """
+    known = {
+        task.current.location: reused[task.identifier]
+        for task in observed.tasks
+        if task.current is not None and task.identifier in reused
+    }
+
+    @cache
+    def read(location: str) -> frozenset[str] | None:
+        if location in known:
+            return known[location]
+        return sample_uuids(location)
+
+    return read
 
 
 def _current_locations(observed: ObservedTasks) -> dict[str, str]:

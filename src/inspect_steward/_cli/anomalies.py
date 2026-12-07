@@ -73,13 +73,13 @@ def refuse_out_of_reach(
 ) -> None:
     """Refuse a disposition that Steward cannot carry out for the samples of a class.
 
-    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into a log its worker left unfinished.
+    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into an unfinished log that will never finish (`_tend.detect.Detection.unwritable`).
 
     Both are asked of the open windows, which hold the samples the ruling would cover. A sample of the class that an earlier ruling settled is not covered again, so where it is refuses nothing.
 
     Args:
         anomalies: The run's anomalies.
-        stranded: Per class, the samples in an abandoned log, ref to task (`TendResult.stranded`).
+        stranded: Per class, the samples in a log no mark can be written into, ref to task (`TendResult.stranded`).
         named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
         decided: The disposition.
@@ -114,10 +114,13 @@ def refuse_out_of_reach(
             raise click.ClickException(
                 f"{decided.value} is refused for {key}: it has samples in a "
                 f"log that never finished ({_tasks(unwritable, named)}). "
-                f"The worker writing it stopped, a dynamic task is not started "
-                f"again, and Steward does not write into an unfinished log, so "
-                f"the ruling could never be carried out for those samples — "
-                f"score and dismiss are the answers that fit"
+                f"The worker writing it stopped and its task is not started "
+                f"again: a dynamic task never is, and a task from the "
+                f"definition is left as it stands once its failure was "
+                f"accepted or its stall acknowledged. Steward does not write "
+                f"into an unfinished log, so the ruling could never be carried "
+                f"out for those samples — score and dismiss are the answers "
+                f"that fit"
             )
 
 

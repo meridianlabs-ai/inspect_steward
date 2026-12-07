@@ -13,6 +13,10 @@ from inspect_steward._evalset.instances import (
     Instance,
     classed_instances,
     read_classed_cache,
+    ref_eval,
+    ref_sample,
+    ref_uuid,
+    sample_ref,
     write_classed_cache,
 )
 from inspect_steward._evalset.observe import ObservedLogs, observe_logs
@@ -82,6 +86,40 @@ def test_errored_and_operator_limited_samples_become_instances(
     limited = next(i for i in classed.instances if i.class_key == "limit:operator")
     assert limited.message == "looked wrong, killed it"
     assert classed.unreadable == []
+
+
+def test_a_ref_reads_back_as_the_sample_it_names(tmp_path: Path) -> None:
+    """A ruled sample is named, addressed and placed from its ref alone, so the ref reads back as exactly what its instance holds, a `:` in the sample id included."""
+    write_log(
+        tmp_path,
+        TASK,
+        completed=0,
+        samples=[errored("s1"), errored("s 2", epoch=2), errored("7")],
+    )
+
+    classed = classed_instances(
+        observe_logs(tmp_path),
+        errored_running=set(),
+        cache=ClassedCache(),
+        abandoned=frozenset(),
+    )
+
+    assert sorted(instance.sample_id for instance in classed.instances) == [
+        "7",
+        "s 2",
+        "s1",
+    ]
+    for instance in classed.instances:
+        assert ref_eval(instance.ref) == instance.eval_id
+        assert ref_uuid(instance.ref) == instance.uuid
+        assert ref_sample(instance.ref) == (instance.sample_id, instance.epoch)
+    # a sample id is free dataset text; the other three fields are values
+    # Inspect generates, and none holds a `:`
+    spelled = sample_ref("eval-1", "a:b:3", 2, "Xy7")
+    assert ref_eval(spelled) == "eval-1"
+    assert ref_sample(spelled) == ("a:b:3", 2)
+    assert ref_uuid(spelled) == "Xy7"
+    assert ref_sample("logs/a.eval") is None
 
 
 def test_a_cancellation_repr_is_teardown_not_an_instance(tmp_path: Path) -> None:

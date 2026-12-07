@@ -13,16 +13,19 @@ Six signatures, each read at the cheapest tier that can answer it:
 
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 
-**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it. What an abandoned log cannot take is a mark: Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for its samples, and one ruled before the worker died is handed back for a fresh decision (`_anomaly.fold.absorb`).
+**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
 
-**The census says what it read, and `Sight` says what it did not.** A sample missing from the census is in one of two states that must not be confused: positively not in the results (its log was superseded, was archived, or was read whole without it), or not looked at this turn (its log is unfinished, is not known to belong to the run, or would not read). Whatever counts a ruled sample as dealt with has to tell the two apart, so detection returns the second set with its reasons (`Detection.sight`) and never leaves a reader to infer it from an instance being absent.
+**No mark can be written into an unfinished log that will never finish** (`Detection.unwritable`). Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for a sample in one, and one ruled while the log was still being written is handed back for a fresh decision (`_anomaly.fold.absorb`). Two kinds of log are in that state: an abandoned log, and the unfinished log of a manifest task that an operator has settled as it stands (`_unwritable`).
+
+**The census holds findings, and `Sight` holds where every log is.** A ruling is about samples, and a ruled sample can have no finding in the census while it is still in the results: its log is unfinished, would not read, or its scan row is missing. Whatever acts on a ruling or reports one places each ruled sample by where its log is (`_tend.placement`), so detection returns what it saw of every log in the directory (`Detection.sight`) and no reader infers anything from an instance being absent.
 """
 
-from collections.abc import Set
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Set
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .._anomaly.fold import TaskHealth
+from .._anomaly.fold import TaskHealth, UnwritableLog
+from .._anomaly.model import Anomalies
 from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
@@ -36,12 +39,13 @@ from .._evalset.classify import (
     zero_class,
 )
 from .._evalset.instances import (
-    SCAN_SHAPED,
     ClassedCache,
     Instance,
     InstanceBatch,
     SampleCounts,
     classed_instances,
+    ref_eval,
+    sample_uuids,
 )
 from .._evalset.observe import (
     LogAttempt,
@@ -58,52 +62,10 @@ from .._worker import TAIL_BYTES
 from .._worker import tail as read_tail
 from .._worker.live import LiveFleet
 from .memory import MemoryPoint
+from .placement import Seen, Sight
 
 UNIFORM_ZERO_MIN = 10
 """Samples a log must hold before a zero headline is worth confirming. Below this, one task of a handful of hard samples trips the detector more often than a broken grader does."""
-
-
-@dataclass(frozen=True)
-class Sight:
-    """What one turn did not look at: the samples its census is silent about without having read them.
-
-    The other half of the census. An instance in a batch says where a sample is. A sample in no batch is either positively not in the run's results, or in a log this turn did not read whole, and `hidden` says which. A reader that treats every missing sample as gone reports a ruled sample as dealt with whenever its log happens not to be read: an unfinished log, a dynamic task's log whose tie to the run is undetermined, a log whose summaries would not read, or scan results that would not read.
-    """
-
-    unseen: dict[str, str] = field(default_factory=dict[str, str])
-    """Per eval id, why the samples of that log are not all in the census although the log may hold results: one entry for the current log of each task that is not an orphan, where that log was not read whole this turn. Worded to follow a count of samples (`in a log that has not finished (NAME)`)."""
-
-    evals: frozenset[str] = frozenset()
-    """The eval id of every log in the directory whose header read."""
-
-    blind: tuple[str, ...] = ()
-    """The files in the directory whose header would not read, by name. Any of them may be the log of an eval id that `evals` does not hold."""
-
-    scans_unread: bool = False
-    """Whether this run's scan results would not read this turn, which leaves every scan finding out of the census."""
-
-    def hidden(self, kind: str, eval_id: str) -> str | None:
-        """Why this turn cannot say whether a sample the census does not hold is in the run's results, or `None` where it can say the sample is not.
-
-        `None` is a positive answer, reached three ways: the log is in the directory and is not its task's current log or its task is an orphan, the log was read whole and the sample is not in it, or every file in the directory read and none is the sample's log.
-
-        Args:
-            kind: The kind of the class the sample was absorbed under, which says whether its instance comes from a log read or from a scan row.
-            eval_id: The eval id of the sample's log (`_evalset.instances.ref_eval`).
-
-        Returns:
-            The reason, worded to follow a count of samples, or `None`.
-        """
-        if kind in SCAN_SHAPED and self.scans_unread:
-            return "found by a scan whose results would not read"
-        if (why := self.unseen.get(eval_id)) is not None:
-            return why
-        if self.blind and eval_id not in self.evals:
-            return (
-                f"in no log that could be read, while {', '.join(self.blind)} "
-                f"cannot be read"
-            )
-        return None
 
 
 @dataclass(frozen=True)
@@ -122,21 +84,38 @@ class Detection:
     abandoned_samples: dict[str, SampleCounts]
     """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
 
-    sight: Sight
-    """What this census did not look at (`Sight`)."""
+    unwritable: dict[str, UnwritableLog]
+    """By eval id, every unfinished log that will never finish, so that no mark can ever be written into it (`_unwritable`): the abandoned logs, and the unfinished log of each manifest task that an operator settled as it stands."""
 
-    @property
-    def stranded(self) -> dict[str, dict[str, str]]:
-        """Per class, the samples in an abandoned log: each one's ref, to the task whose log it is.
+    sight: Sight
+    """What this turn saw of every log in the directory (`placement.Sight`), which places a ruled sample the census does not hold."""
+
+    def stranded(self, anomalies: Anomalies) -> dict[str, dict[str, str]]:
+        """Per class, the samples in a log no mark can be written into: each one's ref, to the task whose log it is.
 
         By ref and not by class, because what refuses an `exclude` or a `zero` is a sample the ruling would cover being in a log nothing can be written into (`_anomaly.fold.unwritable_tasks`). A class key outlives its windows, and a sample that an earlier window of the class already settled must not refuse a mark for a later window that does not hold it.
+
+        A sample's ref names the log it was read from (`_evalset.instances.ref_eval`), which is what places it here. So the samples are the census's and those of every window the journal holds: the unfinished log of a manifest task is not read, and its samples are in the census only on the turns its worker reported errors.
+
+        Args:
+            anomalies: The fold of the journal, whose windows hold the refs of the samples already absorbed.
         """
-        refs: dict[str, dict[str, str]] = {}
+        refs: dict[str, set[str]] = {}
         for batch in self.batches:
-            for instance in batch.instances:
-                if instance.location in self.abandoned:
-                    refs.setdefault(batch.class_key, {})[instance.ref] = instance.task
-        return refs
+            refs.setdefault(batch.class_key, set()).update(
+                instance.ref for instance in batch.instances
+            )
+        for anomaly in (*anomalies.open, *anomalies.settled):
+            refs.setdefault(anomaly.class_key, set()).update(
+                anomaly.refs, anomaly.failed_refs
+            )
+        stranded: dict[str, dict[str, str]] = {}
+        for class_key, listed in refs.items():
+            for ref in sorted(listed):
+                log = self.unwritable.get(ref_eval(ref))
+                if log is not None:
+                    stranded.setdefault(class_key, {})[ref] = log.task
+        return stranded
 
 
 def detect(
@@ -148,8 +127,10 @@ def detect(
     workers_dir: Path,
     cache: ClassedCache,
     findings: list[Instance] | None = None,
-    findings_unread: bool = False,
     memory_before: MemoryPoint | None = None,
+    settled: Set[str] = frozenset(),
+    archived: Callable[[], frozenset[str]] = frozenset,
+    uuids: Callable[[str], frozenset[str] | None] = sample_uuids,
 ) -> Detection:
     """Compose the turn's anomaly census.
 
@@ -161,11 +142,13 @@ def detect(
         workers_dir: `.steward/workers/`, where a departed worker's output tail lives.
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back on execute.
         findings: Flagged samples read off the folded scan rows (`_scan.findings.scan_findings`), or `None` for a run that scans nothing. Composed by the caller because the read needs the scan directory, which is the manifest's to name and not this module's to resolve.
-        findings_unread: Whether some of this run's scan results would not read, so that `findings` is not every flagged sample. Never true for a run that scans nothing.
         memory_before: The host's memory as the previous tend recorded it, or `None` where none did. A worker that died without a traceback is classed the same either way; the reading rides in the evidence, because an OOM kill is the one death that leaves nothing else behind, and the number that explains it was visible a turn earlier.
+        settled: The identifiers of the manifest tasks an operator settled as they stand: an `accept` of the failure that keeps the task unfinished, or an acknowledged stall (`_tend.items.settled_by_decision`). Steward does not run such a task again, so its unfinished log will never finish (`_unwritable`).
+        archived: Reads the eval id of every log in the run's archive (`placement.Sight.archived`).
+        uuids: Reads the sample uuids a log holds, by its location (`placement.Sight.uuids`).
 
     Returns:
-        One batch per class, and what could not be read.
+        One batch per class, what could not be read, and what was seen of every log.
     """
     tracked = _tracked(observed, logs)
     abandoned = _abandoned(observed, inflight, fleet)
@@ -211,7 +194,8 @@ def detect(
             for location in abandoned
             if location in classed.samples
         },
-        sight=_sight(observed, logs, classed.whole, scans_unread=findings_unread),
+        unwritable=_unwritable(observed, inflight, abandoned, settled),
+        sight=_sight(observed, logs, classed.whole, archived=archived, uuids=uuids),
     )
 
 
@@ -220,7 +204,7 @@ def _abandoned(
 ) -> frozenset[str]:
     """Locations of the dynamic tasks' logs that their eval left unfinished.
 
-    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone, and it stays abandoned whatever is spawned afterwards: a respawned worker is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
+    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs. During that time an `exclude` or a `zero` is accepted for its samples, and is handed back once more when the worker exits.
 
     Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`TaskObservation.run_dynamic`): one kept because the log it belongs with may be the unreadable one has no log of a manifest task to judge it by, and its samples are not in the census either way (`_tracked`).
     """
@@ -267,43 +251,107 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
     return created is not None and began is not None and created < int(began)
 
 
-def _sight(
-    observed: ObservedTasks, logs: ObservedLogs, whole: Set[str], *, scans_unread: bool
-) -> Sight:
-    """What this turn's sample-level census did not look at, and why.
+def _unwritable(
+    observed: ObservedTasks,
+    inflight: InFlight,
+    abandoned: Set[str],
+    settled: Set[str],
+) -> dict[str, UnwritableLog]:
+    """By eval id, every unfinished log that will never finish.
 
-    One entry per task that is not an orphan, for its current log, where that log's samples were not read whole. The current log is the only one whose samples are results, and an orphan's log is leaving the run, so a sample in any other log is positively not in the results and has no entry.
+    A mark is written into a finished log, and Steward does not rewrite an unfinished one: the file would then claim results nobody computed. Most unfinished logs end that wait themselves. A log still being written finishes, and the unfinished log of a manifest task whose worker died is replaced by the task's next attempt, after which its samples are out of the results. Two kinds of log do neither:
+
+    - An abandoned log (`_abandoned`): a dynamic task is never started again.
+    - The current log of a manifest task that an operator settled as it stands (`settled`) while no worker is running it. Steward does not start such a task again, so the unfinished log stays the task's result. A relaunch that asks for the task again, or whatever ends an acknowledged stall, takes the task out of `settled`, and its log is then replaced like any other.
+
+    Args:
+        observed: The manifest read against the directory.
+        inflight: The worker record, which says which manifest tasks a worker is running.
+        abandoned: Locations of the abandoned logs.
+        settled: The identifiers of the manifest tasks an operator settled as they stand.
+    """
+    running = inflight.running_identifiers
+    unwritable: dict[str, UnwritableLog] = {}
+    for task in observed.tasks:
+        current = task.current
+        settled_as_it_stands = (
+            task.counted
+            and current is not None
+            and current.status == "started"
+            and task.identifier in settled
+            and task.identifier not in running
+        )
+        for attempt in task.attempts:
+            if attempt.location in abandoned or (
+                settled_as_it_stands and attempt is current
+            ):
+                unwritable[attempt.eval_id] = UnwritableLog(
+                    task=task.identifier, location=attempt.location
+                )
+    return unwritable
+
+
+def _sight(
+    observed: ObservedTasks,
+    logs: ObservedLogs,
+    whole: Set[str],
+    *,
+    archived: Callable[[], frozenset[str]],
+    uuids: Callable[[str], frozenset[str] | None],
+) -> Sight:
+    """What this turn saw of every log in the directory, for placing a ruled sample.
+
+    One entry per log whose header read. The current log of a task the run has is the only log whose samples are results: a superseded attempt's are not, an orphan's log is leaving the run, and a dynamic task's log that is not known to belong to the run is not counted. A current log whose samples were not all read says why, because a ruled sample the census does not hold may still be in it.
 
     Args:
         observed: The manifest read against the directory, which says what each task is and which of its logs is current.
         logs: The directory, whose unreadable files may each be a log no header here names.
         whole: Locations of the logs whose every sample was classified (`ClassedLogs.whole`).
-        scans_unread: Whether some of this run's scan results would not read.
+        archived: Reads the eval id of every log in the run's archive (`placement.Sight.archived`).
+        uuids: Reads the sample uuids a log holds (`placement.Sight.uuids`).
     """
-    unseen: dict[str, str] = {}
+    seen: dict[str, Seen] = {}
     for task in observed.tasks:
-        current = task.current
-        if current is None or task.state is TaskState.ORPHANED:
-            continue
-        name = log_key(current.location)
-        if task.state is TaskState.DYNAMIC and task.run_match is not RunMatch.MATCHED:
-            unseen[current.eval_id] = (
-                f"in a log that is not known to belong to the run while a log in "
-                f"the directory cannot be read ({name})"
+        undetermined = (
+            task.state is TaskState.DYNAMIC and task.run_match is not RunMatch.MATCHED
+        )
+        in_run = task.state is not TaskState.ORPHANED and not undetermined
+        for attempt in task.attempts:
+            current = attempt is task.current
+            name = log_key(attempt.location)
+            unread = ""
+            if current and undetermined:
+                unread = (
+                    f"in a log that is not known to belong to the run while a log "
+                    f"in the directory cannot be read ({name})"
+                )
+            elif current and in_run and attempt.location not in whole:
+                unread = (
+                    f"in a log that has not finished ({name})"
+                    if attempt.status == "started"
+                    else f"in a log whose samples would not read ({name})"
+                )
+            entry = Seen(
+                task=task.identifier,
+                location=attempt.location,
+                results=current and in_run,
+                unread=unread,
             )
-        elif current.location not in whole:
-            unseen[current.eval_id] = (
-                f"in a log that has not finished ({name})"
-                if current.status == "started"
-                else f"in a log whose samples would not read ({name})"
-            )
+            # two files can hold one log, where a move was interrupted between
+            # its copy and its delete. The copy that is a current log is the
+            # one that says where the log's samples are, and failing that the
+            # one whose samples may still be results
+            known = seen.get(attempt.eval_id)
+            if known is None or (entry.results, bool(entry.unread)) > (
+                known.results,
+                bool(known.unread),
+            ):
+                seen[attempt.eval_id] = entry
     return Sight(
-        unseen=unseen,
-        evals=frozenset(
-            attempt.eval_id for task in observed.tasks for attempt in task.attempts
-        ),
+        logs=seen,
         blind=tuple(log_key(entry.location) for entry in logs.unreadable),
-        scans_unread=scans_unread,
+        archived=archived,
+        uuids=uuids,
     )
 
 
@@ -553,7 +601,6 @@ __all__ = [
     "TAIL_BYTES",
     "UNIFORM_ZERO_MIN",
     "Detection",
-    "Sight",
     "detect",
     "scan_attempts",
     "task_health",

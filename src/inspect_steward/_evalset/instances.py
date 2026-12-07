@@ -133,7 +133,7 @@ def in_results(
 def sample_ref(eval_id: str, sample_id: str, epoch: int, uuid: str) -> str:
     """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`.
 
-    The one place the format is written for a log read, and `ref_eval` and `ref_uuid` below are the one place it is read back. A sample id is free dataset text and may hold a `:`, so only the two ends are ever read: an eval id and a sample uuid are identifiers Inspect generates, and neither holds one.
+    The one place the format is written for a log read, and `ref_eval`, `ref_uuid` and `ref_sample` below are the one place it is read back. A sample id is free dataset text and may hold a `:`, so the ref is read from its two ends inwards: an eval id, an epoch and a sample uuid are values Inspect generates, and none holds one.
     """
     return f"{eval_id}:{sample_id}:{epoch}:{uuid}"
 
@@ -152,6 +152,17 @@ def ref_uuid(ref: str) -> str:
     What the journal's record of a written mark names its samples by (`_anomaly.applied.Applied.edited_uuids`), so a ruled sample can be checked against that record without the census.
     """
     return ref.rpartition(":")[2]
+
+
+def ref_sample(ref: str) -> tuple[str, int] | None:
+    """The sample id and epoch in a sample-level instance's ref (`sample_ref`), or `None` for a ref of another shape.
+
+    How a ruled sample is named and addressed when the census does not hold it this turn: the journal keeps a ruling's refs, a report names a sample by `id:epoch`, and a mark is written into the sample with that id and epoch (`_marks.edit.locate`). The eval id is the first field and the epoch and the uuid are the last two, so whatever lies between is the sample id, colons included.
+    """
+    parts = ref.partition(":")[2].rsplit(":", 2)
+    if len(parts) != 3 or not parts[1].isdecimal():
+        return None
+    return parts[0], int(parts[1])
 
 
 @dataclass(frozen=True)
@@ -629,6 +640,7 @@ __all__ = [
     "in_results",
     "read_classed_cache",
     "ref_eval",
+    "ref_sample",
     "ref_uuid",
     "sample_ref",
     "sample_uuids",

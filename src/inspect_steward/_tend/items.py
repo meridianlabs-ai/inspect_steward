@@ -29,6 +29,7 @@ from .._anomaly.model import (
     Disposition,
     Outcome,
     Proposal,
+    Resolution,
     Ruling,
 )
 from .._evalset.classify import construction, kind_of, scan_task, short_token
@@ -1357,9 +1358,9 @@ def _anomalies(
 
     The routing (workflow.md §12.5): an OPEN window is the agent's to investigate; an INVESTIGATING one is the agent's, informationally, so a fresh session does not re-open what the last one was mid-way through; a PROPOSED one is suppressed under **one consolidated item per live proposal** — the operator answers a decision, not a list; a RULED one produces nothing while the outcome is pending, because the tend applies the ruling itself and machinery in flight is not anyone's work; and a re-run that failed again is the operator's review, because it means the ruling's premise did not hold.
 
-    **An OPEN `limit:` window produces no item, unless its samples were handed back.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces. A window that holds samples an `exclude` or a `zero` could not be written for (`_handed_back`) is not waiting for that conversation: somebody already decided, the decision was not carried out, and the item is what says so.
+    **An OPEN `limit:` window produces no item, unless its samples were handed back.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces. A window that holds samples an `exclude` or a `zero` could not be written for (`_handed_back`) is not waiting for that conversation: somebody already decided, the decision was not carried out, and the item is what says so. The same holds for a `scan:` window whose task has not landed: a task that was settled as it stands never lands, and the samples handed back from its log are not waiting for it to.
 
-    **The id is the re-notification policy** twice over here: the generation is in it, so a recurrence after a ruling is a new item over the precedent; and the weight rides in an order-of-magnitude bucket, so a population crossing 10, 100, 1000 re-arms the edge without every new instance being news.
+    **The id is the re-notification policy** three times over here: the generation is in it, so a recurrence after a ruling is a new item over the precedent; the weight rides in an order-of-magnitude bucket, so a population crossing 10, 100, 1000 re-arms the edge without every new instance being news; and a hand-back rides in it (`_back_edge`), so samples a ruling could not be written for are news in whichever window they joined, a proposed one included, where the proposal's item carries the sentence.
     """
     items: list[Item] = []
     covered: dict[str, list[Anomaly]] = {}
@@ -1369,11 +1370,9 @@ def _anomalies(
             continue
         if (
             anomaly.state is AnomalyState.OPEN
-            and anomaly.kind == "limit"
             and _handed_back(anomaly) is None
+            and (anomaly.kind == "limit" or waiting_to_land(anomaly, landed))
         ):
-            continue
-        if anomaly.state is AnomalyState.OPEN and waiting_to_land(anomaly, landed):
             continue
         items.extend(_window_items(anomaly, named))
     for identifier, proposal in anomalies.proposals.items():
@@ -1384,14 +1383,26 @@ def _anomalies(
         # the bucket rides here too: a proposed population crossing an order
         # of magnitude is news even while the question is already asked
         bucket = _bucket(count)
+        # and so does a hand-back: samples an earlier ruling could not be
+        # written for joined a window the question covers, and the proposal's
+        # item is the one that stands for that window
+        backs = [back for window in windows if (back := _handed_back(window))]
+        edge = _back_edge(backs)
         items.append(
             Item(
-                id=f"{ANOMALY}:prop:{identifier}" + (f":{bucket}" if bucket else ""),
+                id=":".join(
+                    part for part in (ANOMALY, "prop", identifier, bucket, edge) if part
+                ),
                 kind=ANOMALY,
                 owner=Owner.OPERATOR,
                 level=Level.ATTENTION,
                 subject=identifier,
-                summary=proposal_summary(proposal, windows, named),
+                summary="; ".join(
+                    [
+                        proposal_summary(proposal, windows, named),
+                        *(back.detail for back in backs),
+                    ]
+                ),
                 action=answer_command(
                     anomalies, [window.class_key for window in windows], named
                 ),
@@ -1501,12 +1512,22 @@ One constant shared by the item and the collect window line so the two cannot wo
 """
 
 
-def _handed_back(anomaly: Anomaly) -> str | None:
-    """Why this window holds samples an earlier `exclude` or `zero` could not be written for (`_anomaly.fold.absorb`), or `None` where it holds none."""
+def _handed_back(anomaly: Anomaly) -> Resolution | None:
+    """The hand-back that put samples an earlier `exclude` or `zero` could not be written for into this window (`_anomaly.fold.absorb`), or `None` where it holds none. Its `detail` says why they are back."""
     resolution = anomaly.resolution
     if resolution is None or resolution.outcome is not Outcome.UNWRITABLE:
         return None
-    return resolution.detail
+    return resolution
+
+
+def _back_edge(backs: Sequence[Resolution]) -> str:
+    """The id segment for the hand-backs an item stands for, or empty where there are none.
+
+    Handed-back samples join the class's open window where it has one, whose item is already on the list, or is the proposal's. The item's sentence changes then, and this segment changes its id with it, so the appeared-diff notifies once per hand-back: a decision that was made and not carried out is news, however long the window has been open.
+    """
+    if not backs:
+        return ""
+    return f"back{_digest8(','.join(sorted(back.ts for back in backs)))}"
 
 
 def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
@@ -1519,10 +1540,10 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     base = _anomaly_id(anomaly)
     key = anomaly.class_key
     summary = anomaly_summary(anomaly, named)
-    if (why := _handed_back(anomaly)) is not None:
-        # the samples were ruled before, and the window is back because that
-        # ruling could not be written for them
-        summary = f"{summary}; {why}"
+    if (back := _handed_back(anomaly)) is not None:
+        # the samples were ruled before, and they are in this window because
+        # that ruling could not be written for them
+        summary = f"{summary}; {back.detail}"
     if construction(key):
         summary = f"{summary}; {CONSTRUCTION_NOTE}"
         action = f"steward rule '{key}' --disposition score --by agent --reason ..."
@@ -1584,13 +1605,16 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
 
 
 def _anomaly_id(anomaly: Anomaly) -> str:
-    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>]` — readable, then unique, then the edges."""
+    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<digest8>]` — readable, then unique, then the edges."""
     name = anomaly_name(anomaly.class_key)
     generation = f"g{anomaly.generation}"
     parts = [ANOMALY, name, _digest8(anomaly.class_key), generation]
     bucket = _bucket(anomaly.evidence.count)
     if bucket:
         parts.append(bucket)
+    back = _handed_back(anomaly)
+    if back is not None:
+        parts.append(_back_edge([back]))
     return ":".join(parts)
 
 

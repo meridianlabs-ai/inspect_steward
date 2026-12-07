@@ -298,7 +298,9 @@ def _signoff(
     # window nobody has ruled on, or a parquet nobody can read. Reporting
     # success over either would be the worst of both: a signature in the
     # journal, a hole with no name on it, a disarmed timer, and nothing left to
-    # notice. So the gate is asked again, over the state the finalize revealed
+    # notice. So the gate is asked again, over the state this turn read. The
+    # sentence says only what is known here, that the turn after the signature
+    # met the blockers listed with it: it does not say which act caused them
     if ran and (revealed := _revealed(signed)):
         return Signoff(
             turn=signed,
@@ -306,9 +308,9 @@ def _signoff(
                 Blocker(
                     kind=UNSIGNED,
                     summary=(
-                        "the signature was recorded, and folding the last of "
-                        "the scan results put something in front of this run "
-                        "that the gate had not seen"
+                        "the signature was recorded, and the turn that ran "
+                        "after it found something in front of this run that "
+                        "the gate had not seen"
                     ),
                     remedy=(
                         "answer what is named below, then "

@@ -4,7 +4,6 @@ The suite stands in for the runner's launch (`conftest.py`), so a turn records a
 """
 
 import math
-import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -39,6 +38,7 @@ from inspect_steward._marks.state import (
 )
 from inspect_steward._scan import sync_scan
 from inspect_steward._signoff import FAILED, UNWRITTEN, check
+from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._worker import Fleet
 from inspect_steward._workspace import (
     ACTION,
@@ -62,7 +62,15 @@ from ..anomaly.test_rulings import (
     over,
     workspace_at,
 )
-from ..anomaly.test_scan_items import SCAN_ID, TASK, record, rule, scanning
+from ..anomaly.test_scan_items import (
+    SCAN_ID,
+    TASK,
+    corrupt,
+    parquet,
+    record,
+    rule,
+    scanning,
+)
 from ..schedule.test_tend import prepared, turn
 from ._runner import apply_marks
 
@@ -96,7 +104,7 @@ def test_an_exclusion_is_one_run_and_the_next_turn_finds_it_written(
     (run,) = read_runs(workspace.marks_runs).values()
     assert run.disposition is Disposition.EXCLUDE
     assert sorted(target.sample_id for target in run.targets) == ["s0", "s1"]
-    assert started.dispositions.pending == {CLASS: 2}
+    assert sorted(started.dispositions.owed) == ["uuid-s0-1", "uuid-s1-1"]
     assert UNWRITTEN in [blocker.kind for blocker in check(started, None)]
 
     applied = apply_marks(workspace)
@@ -107,7 +115,7 @@ def test_an_exclusion_is_one_run_and_the_next_turn_finds_it_written(
     assert event["for"] == run.ruling_ts and event["run"] == run.run
     (entry,) = edited(event)
     assert sorted(entry["uuids"]) == ["uuid-s0-1", "uuid-s1-1"]
-    assert settled.dispositions.pending == {}
+    assert settled.dispositions.owed == {}
     assert UNWRITTEN not in [blocker.kind for blocker in check(settled, None)]
     # and no second run: the remainder is empty
     assert len(read_runs(workspace.marks_runs)) == 1
@@ -224,25 +232,23 @@ def test_a_log_written_before_another_is_refused_is_still_journaled(
     workspace, _ = prepared(tmp_path, [written, refused])
     # a log that names no scorer has nowhere to record an unscored sample's
     # exclusion, and Inspect refuses it
-    refused_log = write_log(
+    write_log(
         workspace.logs,
         refused,
         completed=1,
         scorers=[],
         samples=[errored("r0"), SynthSample("c1", score=1.0)],
     )
-    written_log = write_log(
+    write_log(
         workspace.logs,
         written,
         completed=1,
         samples=[errored("s0"), SynthSample("c0", score=1.0)],
     )
-    # the newer log is read first, so its target comes first
-    os.utime(refused_log, (1_000_000, 1_000_000))
-    os.utime(written_log, (2_000_000, 2_000_000))
     turn(workspace)
     ruling(workspace, "exclude", effect="2 samples excluded from scoring")
     turn(workspace)
+    # targets are ordered by task, so the refused log's comes second
     (run,) = read_runs(workspace.marks_runs).values()
     assert [target.task for target in run.targets] == [
         written.identifier,
@@ -411,13 +417,58 @@ def test_a_scan_finding_is_written_into_the_sample_its_row_names(
     # the headline moved by itself: one of three remaining is correct
     assert after.results is not None
     assert after.results.scores[0].metrics["accuracy"].value == pytest.approx(1 / 3)
-    assert settled.dispositions.pending == {}
+    assert settled.dispositions.owed == {}
     assert (
         settled.dispositions.marked(
             "excluded", [row.identifier for row in settled.progress.counted]
         )
         == 1
     )
+
+
+@pytest.mark.parametrize("lost", ["unreadable", "removed"])
+def test_a_ruled_scan_finding_is_written_whatever_becomes_of_its_scan_row(
+    lost: str, tmp_path: Path
+) -> None:
+    """An `exclude` of a flagged sample is a decision about the sample, and the sample stays in its task's log whatever happens to the scan results afterwards. So the mark is written, counted and reported when the scan results stop reading, or are moved away, before the tend that writes it."""
+    workspace = scanning(tmp_path, land=False)
+    samples = [SynthSample(f"s{n}", score=1.0) for n in range(1, 5)]
+    log = write_log(
+        workspace.logs, TASK, samples=samples, scores={"exact": {"accuracy": 1.0}}
+    )
+    record(
+        workspace,
+        str(log),
+        uuid=samples[0].uuid,
+        sample_id="s1",
+        value=True,
+        label="reward_hacking",
+    )
+    sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
+    turn(workspace)
+    rule(workspace, "exclude", effect="1 sample is out of the scores")
+    if lost == "unreadable":
+        corrupt(workspace)
+    else:
+        parquet(workspace).unlink()
+
+    turn(workspace)
+    apply_marks(workspace)
+    settled = turn(workspace)
+
+    scores = {
+        str(sample.id): (sample.scores or {})["exact"]
+        for sample in read_eval_log(str(log)).samples or []
+    }
+    assert scores["s1"].reason == "excluded"
+    assert list(settled.dispositions.marks.values()) == [MarkCounts(written=1)]
+    assert settled.dispositions.owed == {}
+    assert settled.dispositions.marked("excluded", [TASK.identifier]) == 1
+    assert [
+        (caveat.members, caveat.written)
+        for caveat in settled.caveats
+        if caveat.decision == "exclude"
+    ] == [(("s1:1",), True)]
 
 
 # --- the executor, driven directly -----------------------------------------
