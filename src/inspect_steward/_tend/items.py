@@ -858,12 +858,20 @@ def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[I
     """One item per task a live worker was given that the definition no longer names.
 
     The task is what an operator acts on: its worker is what they wait for or stop. The dynamic tasks whose logs are held in the directory with it (`Summary.held_dynamic`) are part of the same event, so they are counted in its sentence and raise nothing of their own. A creator dropped with twenty-seven dynamic tasks is one item, and it is gone when that one worker is.
+
+    A dynamic task's log goes with every task its worker ran, not only with the task that added it, because a log does not record which task that was (`_evalset.observe.call_logs`). So where the worker also ran a task the definition still names, the dynamic task logs it wrote are not held: they stay with the run for good, also when the dropped task is the one that added them. The sentence says that too, since nothing else tells an operator why dropping a task left its dynamic tasks' logs in the results.
     """
     items: list[Item] = []
     for identifier in result.summary.orphans_running:
         observation = lookup.get(identifier)
         key = observation.key if observation is not None else identifier
         held = len(result.summary.held_dynamic[identifier])
+        staying = sum(
+            1
+            for task in lookup.values()
+            if task.run_dynamic
+            and any(log.identifier == identifier for log in task.call_logs)
+        )
         items.append(
             Item(
                 id=f"orphan:{_named(observation, identifier)}",
@@ -880,6 +888,15 @@ def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[I
                         f"stay{'s' if held == 1 else ''} in the log directory "
                         f"until that worker exits"
                         if held
+                        else ""
+                    )
+                    + (
+                        f"; the log{'' if staying == 1 else 's'} of {staying} "
+                        f"dynamic task{'' if staying == 1 else 's'} its worker "
+                        f"ran stay{'s' if staying == 1 else ''} with the run "
+                        f"after that, because the worker also ran a task the "
+                        f"definition still names"
+                        if staying
                         else ""
                     )
                 ),

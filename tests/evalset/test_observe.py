@@ -247,7 +247,7 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
 
     assert added.state is expected
     assert added.run_match is match
-    assert [log.identifier for log in added.creator_logs] == creators
+    assert [log.identifier for log in added.call_logs] == creators
     assert added.task is None and added.required_samples is None
 
 

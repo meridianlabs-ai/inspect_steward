@@ -626,7 +626,7 @@ def _orphans_running(
 ) -> dict[str, list[str]]:
     """The orphans a live worker was given, in observation order, and with each the dynamic tasks whose orphaned logs are held with it.
 
-    A dynamic task is never given to a worker: its creator starts it inside its own `eval()` call, so the worker running a task that one of its creator logs belongs to (`TaskObservation.creator_logs`) is the worker that wrote its log. Its log is held for as long as that task is, which is what makes a dynamic task's log leave the directory with its creator's log and not before it. That matters most straight after a launch that drops the creator: the launch asks the creator's worker to stop and does not wait for it to exit, so the tend it then runs meets both logs still being written.
+    A dynamic task is never given to a worker: its creator starts it inside its own `eval()` call, so the worker running a task that one of the logs of that call belongs to (`TaskObservation.call_logs`) is the worker that wrote its log. Its log is held for as long as that task is, which is what makes a dynamic task's log leave the directory with the logs it was written with and not before them. That matters most straight after a launch that drops the creator: the launch asks the creator's worker to stop and does not wait for it to exit, so the tend it then runs meets both logs still being written.
 
     The two are kept apart because they are different facts. The keys are what is still running, one per task a worker was given. A dynamic task's log under a key is only held: nothing says it is still being written, and where one worker runs several dropped tasks it is listed under each of them.
     """
@@ -638,10 +638,10 @@ def _orphans_running(
     for task in observed.tasks:
         if task.state != TaskState.ORPHANED or not task.dynamic:
             continue
-        # one entry per creator task, however many of its logs the call wrote
-        for creator in dict.fromkeys(log.identifier for log in task.creator_logs):
-            if creator in held:
-                held[creator].append(task.identifier)
+        # one entry per task of the call, however many of its logs the call wrote
+        for given in dict.fromkeys(log.identifier for log in task.call_logs):
+            if given in held:
+                held[given].append(task.identifier)
     return held
 
 

@@ -34,7 +34,7 @@ from .._evalset.observe import (
     RunMatch,
     TaskState,
     answers_shape,
-    creator_logs,
+    call_logs,
     observe_tasks,
 )
 from .._schedule import RunningWorker
@@ -445,7 +445,7 @@ def _restoring(
 
     **And the shape, which is what makes the row's sentence true.** An archived attempt is a result from some earlier era of this workspace, and nothing about being asked for by identifier says it was produced under the slice, sandbox and gateway the run is now asking for — the two manifests a reshape compares are the last two, where the archive can be from any of them. Restoring one that answers a different question would move a log into `logs/` and say *that work does not run again* about work the very next tend re-runs, from nothing where it was redirected. So a task is restored only where one of its archived attempts answers: a cache entry for a different question is a miss.
 
-    **A restored task also brings back its attempts that a dynamic task's log was written with, whatever shape they answer.** An attempt that resumed an earlier one reuses the samples that had finished, and the samples those sent to a dynamic task are only in the dynamic task's log of the earlier attempt. That log belongs in `logs/` only while the earlier attempt is there (`creator_logs`), so the earlier attempt comes back too. Which attempts a log reused samples from is not in its header, so the rule is the one signoff keeps logs by (`_signoff.curate.plan`): every attempt of the task that is a creator log of a dynamic task's log. An attempt that succeeded and answers the shape is still the task's result, because `observe_tasks` elects it before it falls back to the newest success.
+    **A restored task also brings back its attempts that a dynamic task's log was written with, whatever shape they answer.** An attempt that resumed an earlier one reuses the samples that had finished, and the samples those sent to a dynamic task are only in the dynamic task's log of the earlier attempt. That log belongs in `logs/` only while the earlier attempt is there (`call_logs`), so the earlier attempt comes back too. Which attempts a log reused samples from is not in its header, so the rule is the one signoff keeps logs by (`_signoff.curate.plan`): every attempt of the task that is a creator log of a dynamic task's log. An attempt that succeeded and answers the shape is still the task's result, because `observe_tasks` elects it before it falls back to the newest success.
 
     Args:
         new: The manifest just captured.
@@ -461,7 +461,7 @@ def _restoring(
     )
     creators = {
         creator.location
-        for linked in creator_logs(everything).values()
+        for linked in call_logs(everything).values()
         for creator in linked
     }
     restoring: dict[str, list[LogAttempt]] = {}
@@ -510,9 +510,9 @@ def _dynamic_moves(
     - A dynamic task that observation orphans is archived by the next tend. Its logs in `logs/` are listed on the row of the task leaving the manifest that it was written with. One that was written with no such task was an orphan before this launch and is no part of what the launch changes.
     - A dynamic task kept only because a log in `logs/` cannot be read is not moved either way.
 
-    Because the restored attempts are part of what is observed, a dynamic task's log whose creator is leaving the manifest is not listed as leaving where the same launch restores another task of its `eval()` call: the tend will find it matched through the restored log and keep it.
+    Because the restored attempts are part of what is observed, a dynamic task's log written with a task that is leaving the manifest is not listed as leaving where the same launch restores another task of its `eval()` call: the tend will find it matched through the restored log and keep it.
 
-    Each log is on one row only. With several tasks of one `eval()` call on rows of the same kind, it is the row of the task that the oldest of the creator logs concerned belongs to.
+    Each log is on one row only. With several tasks of one `eval()` call on rows of the same kind, it is the row of the task that the oldest of the logs concerned belongs to.
 
     Args:
         new: The manifest just captured.
@@ -552,11 +552,7 @@ def _dynamic_moves(
                 attempt.location for attempt in attempts if attempt.location not in here
             ]
             restored = next(
-                (
-                    back[log.location]
-                    for log in task.creator_logs
-                    if log.location in back
-                ),
+                (back[log.location] for log in task.call_logs if log.location in back),
                 None,
             )
             if restored is None:
@@ -565,11 +561,7 @@ def _dynamic_moves(
                 returning.setdefault(restored, []).extend(coming)
         elif task.state is TaskState.ORPHANED:
             dropped = next(
-                (
-                    log.identifier
-                    for log in task.creator_logs
-                    if log.identifier in leaving
-                ),
+                (log.identifier for log in task.call_logs if log.identifier in leaving),
                 None,
             )
             if dropped is not None:

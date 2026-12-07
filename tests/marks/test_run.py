@@ -476,7 +476,7 @@ def test_a_log_still_being_written_defers_the_run(tmp_path: Path) -> None:
                 state=TaskState.DYNAMIC,
                 task=None,
                 current=replace(attempt(), status="started"),
-                creator_logs=(
+                call_logs=(
                     replace(attempt("logs/creator.eval"), identifier="creator"),
                 ),
                 run_match=RunMatch.MATCHED,
