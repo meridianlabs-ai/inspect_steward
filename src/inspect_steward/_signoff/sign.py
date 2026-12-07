@@ -207,6 +207,21 @@ def _signoff(
     ]
     warnings = _warnings(result)
     if blockers:
+        if [blocker.kind for blocker in blockers] == [STANDING]:
+            # **a withdrawal an earlier signoff could not make is owed by this
+            # one, though it signs nothing.** The run is signed and nothing has
+            # changed since, so its results are the ones the signature covers
+            # and what the ledger holds beyond them is exactly what was owed
+            # when that signature was recorded. Taking a replaced log out of a
+            # store needs no second signature: it is not a decision about the
+            # results (`_withdraw`). Under any other blocker the run is not in
+            # a state whose results are settled, and nothing is touched
+            return Signoff(
+                turn=result,
+                blockers=blockers,
+                withdrawn=_withdraw(workspace, result, warnings),
+                warnings=warnings,
+            )
         return Signoff(turn=result, blockers=blockers, warnings=warnings)
 
     # **the moves come first, so the counts the signature records are facts.**
