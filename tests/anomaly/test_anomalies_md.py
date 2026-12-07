@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from inspect_steward._anomaly.fold import absorb, as_events, read_anomalies
 from inspect_steward._anomaly.model import (
     Anomalies,
     Anomaly,
@@ -36,11 +37,12 @@ from inspect_steward._tend.render import marks_note
 from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
+    RULING,
     Workspace,
     append_event,
     read_journal,
 )
-from inspect_steward._workspace.journal import Ack
+from inspect_steward._workspace.journal import Ack, JournalEvent
 
 from .._logs import SynthSample, SynthTask, write_log
 from ..marks._runner import apply_marks
@@ -293,6 +295,56 @@ def test_a_merged_entry_carries_every_generation_the_decision_covered() -> None:
     assert caveat.scope == (
         "3 samples in `probe@openai/gpt-4o`, `second@openai/gpt-4o`"
     )
+
+
+def test_an_exclusion_after_a_re_run_that_failed_again_has_its_entry() -> None:
+    """A sample that fails again after a `rerun` is recorded apart from the window's own refs, and the `exclude` ruled next covers it. The first attempt's sample is out of the results; the second attempt's is the one excluded, and the report has to say so."""
+    task = "probe@openai/gpt-4o"
+    old = replace(
+        instance("s1", eval_id="e0", location="logs/old.eval"),
+        attempt_created="2026-08-30T10:00:00Z",
+    )
+    new = replace(
+        instance("s1", eval_id="e1", location="logs/new.eval"),
+        attempt_created="2026-08-30T12:00:00Z",
+    )
+
+    def decide(at: str, disposition: str) -> JournalEvent:
+        return JournalEvent.model_validate(
+            {
+                "ts": at,
+                "type": RULING,
+                "class": CLASS,
+                "disposition": disposition,
+                "reason": REASON,
+                "by": "kaia",
+                "effect": "1 sample excluded from scoring",
+            }
+        )
+
+    events = as_events(
+        absorb(Anomalies(), census(old), {}, unwritable={}), "2026-08-30T10:30:00Z"
+    )
+    events.append(decide("2026-08-30T11:00:00Z", "rerun"))
+    # the re-run lands as a new attempt, in which the same sample fails again
+    failed_again = absorb(read_anomalies(events), census(old, new), {}, unwritable={})
+    events.extend(as_events(failed_again, "2026-08-30T12:30:00Z"))
+    events.append(decide(RULED_AT, "exclude"))
+
+    (caveat,) = caveats(
+        read_anomalies(events),
+        {},
+        census(old, new),
+        current={task: "logs/new.eval"},
+        marks={},
+        sight=Sight(),
+    )
+
+    assert [pending.fields.get("outcome") for pending in failed_again] == [
+        "reran_failed"
+    ]
+    assert (caveat.decision, caveat.members) == ("exclude", ("s1:1",))
+    assert caveat.scope == "1 sample in `probe@openai/gpt-4o`"
 
 
 def test_one_sample_id_in_two_tasks_is_two_samples() -> None:
