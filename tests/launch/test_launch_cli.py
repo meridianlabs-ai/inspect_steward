@@ -17,6 +17,7 @@ the real first turn without an eval.
 logs, so the tend that ends a launch finds nothing to spawn.
 """
 
+import importlib
 import json
 from pathlib import Path
 from typing import Any
@@ -27,8 +28,10 @@ from inspect_steward._cli.launch import delta_lines
 from inspect_steward._cli.main import steward
 from inspect_steward._cli.options import PASSTHROUGH
 from inspect_steward._evalset.manifest import Manifest, read_manifest, write_manifest
+from inspect_steward._evalset.observe import IncompleteReason, TaskState
 from inspect_steward._launch import Delta, Reshaped
 from inspect_steward._launch.launch import _pool_advice
+from inspect_steward._tend import status
 from inspect_steward._workspace import (
     ALIASED,
     LAUNCHED,
@@ -44,12 +47,13 @@ from inspect_steward._workspace import (
 
 from .._logs import (
     DEFINITION,
+    SynthSample,
     SynthTask,
     synth_manifest,
     write_log,
     write_unreadable,
 )
-from ..schedule.test_tend import prepared
+from ..schedule.test_tend import paused, prepared, turn
 from ..timer._fake import FakeCrontab, fake_cron
 from ._fake import FakeCapture, fake_capture
 
@@ -542,6 +546,155 @@ def test_a_dropped_creator_s_dynamic_log_leaves_with_it_past_an_unreadable_log(
     }
 
 
+def test_a_restored_task_resumes_the_attempt_that_answers_past_an_earlier_creator_attempt(
+    workspace: Workspace, capture: FakeCapture
+) -> None:
+    """A task comes back from the archive with every attempt a fed log was written with, and the tend still resumes the attempt made under the limit the run asks for.
+
+    The earlier attempt succeeded under a smaller limit and the later one errored under this one with samples done. Electing the success because it succeeded would resume from it and run those samples again, or with a changed gateway start the task from nothing, after the launch said the task carries on.
+    """
+    for log in workspace.logs.iterdir():
+        log.unlink()
+    write_log(workspace.logs, ADDITION, selection={"limit": 5})
+    capture.manifest = synth_manifest([ADDITION], limit=5)
+    assert run("--no-timer", "--accept-archive").exit_code == 0
+    earlier = write_log(
+        workspace.logs_archive,
+        ECHO,
+        run_id="run-1",
+        created=EARLY,
+        selection={"limit": 1},
+        total=1,
+    )
+    rollouts = write_log(
+        workspace.logs_archive,
+        SynthTask("rollouts", fed=True),
+        run_id="run-1",
+        created=EARLY,
+    )
+    answering = write_log(
+        workspace.logs_archive,
+        ECHO,
+        run_id="run-2",
+        selection={"limit": 5},
+        status="error",
+        error="boom",
+        completed=1,
+    )
+    # nothing is spawned for the task, so what the tend decides can be read
+    paused(workspace)
+
+    capture.manifest = synth_manifest([ADDITION, ECHO], limit=5)
+    result = run("--no-timer")
+    observed = status(workspace).observed
+    assert observed is not None
+    echo = next(task for task in observed.tasks if task.identifier == ECHO.identifier)
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "restored 3 logs from the archive — a task that got its logs back "
+        "carries on from them and does not start again"
+    ) in result.output
+    assert {path.name for path in workspace.logs.iterdir()} >= {
+        earlier.name,
+        rollouts.name,
+        answering.name,
+    }
+    assert echo.current is not None
+    assert Path(echo.current.location).name == answering.name
+    assert (echo.state, echo.reason) == (TaskState.INCOMPLETE, IncompleteReason.ERROR)
+
+
+BOOM = (
+    "Traceback (most recent call last):\n"
+    '  File "/app/evals/rollouts.py", line 10, in solve\n'
+    '    raise ValueError("boom")\n'
+    "ValueError: boom\n"
+)
+
+
+@pytest.mark.usefixtures("capture")
+def test_a_launch_brings_back_one_copy_of_a_dynamic_log(workspace: Workspace) -> None:
+    """An archive can hold several copies of one fed log, and the launch brings back the finished one only.
+
+    A Steward release that does not recognise dynamic tasks archives a fed log while its worker is still writing it, and again after the next flush. Brought back together, the earlier copy reads as a second log of the task that nothing is writing: its errored samples are counted a second time, and an `exclude` for them is refused because that log can never be marked.
+    """
+    failed = [
+        SynthSample(name, error="ValueError('boom')", traceback=BOOM) for name in "ab"
+    ]
+    fed = SynthTask("rollouts", fed=True)
+    write_log(workspace.logs, ADDITION, run_id="run-1")
+    early = write_log(
+        workspace.logs_archive,
+        fed,
+        status="started",
+        run_id="run-1",
+        samples=[*failed, *(SynthSample(name, score=1.0) for name in "cd")],
+    )
+    stale = early.rename(early.with_name(f"{early.stem}-1{early.suffix}"))
+    final = write_log(
+        workspace.logs_archive,
+        fed,
+        run_id="run-1",
+        total=8,
+        completed=6,
+        samples=[*failed, *(SynthSample(name, score=1.0) for name in "cdefgh")],
+    )
+
+    result = run("--no-timer")
+    tended = turn(workspace)
+
+    assert result.exit_code == 0, result.output
+    assert "restore      1 log   of dynamic tasks" in result.output
+    assert (workspace.logs / final.name).exists()
+    assert [path.name for path in workspace.logs_archive.iterdir()] == [stale.name]
+    assert [item.summary for item in tended.items if item.kind == "anomaly"] == [
+        "2 samples in rollouts errored the same way (ValueError)"
+    ]
+    assert tended.stranded == {}
+    assert tended.archived == []
+
+
+def test_a_log_that_will_not_restore_ends_its_row(
+    workspace: Workspace, capture: FakeCapture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restore row is moved in order, the attempt the tend elects first and the fed logs last, and it stops at the first log that will not move.
+
+    A fed log moved after the attempt it was written with failed to move would be alone in the directory, and the tend that ends the launch would archive it again. Left in the archive, it is listed by the next launch once that attempt is in the directory.
+    """
+    search = SynthTask("search", samples=3)
+    earlier = write_log(
+        workspace.logs_archive, search, run_id="run-1", created=EARLY, completed=2
+    )
+    rollouts = write_log(
+        workspace.logs_archive,
+        SynthTask("rollouts", fed=True),
+        run_id="run-1",
+        created=EARLY,
+    )
+    current = write_log(workspace.logs_archive, search, run_id="run-2")
+    launch_module = importlib.import_module("inspect_steward._launch.launch")
+    restore = launch_module.restore_log
+
+    def stuck(location: str, log_dir: str) -> str:
+        if location.endswith(earlier.name):
+            raise OSError("the archive would not give it up")
+        return restore(location, log_dir)
+
+    monkeypatch.setattr(launch_module, "restore_log", stuck)
+    capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    result = run("--no-timer")
+
+    assert result.exit_code == 0, result.output
+    assert "restored 1 log from the archive" in result.output
+    assert "so 1 more of the logs of search" in result.output
+    assert (workspace.logs / current.name).exists()
+    assert {path.name for path in workspace.logs_archive.iterdir()} == {
+        earlier.name,
+        rollouts.name,
+    }
+
+
 @pytest.mark.usefixtures("capture")
 def test_a_launch_brings_back_a_dynamic_log_archived_without_its_creator_s(
     workspace: Workspace,
@@ -560,7 +713,10 @@ def test_a_launch_brings_back_a_dynamic_log_archived_without_its_creator_s(
 
     assert result.exit_code == 0, result.output
     assert "restore      1 log   of dynamic tasks" in result.output
-    assert "restored 1 log from the archive" in result.output
+    assert (
+        "restored 1 log of a dynamic task from the archive — beside the logs "
+        "it was written with"
+    ) in result.output
     assert tended.exit_code == 0, tended.output
     assert creator.exists() and (workspace.logs / stranded.name).exists()
     assert list(workspace.logs_archive.iterdir()) == []

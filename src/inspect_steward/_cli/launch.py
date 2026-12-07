@@ -804,10 +804,7 @@ def _echo_launch(result: Launch, root: Path) -> None:
         click.echo(f"scanning online with {', '.join(names)} — {result.scan_dir}")
 
     if result.restored:
-        click.echo(
-            f"restored {_plural(len(result.restored), 'log')} from the archive "
-            f"— that work does not run again"
-        )
+        click.echo(_restored_line(result))
 
     if result.reused:
         # named one by one rather than counted, and the source is the reason:
@@ -926,6 +923,25 @@ def delta_lines(delta: Delta, *, root: Path | None = None) -> list[str]:
             f"that are in logs/"
         )
     return lines
+
+
+def _restored_line(result: Launch) -> str:
+    """What the restore moved, and what that means for the tasks it was for.
+
+    A restored task is one whose archived logs include an attempt made under the settings the run now asks for, and the next tend takes the newest such attempt as the task's current one (`_launch.delta`). That attempt is the first log of the task to be moved, so a task that got any log back got that one. The sentence that is true of every such task is that it carries on from its logs: a finished attempt stands as the result, and an unfinished one is resumed with its completed samples kept. *That work does not run again* would be untrue of the second. A launch that only moved dynamic task logs back beside logs already in the directory restored no task, and says so.
+    """
+    logs = _plural(len(result.restored), "log")
+    if not result.delta.of(Change.RESTORE):
+        one = len(result.restored) == 1
+        return (
+            f"restored {logs} of {'a dynamic task' if one else 'dynamic tasks'} "
+            f"from the archive — beside the logs {'it was' if one else 'they were'} "
+            f"written with"
+        )
+    return (
+        f"restored {logs} from the archive — a task that got its logs back "
+        f"carries on from them and does not start again"
+    )
 
 
 def _plural(count: int, noun: str) -> str:

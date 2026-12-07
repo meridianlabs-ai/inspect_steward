@@ -766,13 +766,31 @@ def _restore(
 
     The logs on the restore rows, then the dynamic task logs that come back to a log already in the directory (`Delta.rejoining`). The delta decided all of them from one observation of the directory as this step leaves it, so nothing is worked out again here.
 
-    A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch. A dynamic task's log that did not move stays in the archive, and the next launch lists it again if a log it was written with is in the directory by then.
+    A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
+
+    **A row is moved in its own order and ends at the first log that will not move.** The order is the attempt the next tend elects, then the task's other attempts, then the dynamic task logs written with them (`TaskChange.logs`), so whatever part of a row has moved, by a failure or by a launch that died half-way, is a directory the next tend reads the way the delta did: the elected attempt is there before any attempt that is only kept beside it, and every dynamic task's log arrives after the attempt it belongs with. A dynamic task's log that was left behind stays in the archive, and the next launch lists it again if a log it was written with is in the directory by then.
     """
     restored: list[str] = []
-    for location in (
-        *(location for row in delta.of(Change.RESTORE) for location in row.logs),
-        *delta.rejoining,
-    ):
+    for row in delta.of(Change.RESTORE):
+        for index, location in enumerate(row.logs):
+            try:
+                restored.append(restore_log(location, log_dir))
+            except OSError as ex:
+                left = len(row.logs) - index - 1
+                _failed(
+                    workspace,
+                    failures,
+                    f"could not restore {location}"
+                    + (
+                        f", so {left} more of the logs of {row.key} "
+                        f"{'was' if left == 1 else 'were'} left in the archive"
+                        if left
+                        else ""
+                    ),
+                    ex,
+                )
+                break
+    for location in delta.rejoining:
         try:
             restored.append(restore_log(location, log_dir))
         except OSError as ex:

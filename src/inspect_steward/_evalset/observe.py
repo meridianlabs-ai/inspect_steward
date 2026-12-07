@@ -16,7 +16,7 @@ Two properties are borrowed from the journal, because they are properties of any
 """
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -186,7 +186,7 @@ class ObservedLogs:
     attempts: dict[str, list[LogAttempt]] = field(
         default_factory=dict[str, list[LogAttempt]]
     )
-    """Attempts per identifier, newest first by `created`."""
+    """Attempts per identifier, newest first by `created`, and where two were created in the same second the more complete copy first (`_recency`)."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -228,7 +228,7 @@ class ObservedLogs:
         for attempt in more:
             attempts.setdefault(attempt.identifier, []).append(attempt)
         for logs in attempts.values():
-            logs.sort(key=lambda attempt: attempt.created, reverse=True)
+            logs.sort(key=_recency, reverse=True)
         return replace(self, attempts=attempts)
 
     def current(self, identifier: str) -> LogAttempt | None:
@@ -236,15 +236,11 @@ class ObservedLogs:
 
         The latest *successful* attempt wins, falling back to the newest attempt when none succeeded. Deliberately not upstream's rule, which takes the newest by file mtime whatever its status: mtime is rewritten by restoring a log from the archive, and a re-run that errored should not displace a good result (execution.md, *Multiple logs per task*).
 
-        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `_current` asks the better one first and falls back to this.
+        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `current_attempt` asks the better one first and applies this rule to what is left.
+
+        **For a dynamic task this is the one log its eval wrote.** A dynamic task is never retried, so several files under its identifier are copies of that one log taken at different moments, and the first of them in `attempts` is the most complete (`_recency`). The archive of a workspace that an earlier Steward release ran can hold such copies, and a launch brings back this one only (`_launch.delta`).
         """
-        attempts = self.attempts.get(identifier)
-        if not attempts:
-            return None
-        return next(
-            (attempt for attempt in attempts if attempt.status == "success"),
-            attempts[0],
-        )
+        return _elect(self.attempts.get(identifier, []))
 
     def superseded(self, identifier: str) -> list[LogAttempt]:
         """Every attempt for an identifier other than the current one."""
@@ -480,7 +476,7 @@ async def observe_logs_async(
             attempts.setdefault(result.identifier, []).append(result)
 
     for identifier in attempts:
-        attempts[identifier].sort(key=lambda attempt: attempt.created, reverse=True)
+        attempts[identifier].sort(key=_recency, reverse=True)
 
     return ObservedLogs(
         log_dir=log_dir,
@@ -629,7 +625,7 @@ def _observe_task(
     manifest: Manifest, task: ManifestTask, logs: ObservedLogs
 ) -> TaskObservation:
     required = task.samples * task.epochs
-    current = _current(manifest, task, logs)
+    current = current_attempt(manifest, task, logs.attempts.get(task.identifier, []))
     if current is None:
         return TaskObservation(
             identifier=task.identifier,
@@ -654,22 +650,55 @@ def _observe_task(
     )
 
 
-def _current(
-    manifest: Manifest, task: ManifestTask, logs: ObservedLogs
+def current_attempt(
+    manifest: Manifest, task: ManifestTask, attempts: Sequence[LogAttempt]
 ) -> LogAttempt | None:
     """The attempt that answers for a task, once the question being asked is known.
 
     `ObservedLogs.current` cannot ask this — it serves directories with no manifest to compare against, so its rule is the newest successful attempt and nothing else. That rule holds until a run's shape moves and moves back: slice A, then B, then A again, where the newest success answers B and the one before it answers A. Taking the newest then re-runs work that is sitting in the directory, and for a redirect it re-runs it from nothing.
 
-    So the shape picks which attempt is the run's answer, and everything else — short, errored, invalidated — decides what to do with the one it picked. Where no attempt matches, the manifest-free rule stands: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
+    So the shape picks which attempts can be the run's answer, and everything else — short, errored, invalidated — decides what to do with the one that is picked. **Where any attempt was produced under the shape the run is asking for, the election is held among those attempts alone**, by the manifest-free rule: the newest that succeeded, or the newest of them where none did. An attempt that answers another question never displaces one that answers this one, whatever its status. A success under another gateway or sandbox holds no sample worth keeping, and electing it starts the task from nothing. A success under another slice is ordinarily the log the attempts under this slice were resumed from, and a resumed attempt's log holds every sample of its predecessor that is still wanted (Inspect copies them in before the log's first write), so resuming from the newest attempt under this slice keeps all of that and whatever was finished since. The one election this costs anything is a slice returned to whose own attempt never finished while a later attempt under another slice did: the task resumes from its unfinished attempt and may run again samples that the other log holds. Where no attempt matches, the manifest-free rule stands over all of them: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
+
+    **The election does not change when attempts that answer another question are added to the directory**, which is what a launch relies on. A restore brings a task back only where an archived attempt answers the shape, and may bring back other attempts with it that do not (`_launch.delta`): they are never elected, so the task carries on from the attempt that answers.
+
+    Public because `launch` orders a restore by it: the attempt that will be elected is moved first, so a restore that stops half-way leaves a directory in which the election is already the final one.
+
+    Args:
+        manifest: Desired state, whose overrides and options say what shape is being asked for.
+        task: The manifest row the attempts are paired with.
+        attempts: The task's attempts, newest first.
+
+    Returns:
+        The elected attempt, or `None` where the task has none.
+    """
+    answering = [
+        attempt for attempt in attempts if answers_shape(manifest, task, attempt)
+    ]
+    return _elect(answering or attempts)
+
+
+def _elect(attempts: Sequence[LogAttempt]) -> LogAttempt | None:
+    """The newest successful attempt of some, or the newest of them where none succeeded.
+
+    Args:
+        attempts: Attempts of one identifier, newest first.
     """
     return next(
-        (
-            attempt
-            for attempt in logs.attempts.get(task.identifier, [])
-            if attempt.status == "success" and answers_shape(manifest, task, attempt)
-        ),
-        logs.current(task.identifier),
+        (attempt for attempt in attempts if attempt.status == "success"),
+        attempts[0] if attempts else None,
+    )
+
+
+def _recency(attempt: LogAttempt) -> tuple[str, bool, float, str]:
+    """The key attempts of one identifier are ordered by, greatest first.
+
+    `created` orders attempts. The rest orders copies of one log, which share it. Inspect rewrites a log file whole each time it flushes, so a copy of a log taken while it was being written (a move that met the file mid-run, or one interrupted between its copy and its delete) is that log as it stood at an earlier moment. A copy that finished is therefore ahead of one that did not, and of two that did not, the one written later is ahead. The location makes the order total, so two readings of one directory always agree.
+    """
+    return (
+        attempt.created,
+        attempt.status != "started",
+        attempt.mtime or 0.0,
+        attempt.location,
     )
 
 

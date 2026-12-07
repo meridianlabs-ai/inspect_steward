@@ -17,14 +17,31 @@ found.
 through `launch` itself.
 """
 
+import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
-from inspect_steward._evalset.observe import ObservedLogs, observe_logs
+from inspect_steward._evalset.archive import restore_log
+from inspect_steward._evalset.manifest import Manifest
+from inspect_steward._evalset.observe import (
+    IncompleteReason,
+    ObservedLogs,
+    TaskState,
+    answers_shape,
+    observe_logs,
+    observe_tasks,
+)
 from inspect_steward._launch import Change, Delta, compute_delta
-from inspect_steward._schedule import RunningWorker
+from inspect_steward._schedule import (
+    ArchiveLog,
+    InFlight,
+    Pool,
+    RunningWorker,
+    reconcile,
+)
 
 from .._logs import SynthTask, synth_manifest, write_log, write_unreadable
 
@@ -919,3 +936,269 @@ def test_an_unchanged_slice_is_still_nothing_to_change(tmp_path: Path) -> None:
 
     assert delta.reshaped is None
     assert delta.empty
+
+
+Status = Literal["started", "success", "cancelled", "error"]
+
+GATEWAY_A = "https://a.example/v1"
+GATEWAY_B = "https://b.example/v1"
+
+
+def copies(directory: Path, *statuses: Status) -> None:
+    """Write copies of one fed log, in the order they were taken, each written after the one before.
+
+    What a Steward release that does not recognise dynamic tasks leaves in the archive: it archives a fed log at every tend while its worker is still writing it, Inspect writes the file again at its next flush, and a second file of one name is archived under a suffix.
+    """
+    taken: list[Path] = []
+    for index, status in enumerate(statuses):
+        written = write_log(
+            directory, FED, status=status, run_id="run-1", created=EARLIER
+        )
+        copy = written.with_name(f"{written.stem}-{index}{written.suffix}")
+        written.rename(copy)
+        os.utime(copy, (1_700_000_000 + index, 1_700_000_000 + index))
+        taken.append(copy)
+    # the first copy archived has the log's own name
+    taken[0].rename(taken[0].with_name(taken[0].name.replace("-0.", ".")))
+
+
+def one_finished_attempt(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, selection={"limit": 5})
+
+
+def an_older_definition_s_success_and_an_unfinished_attempt(
+    logs: Path, archive: Path
+) -> None:
+    write_log(archive, ECHO, created=EARLIER, selection={"limit": 3}, total=3)
+    write_log(
+        archive,
+        ECHO,
+        created=LATER,
+        selection={"limit": 5},
+        status="error",
+        error="boom",
+        completed=4,
+    )
+
+
+def a_creator_and_its_dynamic_log(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 5})
+    write_log(archive, FED, run_id="run-1")
+
+
+def copies_finished_last(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 5}, created=EARLIER)
+    copies(archive, "started", "started", "success")
+
+
+def copies_finished_first(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 5}, created=EARLIER)
+    copies(archive, "error", "started")
+
+
+def copies_none_finished(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 5}, created=EARLIER)
+    copies(archive, "started", "started")
+
+
+def an_earlier_creator_attempt_under_another_limit(logs: Path, archive: Path) -> None:
+    write_log(
+        archive,
+        ECHO,
+        run_id="run-1",
+        created=EARLIER,
+        selection={"limit": 3},
+        total=3,
+    )
+    write_log(archive, FED, run_id="run-1", created=EARLIER)
+    write_log(
+        archive,
+        ECHO,
+        run_id="run-2",
+        created=LATER,
+        selection={"limit": 5},
+        status="error",
+        error="boom",
+        completed=4,
+    )
+
+
+def an_earlier_creator_attempt_under_another_gateway(logs: Path, archive: Path) -> None:
+    write_log(archive, ECHO, run_id="run-1", created=EARLIER, model_base_url=GATEWAY_A)
+    write_log(archive, FED, run_id="run-1", created=EARLIER)
+    write_log(
+        archive,
+        ECHO,
+        run_id="run-2",
+        created=LATER,
+        model_base_url=GATEWAY_B,
+        status="error",
+        error="boom",
+        completed=4,
+    )
+
+
+def a_creator_attempt_that_answers_another_definition_only(
+    logs: Path, archive: Path
+) -> None:
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 3}, total=3)
+    write_log(archive, FED, run_id="run-1")
+
+
+def a_dynamic_log_archived_apart_from_its_creator_s(logs: Path, archive: Path) -> None:
+    write_log(logs, ECHO, run_id="run-1", selection={"limit": 5}, created=EARLIER)
+    copies(archive, "started", "success")
+
+
+def limited(*tasks: SynthTask) -> Manifest:
+    return synth_manifest(list(tasks), limit=5)
+
+
+def redirected(*tasks: SynthTask) -> Manifest:
+    return synth_manifest(list(tasks)).model_copy(
+        update={"overrides": EvalSetOverrides(model_base_url=GATEWAY_B)}
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "manifest", "back", "state", "reason"),
+    [
+        pytest.param(
+            one_finished_attempt,
+            limited,
+            ["19 echo success"],
+            TaskState.COMPLETE,
+            None,
+            id="one_finished_attempt",
+        ),
+        pytest.param(
+            an_older_definition_s_success_and_an_unfinished_attempt,
+            limited,
+            ["20 echo error"],
+            TaskState.INCOMPLETE,
+            IncompleteReason.ERROR,
+            id="an_older_definition_s_success_and_an_unfinished_attempt",
+        ),
+        pytest.param(
+            a_creator_and_its_dynamic_log,
+            limited,
+            ["19 echo success", "19 rollouts success"],
+            TaskState.COMPLETE,
+            None,
+            id="a_creator_and_its_dynamic_log",
+        ),
+        pytest.param(
+            copies_finished_last,
+            limited,
+            ["18 echo success", "18 rollouts success"],
+            TaskState.COMPLETE,
+            None,
+            id="copies_of_a_dynamic_log_the_finished_one_last",
+        ),
+        pytest.param(
+            copies_finished_first,
+            limited,
+            ["18 echo success", "18 rollouts error"],
+            TaskState.COMPLETE,
+            None,
+            id="copies_of_a_dynamic_log_the_finished_one_first",
+        ),
+        pytest.param(
+            copies_none_finished,
+            limited,
+            ["18 echo success", "18 rollouts started"],
+            TaskState.COMPLETE,
+            None,
+            id="copies_of_a_dynamic_log_none_finished",
+        ),
+        pytest.param(
+            an_earlier_creator_attempt_under_another_limit,
+            limited,
+            ["18 echo success", "18 rollouts success", "20 echo error"],
+            TaskState.INCOMPLETE,
+            IncompleteReason.ERROR,
+            id="an_earlier_creator_attempt_under_another_limit",
+        ),
+        pytest.param(
+            an_earlier_creator_attempt_under_another_gateway,
+            redirected,
+            ["18 echo success", "18 rollouts success", "20 echo error"],
+            TaskState.INCOMPLETE,
+            IncompleteReason.ERROR,
+            id="an_earlier_creator_attempt_under_another_gateway",
+        ),
+        pytest.param(
+            a_creator_attempt_that_answers_another_definition_only,
+            limited,
+            [],
+            TaskState.MISSING,
+            None,
+            id="a_creator_attempt_that_answers_another_definition_only",
+        ),
+        pytest.param(
+            a_dynamic_log_archived_apart_from_its_creator_s,
+            limited,
+            ["18 rollouts success"],
+            TaskState.COMPLETE,
+            None,
+            id="a_dynamic_log_archived_apart_from_its_creator_s",
+        ),
+    ],
+)
+def test_what_a_launch_restores_is_what_the_next_tend_elects_and_keeps(
+    tmp_path: Path,
+    shape: Callable[[Path, Path], None],
+    manifest: Callable[..., Manifest],
+    back: list[str],
+    state: TaskState,
+    reason: IncompleteReason | None,
+) -> None:
+    """The logs a launch moves back are the ones the tend after it treats as the run's: it archives none of them, it elects the attempt the restore row put first, and that attempt was made under the settings the run asks for.
+
+    Each case is an archive a workspace can hold when `echo` is put back into the definition. The launch's moves are carried out for real and the directory is read again, as the tend that ends the launch reads it.
+
+    A fed task keeps one log, the most complete copy of it, so a copy taken while the log was still being written never comes back to be read as a second, unfinished log.
+    """
+    logs = tmp_path / "logs"
+    archive = tmp_path / "logs-archive"
+    logs.mkdir()
+    shape(logs, archive)
+    new = manifest(ECHO)
+    held = {path.name for path in logs.iterdir()}
+
+    delta = compute_delta(
+        new,
+        manifest(),
+        logs=observe_logs(str(logs)),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+    rows = delta.of(Change.RESTORE)
+    for location in (*(log for row in rows for log in row.logs), *delta.rejoining):
+        restore_log(location, str(logs))
+    after = observe_logs(str(logs))
+    observed = observe_tasks(new, after)
+    echo, *dynamic = observed.tasks
+
+    assert (
+        sorted(
+            f"{attempt.created[11:13]} {attempt.task} {attempt.status}"
+            for attempts in after.attempts.values()
+            for attempt in attempts
+            if Path(attempt.location).name not in held
+        )
+        == back
+    )
+    assert (echo.state, echo.reason) == (state, reason)
+    for row in rows:
+        assert echo.current is not None and echo.task is not None
+        assert Path(echo.current.location).name == Path(row.logs[0]).name
+        assert answers_shape(new, echo.task, echo.current)
+    assert [(task.run_dynamic, len(task.attempts)) for task in dynamic] == [
+        (True, 1) for _ in dynamic
+    ]
+    assert not [
+        action
+        for action in reconcile(new, InFlight(), observed, pool=Pool()).actions
+        if isinstance(action, ArchiveLog)
+    ]

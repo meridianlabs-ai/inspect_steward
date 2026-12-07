@@ -13,7 +13,7 @@ alone: a generator's only proof is that a reader agrees with it.
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
@@ -729,6 +729,132 @@ def test_where_no_attempt_answers_the_newest_successful_one_still_does(
 
     assert only.reason is IncompleteReason.RESHAPED
     assert only.current is not None and only.current.created == LATER
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "wanted", "elected", "reason"),
+    [
+        pytest.param(
+            {"selection": {"limit": 3}, "total": 3},
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"limit": 5},
+            LATER,
+            IncompleteReason.ERROR,
+            id="a_raised_limit_whose_attempt_errored",
+        ),
+        pytest.param(
+            {"selection": {"limit": 3}, "total": 3},
+            {"selection": {"limit": 5}, "status": "started"},
+            {"limit": 5},
+            LATER,
+            IncompleteReason.STARTED,
+            id="a_raised_limit_whose_worker_died",
+        ),
+        pytest.param(
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"selection": {"limit": 3}, "total": 3},
+            {"limit": 5},
+            EARLIER,
+            IncompleteReason.ERROR,
+            id="a_slice_returned_to_whose_attempt_never_finished",
+        ),
+        pytest.param(
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"selection": {"limit": 5}, "total": 5, "completed": 5},
+            {"limit": 5},
+            LATER,
+            None,
+            id="a_success_under_the_shape_still_wins_among_those_that_answer",
+        ),
+    ],
+)
+def test_an_attempt_under_the_shape_asked_for_is_elected_over_one_that_is_not(
+    tmp_path: Path,
+    older: dict[str, Any],
+    newer: dict[str, Any],
+    wanted: dict[str, Any],
+    elected: str,
+    reason: IncompleteReason | None,
+) -> None:
+    """Where any attempt was made under the shape the run asks for, the election is among those attempts, whatever their status.
+
+    A success under another slice does not hold what the run is asking for, and the attempt under this slice was resumed from it, so it holds every sample of that success that is still wanted and whatever finished since. Electing the success resumes from it and runs the rest again each time a worker dies.
+    """
+    task = SynthTask("probe", samples=5)
+    write_log(tmp_path, task, created=EARLIER, **older)
+    write_log(tmp_path, task, created=LATER, **newer)
+
+    (only,) = observe_tasks(
+        synth_manifest([task], **wanted), observe_logs(tmp_path)
+    ).tasks
+
+    assert only.current is not None and only.current.created == elected
+    assert only.reason is reason
+
+
+def test_a_task_pointed_at_another_gateway_resumes_the_attempt_made_there(
+    tmp_path: Path,
+) -> None:
+    """A success under the old gateway holds no answer worth keeping, so electing it starts the task from nothing. The attempt made under the new gateway is elected instead and resumed, however it ended."""
+    task = SynthTask("probe", samples=5)
+    write_log(tmp_path, task, model_base_url="https://a.example/v1", created=EARLIER)
+    write_log(
+        tmp_path,
+        task,
+        model_base_url="https://b.example/v1",
+        created=LATER,
+        status="error",
+        error="boom",
+    )
+    manifest = synth_manifest([task]).model_copy(
+        update={"overrides": EvalSetOverrides(model_base_url="https://b.example/v1")}
+    )
+
+    (only,) = observe_tasks(manifest, observe_logs(tmp_path)).tasks
+
+    assert only.reason is IncompleteReason.ERROR
+    assert only.current is not None and only.current.created == LATER
+
+
+Status = Literal["started", "success", "cancelled", "error"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "current"),
+    [
+        pytest.param("started", "success", "success", id="finished_written_last"),
+        pytest.param("success", "started", "success", id="finished_written_first"),
+        pytest.param("started", "error", "error", id="one_that_ended_in_an_error"),
+        pytest.param("error", "started", "error", id="an_error_written_first"),
+        pytest.param("started", "started", "second", id="neither_finished"),
+    ],
+)
+def test_the_most_complete_copy_of_a_fed_log_stands_for_it(
+    tmp_path: Path, first: Status, second: Status, current: Status | Literal["second"]
+) -> None:
+    """Several files under one fed task's identifier are copies of its one log, taken at different moments. The copy that finished is the task's log, and of two that did not, the one written later.
+
+    A fed task is never retried, and all copies have one `created`, so status and write time are what tells them apart. The file names do not: the election is the same whichever copy sorts first.
+    """
+    statuses: tuple[Status, Status] = (first, second)
+    for directory, suffixes in ((tmp_path / "a", "01"), (tmp_path / "b", "10")):
+        copies: list[Path] = []
+        for index, status in enumerate(statuses):
+            written = write_log(directory, FED, status=status, run_id="run-1")
+            copy = written.with_name(
+                f"{written.stem}-{suffixes[index]}{written.suffix}"
+            )
+            written.rename(copy)
+            os.utime(copy, (1_700_000_000 + index, 1_700_000_000 + index))
+            copies.append(copy)
+
+        logs = observe_logs(directory)
+        elected = logs.current(FED.identifier)
+
+        wanted = copies[1] if current == "second" else copies[statuses.index(current)]
+        assert elected is not None
+        assert Path(elected.location).name == wanted.name
+        assert len(logs.superseded(FED.identifier)) == 1
 
 
 def test_a_changed_slice_is_still_reshaped_rather_than_redirected(

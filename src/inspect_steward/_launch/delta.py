@@ -12,7 +12,9 @@ A launch captures a fresh manifest and commits it as desired state. The delta is
 
 **Five rows, and the fifth is why the archive is a cache.** Edit a task's args, launch, decide the edit was wrong, revert, launch again: the original identifier is back and its log is sitting in `logs-archive/`, so satisfying it is a move rather than a re-run (workflow.md §2.2). Without the restore row that revert costs the same as the mistake did.
 
-**A dynamic task's log moves with the logs it was written with, and where it belongs is not decided here.** A dynamic task (one a running task added to its eval) is in no manifest, so no row is about it. Its log belongs in the run's directory exactly while a log written by the same `eval()` call is there as a manifest task's log, and that rule has one home, the observation every tend makes (`_evalset.observe.observe_tasks`). The launch moves logs before that tend runs, so it asks the same observation about the directory as its own restore will leave it: the logs in `logs/`, the archived attempts the restore rows bring back, and the archived dynamic task logs that could come back with them (`_dynamic_moves`). A dynamic task that observation keeps and that has no log in `logs/` gets its archived logs back, and one it orphans has its logs in `logs/` listed on the archiving row they leave with. So the files `--accept-archive` is asked about are the files the next tend moves, also where the same launch restores another task of the same `eval()` call, and a restored result has the rollouts behind it in the directory a signature covers.
+**A dynamic task's log moves with the logs it was written with, and where it belongs is not decided here.** A dynamic task (one a running task added to its eval) is in no manifest, so no row is about it. Its log belongs in the run's directory exactly while a log written by the same `eval()` call is there as a manifest task's log, and that rule has one home, the observation every tend makes (`_evalset.observe.observe_tasks`). The launch moves logs before that tend runs, so it asks the same observation about the directory as its own restore will leave it: the logs in `logs/`, the archived attempts the restore rows bring back, and the one archived log of each dynamic task that could come back with them (`_dynamic_moves`). A dynamic task that observation matches to the run and that has no log in `logs/` gets its archived log back, and one it does not match has its logs in `logs/` listed on the archiving row they leave with. So the files `--accept-archive` is asked about are the files a tend moves, also where the same launch restores another task of the same `eval()` call, and a restored result has the rollouts behind it in the directory a signature covers.
+
+**What a restore brings back is what the next tend keeps, and the same two elections decide both.** Which of a task's attempts counts is one election (`_evalset.observe.current_attempt`), held by the launch over the archive and by the tend over the directory, and a task is restored only where the attempt it elects answers the question the run is asking. Which file stands for a dynamic task's log is the other (`ObservedLogs.current`). Neither changes when the other restored logs are added to the directory, so the launch can say what the tend will do with every file it moves.
 
 **Identifiers are compared, never parsed.** Supersession asks *did this task survive under a different configuration*, and the manifest answers with fields — `file`, `name`, `model` — rather than with the shape of the identifier string. The identifier's format is upstream's to change; these three are a contract.
 """
@@ -35,6 +37,7 @@ from .._evalset.observe import (
     TaskState,
     answers_shape,
     call_logs,
+    current_attempt,
     observe_tasks,
 )
 from .._schedule import RunningWorker
@@ -127,7 +130,7 @@ class TaskChange:
     """Samples the row is about: what the new manifest asks for, or for an archiving row what the old one asked for — the work being set aside, which is also the work an `ADD` beside it will redo."""
 
     logs: tuple[str, ...] = ()
-    """Logs this row would move. In `logs/` for the archiving rows, in `logs-archive/` for a restore. The task's own logs, then the logs of the dynamic tasks that move with them. Empty where a task has no results yet, which is the common case for `ADD`.
+    """Logs this row would move. In `logs/` for the archiving rows, in `logs-archive/` for a restore. The task's own logs, then the logs of the dynamic tasks that move with them. On a restore the task's own logs start with the attempt the next tend elects, and that is the order they are moved in. Empty where a task has no results yet, which is the common case for `ADD`.
 
     A log is moved once, so it is on one row only. Where several tasks of one `eval()` call leave or come back together, the dynamic task logs of that call are on the row of the task that the oldest of those logs belongs to."""
 
@@ -443,9 +446,9 @@ def _restoring(
 
     **What is consulted is `logs/`.** A task already holding an attempt in the run's own directory is satisfied, and pulling a second copy back from the archive would add an attempt nobody asked for — which `observe_logs` would then have to arbitrate between, for no gain. The archive is a fallback for results the directory does not have.
 
-    **And the shape, which is what makes the row's sentence true.** An archived attempt is a result from some earlier era of this workspace, and nothing about being asked for by identifier says it was produced under the slice, sandbox and gateway the run is now asking for — the two manifests a reshape compares are the last two, where the archive can be from any of them. Restoring one that answers a different question would move a log into `logs/` and say *that work does not run again* about work the very next tend re-runs, from nothing where it was redirected. So a task is restored only where one of its archived attempts answers: a cache entry for a different question is a miss.
+    **And the election, which is what makes the row's sentence true.** An archived attempt is a result from some earlier era of this workspace, and nothing about being asked for by identifier says it was produced under the slice, sandbox and gateway the run is now asking for — the two manifests a reshape compares are the last two, where the archive can be from any of them. So the launch holds the election the next tend will hold (`current_attempt`) over the task's archived attempts, and restores the task only where the attempt elected answers the shape: a cache entry for a different question is a miss. The task then carries on from that attempt, complete or resumed, and never starts from nothing.
 
-    **A restored task also brings back its attempts that a dynamic task's log was written with, whatever shape they answer.** An attempt that resumed an earlier one reuses the samples that had finished, and the samples those sent to a dynamic task are only in the dynamic task's log of the earlier attempt. That log belongs in `logs/` only while the earlier attempt is there (`call_logs`), so the earlier attempt comes back too. Which attempts a log reused samples from is not in its header, so the rule is the one signoff keeps logs by (`_signoff.curate.plan`): every attempt of the task that is a creator log of a dynamic task's log. An attempt that succeeded and answers the shape is still the task's result, because `observe_tasks` elects it before it falls back to the newest success.
+    **Three kinds of attempt come back, and none of them changes that election.** The elected attempt. The task's other attempts that answer the shape, which are its history under the definition being returned to and stay in the directory until signoff, as they did before they were archived. And its attempts that a dynamic task's log was written with, whatever shape they answer: an attempt that resumed an earlier one reuses the samples that had finished, the samples those sent to a dynamic task are only in the dynamic task's log of the earlier attempt, and that log belongs in `logs/` only while the earlier attempt is there. Which attempts a log reused samples from is not in its header, so the rule is the one signoff keeps logs by (`_signoff.curate.plan`): every attempt of the task that a dynamic task's log was written with (`call_logs`). The election is held among the attempts that answer the shape wherever there is one, so an attempt that does not answer it is never elected over one that does, however recent or successful it is.
 
     Args:
         new: The manifest just captured.
@@ -454,30 +457,33 @@ def _restoring(
         archived: Its archive.
 
     Returns:
-        For each task being restored, the archived attempts that come back, newest first.
+        For each task being restored, the archived attempts that come back: the one the next tend elects, then the others, newest first.
     """
     everything = logs.with_attempts(
         attempt for attempts in archived.attempts.values() for attempt in attempts
     )
-    creators = {
-        creator.location
-        for linked in call_logs(everything).values()
-        for creator in linked
+    anchors = {
+        log.location
+        for written_with in call_logs(everything).values()
+        for log in written_with
     }
     restoring: dict[str, list[LogAttempt]] = {}
     for identifier, task in wanted.items():
         if logs.attempts.get(identifier):
             continue
         attempts = archived.attempts.get(identifier, [])
-        answering = [
-            attempt for attempt in attempts if answers_shape(new, task, attempt)
-        ]
-        if answering:
-            restoring[identifier] = [
+        elected = current_attempt(new, task, attempts)
+        if elected is None or not answers_shape(new, task, elected):
+            continue
+        restoring[identifier] = [
+            elected,
+            *(
                 attempt
                 for attempt in attempts
-                if attempt in answering or attempt.location in creators
-            ]
+                if attempt is not elected
+                and (answers_shape(new, task, attempt) or attempt.location in anchors)
+            ),
+        ]
     return restoring
 
 
@@ -486,7 +492,7 @@ class _DynamicMoves:
     """Which dynamic task logs a launch moves, or leaves for the next tend to move."""
 
     returning: dict[str, list[str]]
-    """Archived dynamic task logs that come back with a restored task, by that task's identifier, oldest first."""
+    """Archived dynamic task logs that come back with a restored task, by that task's identifier, oldest first. One for each dynamic task."""
 
     rejoining: list[str]
     """Archived dynamic task logs that come back to a log already in `logs/` (`Delta.rejoining`), oldest first."""
@@ -504,9 +510,9 @@ def _dynamic_moves(
 ) -> _DynamicMoves:
     """Where the launch's own moves leave every dynamic task's log.
 
-    One observation answers for both directions, and it is the observation the next tend makes (`observe_tasks`), taken over the directory as the restore will leave it: the logs in `logs/`, the archived attempts the restore rows bring back, and the archived logs of every dynamic task that has no log in `logs/`, which are there to be judged and come back only if they are kept. Whether a dynamic task's log belongs in `logs/` is not decided here.
+    One observation answers for both directions, and it is the observation the next tend makes (`observe_tasks`), taken over the directory as the restore will leave it: the logs in `logs/`, the archived attempts the restore rows bring back, and for every dynamic task that has no log in `logs/` its one archived log (`_archived_dynamic`), which is there to be judged and comes back only if it is kept. Whether a dynamic task's log belongs in `logs/` is not decided here.
 
-    - A dynamic task that observation matches to a manifest task's log belongs in `logs/`. Its archived logs come back: on the restore row of the task it was written with, or on no row where that task's log is already in `logs/`. A dynamic task that has a log in `logs/` is satisfied, as a manifest task with a log there is (`_restoring`), and its archived logs are not observed: a dynamic task is never retried, so an archived log under the same identifier is a copy of that log that a move left behind, and it stays in the archive.
+    - A dynamic task that observation matches to a manifest task's log belongs in `logs/`. Its archived log comes back: on the restore row of the task it was written with, or on no row where that task's log is already in `logs/`. A dynamic task that has a log in `logs/` is satisfied, as a manifest task with a log there is (`_restoring`), and its archived logs are not observed.
     - A dynamic task that observation orphans is archived by the next tend. Its logs in `logs/` are listed on the row of the task leaving the manifest that it was written with. One that was written with no such task was an orphan before this launch and is no part of what the launch changes.
     - A dynamic task kept only because a log in `logs/` cannot be read is not moved either way.
 
@@ -533,11 +539,10 @@ def _dynamic_moves(
         for attempt in attempts
     }
     after = logs.with_attempts(
-        attempt
-        for identifier, attempts in archived.attempts.items()
-        for attempt in attempts
-        if attempt.location in back
-        or (attempt.dynamic and identifier not in logs.attempts)
+        [
+            *(attempt for attempts in restoring.values() for attempt in attempts),
+            *_archived_dynamic(logs, archived),
+        ]
     )
 
     returning: dict[str, list[str]] = {}
@@ -571,6 +576,20 @@ def _dynamic_moves(
     return _DynamicMoves(returning=returning, rejoining=rejoining, leaving=departing)
 
 
+def _archived_dynamic(logs: ObservedLogs, archived: ObservedLogs) -> list[LogAttempt]:
+    """The one archived log of each dynamic task that has no log in `logs/`.
+
+    A dynamic task is never retried, so its identifier names one log, and several archived files under it are copies of that log taken at different moments: a Steward release that does not recognise dynamic tasks archives a dynamic task's log at every tend while its worker is still writing it, and Inspect writes the file again at its next flush. The copy that stands for the log is the one an observation elects (`ObservedLogs.current`), which is the most complete. It is the only one a launch considers, so a restore never puts a stale copy of a log beside the log itself, where the copy would read as a second, unfinished log of the task.
+    """
+    return [
+        copy
+        for identifier, attempts in archived.attempts.items()
+        if identifier not in logs.attempts
+        and any(attempt.dynamic for attempt in attempts)
+        and (copy := archived.current(identifier)) is not None
+    ]
+
+
 def _restorable(
     wanted: Mapping[str, ManifestTask],
     restoring: Mapping[str, Sequence[LogAttempt]],
@@ -578,7 +597,7 @@ def _restorable(
 ) -> list[TaskChange]:
     """Tasks the new manifest asks for whose results are sitting in the archive.
 
-    Each row lists the task's own archived attempts that come back (`_restoring`) and the archived dynamic task logs that come back with them (`_dynamic_moves`). Back in `logs/` a dynamic task's log is `DYNAMIC` again, because an attempt it was written with is a manifest task's log there, and its errored samples are classed like those of any dynamic task.
+    Each row lists the task's own archived attempts that come back (`_restoring`), the one the next tend elects first, and the archived dynamic task logs that come back with them (`_dynamic_moves`). Back in `logs/` a dynamic task's log is `DYNAMIC` again, because an attempt it was written with is a manifest task's log there, and its errored samples are classed like those of any dynamic task.
     """
     return [
         TaskChange(
