@@ -13,7 +13,9 @@ Six signatures, each read at the cheapest tier that can answer it:
 
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 
-**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it. What an abandoned log cannot take is a mark: Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for its samples, and one ruled before the worker died is handed back for a fresh decision (`_anomaly.fold.absorb`).
+**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
+
+**No mark can be written into an unfinished log that will never finish** (`Detection.unwritable`). Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for a sample in one, and one ruled while the log was still being written is handed back for a fresh decision (`_anomaly.fold.absorb`). Two kinds of log are in that state: an abandoned log, and the unfinished log of a manifest task that an operator has settled as it stands (`_unwritable`).
 
 **The census holds findings, and `Sight` holds where every log is.** A ruling is about samples, and a ruled sample can have no finding in the census while it is still in the results: its log is unfinished, would not read, or its scan row is missing. Whatever acts on a ruling or reports one places each ruled sample by where its log is (`_tend.placement`), so detection returns what it saw of every log in the directory (`Detection.sight`) and no reader infers anything from an instance being absent.
 """
@@ -22,7 +24,8 @@ from collections.abc import Callable, Set
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .._anomaly.fold import TaskHealth
+from .._anomaly.fold import TaskHealth, UnwritableLog
+from .._anomaly.model import Anomalies
 from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
@@ -41,6 +44,7 @@ from .._evalset.instances import (
     InstanceBatch,
     SampleCounts,
     classed_instances,
+    ref_eval,
     sample_uuids,
 )
 from .._evalset.observe import (
@@ -80,21 +84,38 @@ class Detection:
     abandoned_samples: dict[str, SampleCounts]
     """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
 
+    unwritable: dict[str, UnwritableLog]
+    """By eval id, every unfinished log that will never finish, so that no mark can ever be written into it (`_unwritable`): the abandoned logs, and the unfinished log of each manifest task that an operator settled as it stands."""
+
     sight: Sight
     """What this turn saw of every log in the directory (`placement.Sight`), which places a ruled sample the census does not hold."""
 
-    @property
-    def stranded(self) -> dict[str, dict[str, str]]:
-        """Per class, the samples in an abandoned log: each one's ref, to the task whose log it is.
+    def stranded(self, anomalies: Anomalies) -> dict[str, dict[str, str]]:
+        """Per class, the samples in a log no mark can be written into: each one's ref, to the task whose log it is.
 
         By ref and not by class, because what refuses an `exclude` or a `zero` is a sample the ruling would cover being in a log nothing can be written into (`_anomaly.fold.unwritable_tasks`). A class key outlives its windows, and a sample that an earlier window of the class already settled must not refuse a mark for a later window that does not hold it.
+
+        A sample's ref names the log it was read from (`_evalset.instances.ref_eval`), which is what places it here. So the samples are the census's and those of every window the journal holds: the unfinished log of a manifest task is not read, and its samples are in the census only on the turns its worker reported errors.
+
+        Args:
+            anomalies: The fold of the journal, whose windows hold the refs of the samples already absorbed.
         """
-        refs: dict[str, dict[str, str]] = {}
+        refs: dict[str, set[str]] = {}
         for batch in self.batches:
-            for instance in batch.instances:
-                if instance.location in self.abandoned:
-                    refs.setdefault(batch.class_key, {})[instance.ref] = instance.task
-        return refs
+            refs.setdefault(batch.class_key, set()).update(
+                instance.ref for instance in batch.instances
+            )
+        for anomaly in (*anomalies.open, *anomalies.settled):
+            refs.setdefault(anomaly.class_key, set()).update(
+                anomaly.refs, anomaly.failed_refs
+            )
+        stranded: dict[str, dict[str, str]] = {}
+        for class_key, listed in refs.items():
+            for ref in sorted(listed):
+                log = self.unwritable.get(ref_eval(ref))
+                if log is not None:
+                    stranded.setdefault(class_key, {})[ref] = log.task
+        return stranded
 
 
 def detect(
@@ -107,6 +128,7 @@ def detect(
     cache: ClassedCache,
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
+    settled: Set[str] = frozenset(),
     archived: Callable[[], frozenset[str]] = frozenset,
     uuids: Callable[[str], frozenset[str] | None] = sample_uuids,
 ) -> Detection:
@@ -121,6 +143,7 @@ def detect(
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back on execute.
         findings: Flagged samples read off the folded scan rows (`_scan.findings.scan_findings`), or `None` for a run that scans nothing. Composed by the caller because the read needs the scan directory, which is the manifest's to name and not this module's to resolve.
         memory_before: The host's memory as the previous tend recorded it, or `None` where none did. A worker that died without a traceback is classed the same either way; the reading rides in the evidence, because an OOM kill is the one death that leaves nothing else behind, and the number that explains it was visible a turn earlier.
+        settled: The identifiers of the manifest tasks an operator settled as they stand: an `accept` of the failure that keeps the task unfinished, or an acknowledged stall (`_tend.items.settled_by_decision`). Steward does not run such a task again, so its unfinished log will never finish (`_unwritable`).
         archived: Reads the eval id of every log in the run's archive (`placement.Sight.archived`).
         uuids: Reads the sample uuids a log holds, by its location (`placement.Sight.uuids`).
 
@@ -171,6 +194,7 @@ def detect(
             for location in abandoned
             if location in classed.samples
         },
+        unwritable=_unwritable(observed, inflight, abandoned, settled),
         sight=_sight(observed, logs, classed.whole, archived=archived, uuids=uuids),
     )
 
@@ -225,6 +249,46 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
     """
     created, began = unix_time(attempt.created), unix_time(spawned)
     return created is not None and began is not None and created < int(began)
+
+
+def _unwritable(
+    observed: ObservedTasks,
+    inflight: InFlight,
+    abandoned: Set[str],
+    settled: Set[str],
+) -> dict[str, UnwritableLog]:
+    """By eval id, every unfinished log that will never finish.
+
+    A mark is written into a finished log, and Steward does not rewrite an unfinished one: the file would then claim results nobody computed. Most unfinished logs end that wait themselves. A log still being written finishes, and the unfinished log of a manifest task whose worker died is replaced by the task's next attempt, after which its samples are out of the results. Two kinds of log do neither:
+
+    - An abandoned log (`_abandoned`): a dynamic task is never started again.
+    - The current log of a manifest task that an operator settled as it stands (`settled`) while no worker is running it. Steward does not start such a task again, so the unfinished log stays the task's result. A relaunch that asks for the task again, or whatever ends an acknowledged stall, takes the task out of `settled`, and its log is then replaced like any other.
+
+    Args:
+        observed: The manifest read against the directory.
+        inflight: The worker record, which says which manifest tasks a worker is running.
+        abandoned: Locations of the abandoned logs.
+        settled: The identifiers of the manifest tasks an operator settled as they stand.
+    """
+    running = inflight.running_identifiers
+    unwritable: dict[str, UnwritableLog] = {}
+    for task in observed.tasks:
+        current = task.current
+        settled_as_it_stands = (
+            task.counted
+            and current is not None
+            and current.status == "started"
+            and task.identifier in settled
+            and task.identifier not in running
+        )
+        for attempt in task.attempts:
+            if attempt.location in abandoned or (
+                settled_as_it_stands and attempt is current
+            ):
+                unwritable[attempt.eval_id] = UnwritableLog(
+                    task=task.identifier, location=attempt.location
+                )
+    return unwritable
 
 
 def _sight(

@@ -6,17 +6,17 @@ Two halves, one discipline. `read_anomalies` replays the journal into `Anomalies
 
 **Routing after a ruling.** A `rerun` ruling closes its window; what fails afterwards is not more of the same anomaly. A new instance in a *newer* attempt is either the authorized re-run failing again — same sample-in-task, or same task, as the ruled population — which lands as a `reran_failed` resolution on the ruled window, or a genuinely new failure, which opens the next generation carrying the ruling as precedent. A **warm** requeue re-runs in-attempt and never moves the attempt instant, so its outcomes route by the applied-rulings fold instead (`applied.py`): a failure whose target was warm-requeued is `reran_failed` whatever its attempt says, and a warm pass is witnessed by the application record plus an empty `unapplied` remainder. And a `reran_failed` is sticky: the window stays `RULED` and cannot pass mechanically while the census holds instances newer than the ruling or the failure postdates the ruling in force, so only a fresh ruling — a new instant — re-arms the pass.
 
-**A mark that can never be written is handed back.** An `exclude` or a `zero` settles its window on the spot, and its effect lands later, when a runner writes it into the log. A dynamic task's log whose worker died never finishes and is never replaced (an abandoned log, `_tend.detect`), and Steward does not rewrite an unfinished log, so a mark ruled while that worker was alive can never land. The ruled samples in such a log leave the settled window and open the class's next generation, with the ruling as precedent (an `unwritable` resolution): the decision is owed again, and until it is made the signoff gate sees an open window and not an exclusion nobody wrote.
+**A mark that can never be written is handed back.** An `exclude` or a `zero` settles its window on the spot, and its effect lands later, when a runner writes it into the log. Steward does not rewrite an unfinished log, and some unfinished logs never finish and are never replaced (`_tend.detect.Detection.unwritable`): a dynamic task's log whose worker died, and the log of a manifest task that an operator settled as it stands. A mark ruled while such a log was still being written can never land. The ruled samples in it leave the settled window and join the class's absorbing window, opened as the next generation where there is none, with the ruling as precedent (an `unwritable` resolution): the decision is owed again, and until it is made the signoff gate sees an open window and not an exclusion nobody wrote.
 
 **Tasks heal mechanically; samples never do.** An un-ruled `task:` window resolves itself (`reran_passed`) once every involved task is `COMPLETE` again and the class has gone quiet — Steward already respawns workers without asking, and a transient death that its own retry absorbed must not gate signoff. Sample, limit, and score windows never auto-resolve: their residue is in the data, and the four-answer question stands until an operator rules (workflow.md §12).
 """
 
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from .._evalset.classify import kind_of, scan_family, scan_task
-from .._evalset.instances import Instance, InstanceBatch
+from .._evalset.instances import Instance, InstanceBatch, ref_eval, ref_sample
 from .._util.duration import is_after as _after
 from .._workspace.journal import (
     INSTANCE,
@@ -562,13 +562,23 @@ class TaskHealth:
     """The current attempt's `created`, for ordering against a ruling — a sample-kind re-run must land as a *new* attempt to count as the ruling's outcome."""
 
 
+@dataclass(frozen=True)
+class UnwritableLog:
+    """An unfinished log that will never finish, so that no mark can ever be written into it (`_tend.detect.Detection.unwritable`)."""
+
+    task: str
+    """The identifier of the task the log is a log of."""
+
+    location: str
+
+
 def absorb(
     anomalies: Anomalies,
     batches: Sequence[InstanceBatch],
     health: Mapping[str, TaskHealth],
     applied: Applied | None = None,
     *,
-    abandoned: Set[str],
+    unwritable: Mapping[str, UnwritableLog],
 ) -> list[Pending]:
     """Diff a turn's detection against the fold: the events this turn owes.
 
@@ -577,7 +587,7 @@ def absorb(
         batches: Detection's full census, one batch per class.
         health: Per task, whether it stands recovered — what turns a pending re-run or a respawned worker into a resolution.
         applied: The applied-rulings fold, for the warm boundary: a warm requeue never moves the attempt's `created`, so its outcomes are routed and passed by the application record rather than by attempt instants. Omitted, nothing warm was ever applied.
-        abandoned: Locations of the logs no mark can ever be written into (`_tend.detect.Detection.abandoned`). A sample in one that an `exclude` or a `zero` covers is handed back for a fresh decision.
+        unwritable: By eval id, the logs no mark can ever be written into (`_tend.detect.Detection.unwritable`). A sample in one that an `exclude` or a `zero` covers is handed back for a fresh decision.
 
     Returns:
         Pending `opened`/`instance`/`resolution` events, ordered so folding them after the journal is well-defined (a class's `reran_failed` precedes the `opened` of its next generation).
@@ -610,7 +620,7 @@ def absorb(
                     )
                 )
             pending.append(_instance_pending(batch, new))
-    pending.extend(_unwritable(anomalies, batches, abandoned))
+    pending.extend(_unwritable(anomalies, unwritable))
     for anomaly in anomalies.open:
         passed = _passed(anomaly, health, active, present, applied)
         if passed is not None:
@@ -631,16 +641,16 @@ def covered_refs(anomaly: Anomaly, ruling_ts: str) -> frozenset[str]:
 def unwritable_tasks(
     windows: Iterable[Anomaly], stranded: Mapping[str, str]
 ) -> tuple[str, ...]:
-    """The tasks whose abandoned log holds samples that a ruling made now on these windows would cover.
+    """The tasks whose unfinished log, which will never finish, holds samples that a ruling made now on these windows would cover.
 
-    What refuses an `exclude` or a `zero`: neither can be written into an abandoned log, so a ruling that covered such a sample would be handed straight back (`_unwritable`). Asked of the windows a ruling would close and never of the class key: a class outlives its windows, and the abandoned log stays in the directory for good, so a sample an earlier window settled would otherwise refuse the mark for every later window of the class.
+    What refuses an `exclude` or a `zero`: neither can be written into an unfinished log that will never finish, so a ruling that covered such a sample would be handed straight back (`_unwritable`). Asked of the windows a ruling would close and never of the class key: a class outlives its windows, and such a log stays in the directory, so a sample an earlier window settled would otherwise refuse the mark for every later window of the class.
 
     Args:
         windows: The windows a ruling would close: the class's windows that are not terminal.
-        stranded: The class's samples in an abandoned log, ref to task (`_tend.detect.Detection.stranded`).
+        stranded: The class's samples in a log no mark can be written into, ref to task (`_tend.detect.Detection.stranded`).
 
     Returns:
-        The tasks, each once, in the order `stranded` holds their samples. Empty where the ruling would cover no sample in an abandoned log.
+        The tasks, each once, in the order `stranded` holds their samples. Empty where the ruling would cover no sample in such a log.
     """
     covered = frozenset[str]().union(
         *(anomaly.refs | anomaly.failed_refs.keys() for anomaly in windows)
@@ -758,50 +768,66 @@ def _reran_failed(ruled: Anomaly, failed: list[Instance]) -> Pending:
 
 
 def _unwritable(
-    anomalies: Anomalies, batches: Sequence[InstanceBatch], abandoned: Set[str]
+    anomalies: Anomalies, unwritable: Mapping[str, UnwritableLog]
 ) -> list[Pending]:
-    """One `unwritable` resolution per marking ruling with samples in an abandoned log.
+    """One `unwritable` resolution per marking ruling with samples in a log no mark can be written into.
 
     Grouped by `(class, ruling instant)`, the key the executor applies a ruling on: a ruling that closed two generations is one decision, and the fold takes the refs out of every window standing under it.
+
+    Decided from the refs the journal holds and not from the census. A ref names the log its sample was read from (`ref_eval`), and that log is unwritable or it is not, whether or not its samples were read this turn: the unfinished log of a manifest task is not read once its worker is gone.
     """
-    if not abandoned:
+    if not unwritable:
         return []
+    stranded: dict[tuple[str, str], tuple[Anomaly, dict[str, UnwritableLog]]] = {}
+    for anomaly in anomalies.settled:
+        ruling = anomaly.ruling
+        if ruling is None or ruling.disposition not in WRITTEN_MARKS:
+            continue
+        held = {
+            ref: unwritable[ref_eval(ref)]
+            for ref in sorted(covered_refs(anomaly, ruling.ts))
+            if ref_eval(ref) in unwritable
+        }
+        if held:
+            stranded.setdefault((anomaly.class_key, ruling.ts), (anomaly, {}))[
+                1
+            ].update(held)
     pending: list[Pending] = []
-    for batch in batches:
-        stranded: dict[str, list[Instance]] = {}
-        for anomaly in anomalies.settled:
-            ruling = anomaly.ruling
-            if (
-                anomaly.class_key != batch.class_key
-                or ruling is None
-                or ruling.disposition not in WRITTEN_MARKS
-            ):
-                continue
-            covered = covered_refs(anomaly, ruling.ts)
-            stranded.setdefault(ruling.ts, []).extend(
-                instance
-                for instance in batch.instances
-                if instance.ref in covered and instance.location in abandoned
-            )
-        for ruled_at, instances in stranded.items():
-            if not instances:
-                continue
-            count = len(instances)
-            fields = _instance_fields(batch, instances)
-            fields.update(
-                {
-                    "outcome": Outcome.UNWRITABLE.value,
-                    "for": ruled_at,
-                    "detail": (
-                        f"{count} sample{'s' if count != 1 else ''} ruled at "
-                        f"{ruled_at} {'are' if count != 1 else 'is'} in a log its "
-                        f"worker left unfinished, which nothing can be written "
-                        f"into, so the ruling was not carried out for "
-                        f"{'them' if count != 1 else 'it'}"
-                    ),
-                }
-            )
-            pending.append(Pending(type=RESOLUTION, fields=fields))
+    for (class_key, ruled_at), (anomaly, held) in sorted(stranded.items()):
+        count = len(held)
+        fields: dict[str, Any] = {
+            "class": class_key,
+            "kind": anomaly.kind,
+            "substrate": anomaly.substrate,
+            "dynamic": anomaly.dynamic,
+            "count": count,
+            "refs": list(held),
+        }
+        samples = [
+            f"{sample[0]}:{sample[1]}"
+            for ref in held
+            if (sample := ref_sample(ref)) is not None and sample[0]
+        ][:SAMPLE_CAP]
+        if samples:
+            fields["samples"] = samples
+        fields["tasks"] = sorted({log.task for log in held.values()})
+        fields["logs"] = sorted({log.location for log in held.values()})[:LOG_CAP]
+        if anomaly.evidence.exemplar:
+            fields["exemplar"] = anomaly.evidence.exemplar
+        fields.update(
+            {
+                "outcome": Outcome.UNWRITABLE.value,
+                "for": ruled_at,
+                "detail": (
+                    f"{count} sample{'s' if count != 1 else ''} ruled at "
+                    f"{ruled_at} {'are' if count != 1 else 'is'} in a log its "
+                    f"worker left unfinished, which nothing can be written "
+                    f"into, so the ruling was not carried out for "
+                    f"{'them' if count != 1 else 'it'}"
+                ),
+            }
+        )
+        pending.append(Pending(type=RESOLUTION, fields=fields))
     return pending
 
 
@@ -929,6 +955,7 @@ __all__ = [
     "SAMPLE_CAP",
     "Pending",
     "TaskHealth",
+    "UnwritableLog",
     "absorb",
     "as_events",
     "covered_refs",

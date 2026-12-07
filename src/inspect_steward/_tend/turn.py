@@ -153,6 +153,7 @@ from .items import (
     Item,
     Supervision,
     Verdict,
+    settled_by_decision,
     signed_off,
     tend_items,
     unfinished,
@@ -435,9 +436,9 @@ class TendResult:
     stranded: dict[str, dict[str, str]] = field(
         default_factory=dict[str, dict[str, str]]
     )
-    """Per class, its samples in an abandoned log, ref to the dynamic task (`detect.Detection.stranded`).
+    """Per class, its samples in an unfinished log that will never finish, ref to the task whose log it is (`detect.Detection.stranded`).
 
-    An abandoned log is one a dynamic task's worker left unfinished. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
+    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
     """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
@@ -1239,6 +1240,7 @@ def _turn(
         cache=classed,
         findings=found.instances,
         memory_before=history.memory[-1] if history.memory else None,
+        settled=settled_by_decision(decision.summary, history.acknowledged),
         archived=_archived_evals(log_dir),
         uuids=_held_uuids(observed, reused),
     )
@@ -1269,7 +1271,7 @@ def _turn(
         detection.batches,
         task_health(observed),
         applied,
-        abandoned=detection.abandoned,
+        unwritable=detection.unwritable,
     )
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
@@ -1282,7 +1284,7 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    stranded = detection.stranded
+    stranded = detection.stranded(anomalies)
     policy, declined = policy_rulings(
         anomalies, settings.preauthorized, affected, stranded=stranded
     )

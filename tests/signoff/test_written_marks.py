@@ -546,3 +546,72 @@ def test_a_written_scan_exclusion_is_reported_after_its_scanned_attempt_is_archi
             (caveat.decision, caveat.members, caveat.written)
             for caveat in result.caveats
         ] == [("exclude", ("s1:1",), True)]
+
+
+# --- a task settled as it stands -------------------------------------------
+
+
+def test_an_exclude_in_the_log_of_a_task_accepted_as_it_stands_is_handed_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `exclude` was ruled on two errored samples of a task while its worker ran. The worker then died and the operator accepted the task as it stands, so Steward does not start it again and its unfinished log stays its result. Nothing is ever written into that log, so the two samples go back for a fresh decision, a new `exclude` is refused, and a `score` settles them and lets the run sign."""
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [PROBE, OTHER])
+    write_log(workspace.logs, OTHER, created=EARLY)
+    write_log(
+        workspace.logs,
+        PROBE,
+        status="started",
+        run_id="run-1",
+        created=EARLY,
+        samples=[failed(1), failed(2)] + [SynthSample(n, score=1.0) for n in (3, 4)],
+    )
+    key = excluded_while_alive(workspace, [PROBE, OTHER], PROBE, errored=2)
+    monkeypatch.chdir(workspace.root)
+    accepted = run(
+        "rule",
+        "task:vanished",
+        "--disposition",
+        "accept",
+        "--by",
+        "kaia",
+        "--reason",
+        "the host is gone, the results stand without the rest",
+        "--effect",
+        "probe is reported over the samples that finished",
+    )
+    assert accepted.exit_code == 0, accepted.output
+
+    refused = sign(workspace)
+
+    assert refused.signature is None
+    assert kinds(refused) == [OPEN_WINDOW]
+    assert refused.turn.spawned == []
+    (window,) = refused.turn.anomalies.open
+    assert (window.class_key, window.evidence.count) == (key, 2)
+    (item,) = [
+        item
+        for item in refused.turn.items
+        if item.kind == ANOMALY and item.subject == key
+    ]
+    assert "the ruling was not carried out for them" in item.summary
+
+    def rule(disposition: str) -> Any:
+        return run(
+            "rule", key, "--disposition", disposition, "--by", "kaia", "--reason", "x"
+        )
+
+    excluded = rule("exclude")
+    assert excluded.exit_code != 0
+    assert "a log that never finished (probe)" in excluded.output
+    scored = rule("score")
+    assert scored.exit_code == 0, scored.output
+
+    signed = sign(workspace)
+
+    assert kinds(signed) == []
+    assert signed.signature is not None
+    assert sorted(caveat.decision for caveat in signed.turn.caveats) == [
+        "accept",
+        "score",
+    ]

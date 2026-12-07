@@ -6,15 +6,18 @@ Sample-level classification is `test_instances.py`'s subject; here the claims ar
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from inspect_ai.log import read_eval_log
 from inspect_steward._anomaly.fold import (
     TaskHealth,
+    UnwritableLog,
     absorb,
     as_events,
     read_anomalies,
 )
+from inspect_steward._anomaly.model import Anomalies, Anomaly, AnomalyState, Evidence
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
@@ -87,6 +90,7 @@ def run(
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
     fleet: LiveFleet | None = None,
+    settled: frozenset[str] = frozenset(),
     archived: frozenset[str] = frozenset(),
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
@@ -99,6 +103,7 @@ def run(
         cache=ClassedCache(),
         findings=findings,
         memory_before=memory_before,
+        settled=settled,
         archived=lambda: archived,
     )
 
@@ -804,7 +809,7 @@ class TestAbandoned:
         assert self.errors(detection) == [(self.KEY, 5)]
         assert detection.abandoned == {dead.as_uri()}
         (batch,) = [batch for batch in detection.batches if batch.kind == "error"]
-        assert detection.stranded == {
+        assert detection.stranded(Anomalies()) == {
             self.KEY: {
                 instance.ref: self.FED.identifier for instance in batch.instances
             }
@@ -930,7 +935,7 @@ class TestAbandoned:
                         read_anomalies(events),
                         detection.batches,
                         {},
-                        abandoned=detection.abandoned,
+                        unwritable=detection.unwritable,
                     ),
                     "2026-08-23T20:00:00Z",
                 )
@@ -938,7 +943,7 @@ class TestAbandoned:
             policy, _ = policy_rulings(
                 read_anomalies(events),
                 {"error:*": "exclude"},
-                stranded=detection.stranded,
+                stranded=detection.stranded(read_anomalies(events)),
             )
             events.extend(as_events(policy, "2026-08-23T20:00:01Z"))
             granted.extend(entry.fields["class"] for entry in policy)
@@ -952,6 +957,70 @@ class TestAbandoned:
 
         assert abandoned == [{dead.as_uri()}] * 4
         assert granted == []
+
+
+class TestUnwritable:
+    """An unfinished log that will never finish is one no mark can be written into.
+
+    A manifest task's unfinished log is usually replaced by the task's next attempt. One that an operator settled as it stands is not started again, so its unfinished log stays its result.
+    """
+
+    TASK = SynthTask("probe", samples=4)
+    KEY = "error:evals.scorer.ScorerError@evals/scorer.py:score"
+
+    @pytest.mark.parametrize(
+        ("status", "settled", "running", "unwritable"),
+        [
+            pytest.param("started", True, False, True, id="settled, no worker"),
+            # the task's next attempt replaces the log
+            pytest.param("started", False, False, False, id="not settled"),
+            # the log may still finish
+            pytest.param("started", True, True, False, id="a worker runs the task"),
+            pytest.param("success", True, False, False, id="the log finished"),
+        ],
+    )
+    def test_the_unfinished_log_of_a_task_settled_as_it_stands_is_unwritable(
+        self,
+        status: Literal["started", "success"],
+        settled: bool,
+        running: bool,
+        unwritable: bool,
+        tmp_path: Path,
+    ) -> None:
+        log = write_log(tmp_path, self.TASK, status=status)
+        worker = RunningWorker(
+            worker="w1", identifiers=(self.TASK.identifier,), pid=4242, host="here"
+        )
+        ruled = f"{eval_id(log)}:1:1:uuid-1-1"
+        elsewhere = "another-eval:1:1:uuid-1-1"
+        window = Anomaly(
+            class_key=self.KEY,
+            kind="error",
+            state=AnomalyState.ACCEPTED,
+            evidence=Evidence(count=2),
+            refs=frozenset({ruled, elsewhere}),
+        )
+
+        detection = run(
+            tmp_path,
+            [self.TASK],
+            inflight=InFlight(running=[worker]) if running else None,
+            settled=frozenset({self.TASK.identifier}) if settled else frozenset(),
+        )
+
+        assert detection.unwritable == (
+            {
+                eval_id(log): UnwritableLog(
+                    task=self.TASK.identifier, location=log.as_uri()
+                )
+            }
+            if unwritable
+            else {}
+        )
+        # a ruled sample is found in such a log by its ref, read or not
+        assert detection.stranded(Anomalies(settled=(window,))) == (
+            {self.KEY: {ruled: self.TASK.identifier}} if unwritable else {}
+        )
 
 
 class TestSight:

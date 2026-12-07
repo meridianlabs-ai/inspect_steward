@@ -304,7 +304,7 @@ A `rerun` runs the samples again in the worker Steward launched for their task. 
 WRITTEN_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO})
 """The dispositions Steward carries out by writing into the sample's log, which it cannot do for a log that never finished.
 
-Steward does not rewrite an unfinished log: the file would then claim results nobody computed. A dynamic task's log that its eval left unfinished stays that way (an abandoned log, `_tend.detect`), so neither mark can ever be written for a sample in one.
+Steward does not rewrite an unfinished log: the file would then claim results nobody computed. Some unfinished logs stay that way (`_tend.detect.Detection.unwritable`): a dynamic task's log that its eval left unfinished (an abandoned log), and the log of a manifest task that an operator settled as it stands. Neither mark can ever be written for a sample in one.
 """
 
 
