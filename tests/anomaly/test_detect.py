@@ -831,6 +831,25 @@ class TestAbandoned:
                 BETWEEN, False, False, False, True, id="respawned, no log yet"
             ),
             pytest.param(BETWEEN, True, False, False, True, id="respawned, new log"),
+            # a log's creation instant is kept to the second, so a worker spawned
+            # within that second can have written it, and one spawned in the
+            # next second cannot
+            pytest.param(
+                "2026-08-23T19:00:00.900Z",
+                False,
+                False,
+                False,
+                False,
+                id="spawned within the log's second",
+            ),
+            pytest.param(
+                "2026-08-23T19:00:01.000Z",
+                False,
+                False,
+                False,
+                True,
+                id="spawned the next second",
+            ),
             # an unrelated file that will not read changes neither answer
             pytest.param(None, False, True, False, True, id="unreadable, no worker"),
             pytest.param(
