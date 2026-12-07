@@ -581,6 +581,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
         unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
+        unread=found.unread,
         scanning=True,
     )
     return Folded(

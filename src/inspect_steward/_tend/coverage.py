@@ -51,8 +51,11 @@ class Coverage:
     scanners: dict[str, int] = field(default_factory=dict[str, int])
     """Per scanner, how many of `landed` that scanner has answered for.
 
-    `scanned` counts a sample once every scanner has answered, so it says that the run falls short and not which scanner does. These say which, over the same samples: the samples in the current log of each counted task whose coverage could be verified.
+    `scanned` counts a sample once every scanner has answered, so it says that the run falls short and not which scanner does. These say which, over the same samples: the samples in the current log of each counted task whose coverage could be verified. A scanner whose rows would not read has no entry here: how many samples it answered for is not known, and it is named in `unread` instead.
     """
+
+    unread: tuple[str, ...] = ()
+    """The scanners whose rows would not read, in name order. `scanned` counts nothing for the run while there is one, because a sample counts only once every scanner has answered for it and what these answered for is unknown."""
 
     @property
     def gap(self) -> int:
@@ -74,6 +77,7 @@ def coverage(
     unplaced: Mapping[str, Set[str]],
     reused: Mapping[str, frozenset[str]],
     unverified: Collection[str] = (),
+    unread: Collection[str] = (),
     scanning: bool,
 ) -> Coverage:
     """Fold the recorded transcripts against the landed samples.
@@ -86,6 +90,7 @@ def coverage(
         unplaced: Per scanner, the transcripts it answered for under a log that is not in the directory (`_scan.findings.ScanFindings.unplaced`). Counted for a task in `reused` whose current log holds them, and for no other.
         reused: Per task whose rows may name another log than its current one, the sample uuids its current log actually holds (`_tend.turn.reused_samples`). A task absent from this mapping and from `unverified` is one whose rows all name its current log, which is most of them.
         unverified: Tasks that needed that uuid set and whose current log would not read, so the intersection could not be taken. **Not the same as absent**, and the difference is the whole of this argument's existence — see below.
+        unread: The scanners whose rows would not read (`_scan.findings.ScanFindings.unread`). Each has an empty entry in `answered`, so no sample counts as scanned by every scanner, and none of them gets a count of its own.
         scanning: Whether this run scans at all. False produces an empty coverage, so a run with no scan material grows no column.
 
     Returns:
@@ -97,7 +102,7 @@ def coverage(
         return Coverage()
     unknown = set(unverified)
     by_task: dict[str, TaskCoverage] = {}
-    scanners = dict.fromkeys(answered, 0)
+    scanners = {scanner: 0 for scanner in answered if scanner not in unread}
     for task in observed.counted:
         if task.current is None or task.current.total_samples <= 0:
             continue
@@ -119,8 +124,8 @@ def coverage(
             )
             for scanner, by_task_answered in answered.items()
         }
-        for scanner, transcripts in reached.items():
-            scanners[scanner] += min(len(transcripts), landed)
+        for scanner in scanners:
+            scanners[scanner] += min(len(reached[scanner]), landed)
         # with no scanner at all there is nothing to intersect, and nothing is
         # covered
         sets = [frozenset(transcripts) for transcripts in reached.values()]
@@ -134,6 +139,7 @@ def coverage(
         scanned=sum(entry.scanned for entry in verified),
         landed=sum(entry.landed for entry in verified),
         scanners=scanners,
+        unread=tuple(sorted(unread)),
     )
 
 

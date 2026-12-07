@@ -16,6 +16,7 @@ from inspect_ai._util.file import basename
 
 from .._evalset.logkey import log_key
 from .._evalset.manifest import ManifestError, read_manifest
+from .._evalset.observe import UnreadableLog
 from .._notify import (
     NARROW,
     Block,
@@ -27,7 +28,7 @@ from .._notify import (
     establish_channel,
     send_post,
 )
-from .._scan import finalize_scan, merged_scanners, scan_dir_location
+from .._scan import finalize_scan, merged_scanners, scan_dir_location, scan_findings
 from .._store import Published, StoreError, open_store, store_location
 from .._tend import TendError, TendResult, tend
 from .._tend.anomalies_md import outcomes_grid
@@ -820,13 +821,13 @@ def _finalize_scan(
 
     **A finalize that succeeded closes the fold episode, and it has to.** The episode keeps a mid-run `sync(complete=False)` running every turn until one works (`_tend.turn._findings`), which is exactly right until this call lands — after it, the buffer has been cleaned and the summary rebuilt from the rows, and one more mid-run fold would overwrite that summary with `complete=false` and the counts of a buffer that is no longer there. `_rerender`'s turn is the one that would do it, so the edge is journalled here rather than after it. A finalize that *failed* deliberately leaves the episode open: nothing was cleaned, the rows are still owed, and the next turn should go on trying.
 
-    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. `FAILED` is the precedent and the remedy is its: run it again, and one that keeps failing is a defect rather than a state to sign around.
+    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. The refusal says which results file is in the way where one is (`_unfolded`), because running it again only helps where the failure was the store's.
 
     **The *incompleteness* the finalize reports is deliberately not read here**, and the reason is that its two halves already have better homes than a second predicate over a summary file. A scanner that **errored** is a `scanerror:` window, refused by `OPEN_WINDOW` until it is ruled — read off the compacted rows both this verb and the tend share, so the gate and the census cannot come to disagree. A transcript nothing **reached** is a coverage shortfall (`_tend.coverage`), reported on the table and in the note under it and deliberately **not** refused: what would close it is scout's resume over the scan directory, which Steward has no verb for, so a blocker over a scanner added at a re-launch would wedge the run permanently — the same trap the acknowledgeable `scan_incomplete` item was retired for. The operator signing is told the number and decides.
 
-    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names. One scanner's file that will not read back counts as that scanner having reviewed nothing, and the turn after the signature refuses over the unreadable file (`_revealed`).
+    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows are kept whatever becomes of their log — the samples of a dynamic task, of a superseded attempt, and of every log in `logs-archive/` are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names.
 
-    **A scan directory that will not read back at all is a refusal too, for the finalize's reason.** The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing, and a signature recorded without it would say nothing about how much of the run was reviewed. Curation and the finalize have already happened and neither is undone; both are idempotent, and the count does not depend on the logs curation moved, so running the signoff again gives the answer this one could not.
+    **A scanner's file that will not read back is a refusal too, unless the gate has already judged that hole.** How many samples that scanner reviewed is then unknown, and the signature must not record a number for it. The turn the gate judged lists every file it could not read (`ObservedTasks.unreadable`), and the gate passed only because each was acknowledged by name; such a file is signed over, and the signature says its results could not be read (`_uncovered_exception`). A file that read for that turn and will not read now is a hole nobody has seen, so nothing is signed. The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing: curation and the finalize are idempotent, and the count does not depend on the logs curation moved, so the signoff run again either counts what this one could not or meets the file at the gate, by name.
 
     Args:
         workspace: The workspace, whose journal carries the episode's edges.
@@ -843,47 +844,84 @@ def _finalize_scan(
     scan_dir = scan_dir_location(
         log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
     )
+    scanners = tuple(sorted(merged_scanners(material)))
     try:
         finalize_scan(
             log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
         )
     except Exception as ex:
-        return Blocker(
-            kind=UNFINALIZED,
-            summary=(
-                f"the last of the scan results could not be folded "
-                f"({type(ex).__name__}: {ex}), so what was flagged is not "
-                f"settled and nothing has been signed"
-            ),
-            remedy=(
-                "run it again — the finalize is idempotent, and one that keeps "
-                "failing is a defect to look at rather than a state to sign over"
-            ),
-        ), None
+        # everything under this call is the store's or upstream's, so whatever
+        # it raises is a fold that did not happen
+        return _unfolded(ex, scan_dir, scanners), None
     if result.fold_failing is not None:
         _journal(workspace, SCAN_FOLD_RESTORED, target=scan_dir)
-    try:
-        covered = scan_coverage(
-            result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
-        )
-    except Exception as ex:
-        # the whole directory rather than one scanner's file, which
-        # `scan_findings` reports without raising: a store that will not
-        # answer, on whatever exception hierarchy its backend raises
+    covered, unread = scan_coverage(result.observed, scan_dir, scanners)
+    judged = {log.location for log in result.observed.unreadable}
+    if revealed := [log for log in unread if log.location not in judged]:
+        one = len(revealed) == 1
         return Blocker(
             kind=UNFINALIZED,
             summary=(
-                f"the scan results were folded and could not be read back "
-                f"({type(ex).__name__}: {ex}), so how much of this run the "
-                f"scanners reviewed is not known and nothing has been signed"
+                f"the scan results were folded and "
+                f"{_named(revealed)} could not be read back, so how much of "
+                f"this run {'that scanner' if one else 'those scanners'} "
+                f"reviewed is not known and nothing has been signed"
             ),
             remedy=(
-                "run it again — nothing that was done has to be undone, and a "
-                "read that keeps failing is a defect to look at rather than a "
-                "state to sign over"
+                "run `steward signoff` again — nothing that was done has to be "
+                "undone. A file that still will not read is then refused by "
+                "name, with what answers it"
             ),
         ), None
     return None, covered
+
+
+def _unfolded(ex: Exception, scan_dir: str, scanners: tuple[str, ...]) -> Blocker:
+    """The refusal for a terminal fold that failed, with the remedy that fits what is in the way.
+
+    **Two causes, and running it again answers only one of them.** A store that would not answer or take the write is answered by trying again. A scanner's results file that will not read is not: the fold merges the buffer into that file, so it fails the same way every time, including for a file whose acknowledgment got it past the gate. So the scanners' files are read here, and one that will not read is named with the two acts that do answer it. Moving the file out is a real answer and an honest one: the fold then writes a new file from whatever rows are still in the buffer, and the count says how many samples that scanner answered for, which is none where the buffer had been drained.
+
+    Args:
+        ex: What the fold raised.
+        scan_dir: The run's scan directory.
+        scanners: The scanner names this run records under.
+    """
+    summary = (
+        f"the last of the scan results could not be folded "
+        f"({type(ex).__name__}: {ex}), so what was flagged is not settled and "
+        f"nothing has been signed"
+    )
+    unread = scan_findings(scan_dir, scanners=scanners, attempts={}).unreadable
+    if not unread:
+        return Blocker(
+            kind=UNFINALIZED,
+            summary=summary,
+            remedy=(
+                f"run `steward signoff` again once {scan_dir} can be read and "
+                f"written — the fold is safe to repeat. One that keeps failing "
+                f"while the store answers is a defect to report rather than a "
+                f"state to sign over"
+            ),
+        )
+    one = len(unread) == 1
+    return Blocker(
+        kind=UNFINALIZED,
+        summary=f"{summary}; {_named(unread)} will not read",
+        remedy=(
+            f"if the same file is named when `steward signoff` is run again, "
+            f"restore {'it' if one else 'them'} or move {'it' if one else 'them'} "
+            f"out of {scan_dir} — a scanner whose results file is gone is "
+            f"counted only for the scan rows not yet folded into it, which "
+            f"may be none, and the signature records how many it reviewed"
+        ),
+    )
+
+
+def _named(unread: list[UnreadableLog]) -> str:
+    """The files a read could not open, each with its reason, as one clause."""
+    return ", ".join(
+        f"{basename(log.location)} ({log.what}: {log.reason})" for log in unread
+    )
 
 
 def _uncovered_exception(covered: Coverage | None) -> str | None:
@@ -893,17 +931,19 @@ def _uncovered_exception(covered: Coverage | None) -> str | None:
 
     **Not a refusal, deliberately, and `gate` is where that argument lives** — briefly: nothing in Steward closes a coverage gap, several perfectly correct configurations produce one, and a flag every signoff has to carry is the same as no gate. So the operator signing is told the number and the number is recorded. That is the *explicit, durable* half; the decision is the signature itself.
 
-    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number.
+    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number. A scanner whose results would not read is said apart too and given no number: what it reviewed is unknown, and *reviewed 0* would be a statement about rows nobody read.
 
     Args:
         covered: The run's coverage as counted after the terminal finalize (`_finalize_scan`), or `None` where this run does not scan.
 
     Returns:
-        One line naming every scanner that reviewed less than the run landed and how many tasks could not be checked, or `None` where every scanner reached everything.
+        One line naming every scanner whose results could not be read, every scanner that reviewed less than the run landed, and how many tasks could not be checked, or `None` where every scanner reached everything.
     """
     if covered is None:
         return None
     parts: list[str] = []
+    if covered.unread:
+        parts.append(f"the results of {', '.join(covered.unread)} could not be read")
     short = sorted(
         (name, reviewed)
         for name, reviewed in covered.scanners.items()

@@ -1260,6 +1260,7 @@ def _turn(
         unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
+        unread=found.unread,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
     pending = absorb(
@@ -2782,10 +2783,12 @@ def _rows_elsewhere(task: TaskObservation, found: ScanFindings) -> bool:
 
 def scan_coverage(
     observed: ObservedTasks, scan_dir: str, scanners: tuple[str, ...]
-) -> Coverage:
-    """The run's scan coverage, read from the scan directory as it stands now.
+) -> tuple[Coverage, list[UnreadableLog]]:
+    """The run's scan coverage, read from the scan directory as it stands now — and the scanners' files that read could not open.
 
-    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows and prunes the rows of samples that are in no log left in the directory, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
+    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
+
+    **The files that would not read are returned with the count, never dropped from it.** A scanner whose file would not read has no count (`Coverage.unread`), and a caller about to record the coverage has to decide what an unread file means before it writes anything down: a turn raises an item over one and the gate refuses on it, and this read has no turn after it to do that.
 
     Args:
         observed: The observation the turn before the finalize read. Signoff's curation has moved superseded attempts out of the directory since, and the count does not depend on that: the current log of each counted task is never moved, and a row naming a log that has left is counted by the uuid of its sample, the same way whether this observation still lists that log or not.
@@ -2793,10 +2796,7 @@ def scan_coverage(
         scanners: The scanner names this run records under.
 
     Returns:
-        The coverage of the run's results by the rows the scan directory holds.
-
-    Raises:
-        Exception: Whatever the storage raises where the scan directory as a whole will not read. One scanner's file that will not read costs that scanner's rows and does not raise (`scan_findings`).
+        The coverage of the run's results by the rows the scan directory holds, and one entry for each scanner whose file would not read.
     """
     found = scan_findings(
         scan_dir,
@@ -2809,13 +2809,17 @@ def scan_coverage(
         beside=logs_beside_run(observed),
     )
     reused, unverified = reused_samples(observed, found)
-    return coverage(
-        observed,
-        found.answered,
-        unplaced=found.unplaced,
-        reused=reused,
-        unverified=unverified,
-        scanning=True,
+    return (
+        coverage(
+            observed,
+            found.answered,
+            unplaced=found.unplaced,
+            reused=reused,
+            unverified=unverified,
+            unread=found.unread,
+            scanning=True,
+        ),
+        found.unreadable,
     )
 
 
