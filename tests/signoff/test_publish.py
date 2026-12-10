@@ -504,13 +504,14 @@ def reshape(workspace: Workspace, limit: int) -> None:
 def sliced(tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
     """A published log `a` over one sample slice and an unpublished log `b` over another, both kept in `logs/`.
 
-    A dynamic task's log has the `run_id` of both, so signoff archives neither, and whichever slice the manifest asks for decides which of the two is the task's result.
+    Each was written by its own `eval()` call, which also wrote a dynamic task's log, so each has a dynamic task's log with its `run_id` and signoff archives neither. Whichever slice the manifest asks for decides which of the two is the task's result.
 
     Returns:
         The workspace with the manifest asking for `b`'s slice, the store, `a` and `b`.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [TASK], limit=2)
+    rollouts = SynthTask("rollouts", samples=2, fed=True)
     a = write_log(
         workspace.logs,
         TASK,
@@ -519,10 +520,7 @@ def sliced(tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
         selection={"limit": 2},
     )
     write_log(
-        workspace.logs,
-        SynthTask("rollouts", samples=2, fed=True),
-        created="2026-01-01T00:00:00+00:00",
-        run_id="run-1",
+        workspace.logs, rollouts, created="2026-01-01T00:00:00+00:00", run_id="run-1"
     )
     store = tmp_path / "store"
     configured(workspace, store)
@@ -532,8 +530,11 @@ def sliced(tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
         workspace.logs,
         TASK,
         created="2026-02-01T00:00:00+00:00",
-        run_id="run-1",
+        run_id="run-2",
         selection={"limit": 3},
+    )
+    write_log(
+        workspace.logs, rollouts, created="2026-02-01T00:00:00+00:00", run_id="run-2"
     )
     return workspace, store, a, b
 
