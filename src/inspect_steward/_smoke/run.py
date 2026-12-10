@@ -542,7 +542,7 @@ class Folded:
 def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     """Compact the rehearsal's scan rows, read what the scanners said, and count what they reached.
 
-    **Finalized rather than merely synced**, which is what a terminal scan wants and what no other non-signoff caller does: the rehearsal is over the moment this runs, so cleaning the buffer and marking the scan complete is simply true here. It also exercises the finalize path itself, which is one more thing a rehearsal is for.
+    **Finalized rather than merely synced**, which is what a terminal scan wants and what no other non-signoff caller does: the rehearsal is over the moment this runs, so pruning orphans and marking the scan complete is simply true here. It also exercises the finalize path itself, which is one more thing a rehearsal is for.
 
     **Coverage is folded here and not left to the findings**, because the two answer different questions and only one of them is *did the scanners run*. Through the tend's own `coverage` — with no `reused` and nothing `unverified`, since a rehearsal spawns once and never resumes, which is the one shape that function's three states exist to separate.
     """

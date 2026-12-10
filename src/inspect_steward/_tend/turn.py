@@ -2823,7 +2823,7 @@ def scan_coverage(
 ) -> tuple[Coverage, list[UnreadableLog]]:
     """The run's scan coverage, read from the scan directory as it stands now — and the scanners' files that read could not open.
 
-    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
+    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows and prunes the rows of samples that are in no log left in the directory, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
 
     **The files that would not read are returned with the count, never dropped from it.** A scanner whose file would not read has no count (`Coverage.unread`), and a caller about to record the coverage has to decide what an unread file means before it writes anything down: a turn raises an item over one and the gate refuses on it, and this read has no turn after it to do that.
 

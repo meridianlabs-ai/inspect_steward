@@ -1,10 +1,8 @@
 """The tend's half of the bracket: the fold, and the durable summary it derives.
 
-Workers record into scout's buffer and never touch the scan directory (`bracket.py`), so the rows a worker has written are invisible to everything until somebody compacts them. That somebody is the run's single writer, and it acts twice: **`sync_scan` every turn** — the mid-run fold that makes this tend's rows readable, which is what lets a landed task's findings be looked at while the sweep is still running — and **`finalize_scan` once**, at signoff, which folds the last of them, cleans the buffer, and marks the scan complete.
+Workers record into scout's buffer and never touch the scan directory (`bracket.py`), so the rows a worker has written are invisible to everything until somebody compacts them. That somebody is the run's single writer, and it acts twice: **`sync_scan` every turn** — the mid-run fold that makes this tend's rows readable, which is what lets a landed task's findings be looked at while the sweep is still running — and **`finalize_scan` once**, at signoff, which folds the last of them, prunes the rows of samples that are in no log left in the directory, and marks the scan complete.
 
-The two differ in one argument. `complete=False` is two separate refusals: the buffer is not cleaned, so a still-running worker's `is_recorded` keeps answering; and the scan is not marked complete, so a crash leaves it resumable. `complete=True` is the opposite of both, and is only ever honest when nothing is running.
-
-**Neither fold deletes a row.** A row is a scanner's answer about one sample, keyed by the sample's uuid, and it is kept for as long as the scan directory is. The logs move — a signoff archives a superseded attempt, a tend archives the log of a task the definition dropped, a launch restores either — and a sample's row has to be there whichever side of that its log is on: a log that comes back from the archive is complete, so nothing would ever scan it again. Narrowing the rows to the run's results is the reader's work and never the directory's: findings are composed only for rows naming a log of one of the run's tasks (`findings.py`), and coverage counts only the sample uuids the current logs hold (`_tend.coverage`). Upstream's own finalize also filters every scanner's rows down to the samples of the logs in the log directory, which is right for an `eval_set()` that deletes the logs it replaces and wrong for a run that archives them; `finalize_scan` therefore runs upstream's steps without that one.
+The two differ in exactly one argument, and it carries all of the risk. `complete=False` is three separate refusals: the buffer is not cleaned, so a still-running worker's `is_recorded` keeps answering; orphan rows are not pruned, so a worker finishing while a sibling runs deletes nothing (execution.md §4.2's pinned hazard); and the scan is not marked complete, so a crash leaves it resumable. `complete=True` is the opposite of all three, and is only ever honest when nothing is running.
 
 **A mid-run fold re-compacts the whole buffer**, since nothing is cleaned until the terminal one — so its cost grows with the run rather than with the turn. Measured (the caller logs the elapsed time) and deliberately not engineered around: the alternative is Steward tracking which rows it has already folded, which is scout's bookkeeping reimplemented one directory away.
 
@@ -12,7 +10,7 @@ The two differ in one argument. `complete=False` is two separate refusals: the b
 
 Scout's buffer accumulates `_summary.json` per process, and its persistence is last-writer-wins across the record-only workers that share one buffer — so the file undercounts every worker's share but one, and upstream's finalize *copies* that winning file into the scan directory. The rows themselves are never wrong (one parquet per scanner and transcript, each written by exactly one worker), which means the summary is a materialized view being maintained as an accumulator. Steward is the scan's single writer and, today, the only consumer of these directories — so the fix lives here: after the terminal finalize, the summary is **rebuilt from the compacted rows** and written over the copied one.
 
-Rebuilding is also more truthful than accumulation could ever be: a transcript re-recorded after an error counts once, where the accumulator counted every attempt. The summary describes the scan directory — every row it holds, including those of samples whose log has since been archived — and is not a count of the run's results, which is coverage's question (`_tend.coverage`).
+Rebuilding is also more truthful than accumulation could ever be. Rows pruned as orphans by the finalize are not counted, where the accumulator counted them when they were recorded; a transcript re-recorded after an error counts once, where the accumulator counted every attempt.
 
 Only the cheap columns are read. The compacted parquet carries the full scanner input beside each verdict — `input` and `input_data` hold entire transcript histories — and parquet's columnar layout means a projection over the six summary columns never touches them, locally or over ranged remote reads.
 
@@ -25,10 +23,7 @@ from typing import Any, cast
 
 import pyarrow.fs as pafs  # pyright: ignore[reportMissingTypeStubs]
 import pyarrow.parquet as pq  # pyright: ignore[reportMissingTypeStubs]
-from inspect_ai._eval.task.scan import (
-    _snapshot_from_compacted,  # pyright: ignore[reportPrivateUsage]
-    _write_snapshot_to_scan_spec,  # pyright: ignore[reportPrivateUsage]
-)
+from inspect_ai._eval.task.scan import scan_finalize
 from inspect_ai._util._async import run_coroutine
 from inspect_ai.model import ModelUsage
 
@@ -64,7 +59,7 @@ SUMMARY_COLUMNS = (
 def sync_scan(*, log_dir: str, scan_id: str, scans: str | None = None) -> None:
     """Fold what the workers have buffered into the compacted rows, mid-run.
 
-    The tend's per-turn half of the bracket. Upstream's `FileRecorder.sync` is a static method written to be called while scanning is in flight — compaction runs off the event loop, and the merged output is published by rename locally or by an atomic PUT remotely, so a concurrent reader sees the previous parquet or this one and never a partial. `complete=False` leaves the buffer and the complete flag alone (see the module docstring).
+    The tend's per-turn half of the bracket. Upstream's `FileRecorder.sync` is a static method written to be called while scanning is in flight — compaction runs off the event loop, and the merged output is published by rename locally or by an atomic PUT remotely, so a concurrent reader sees the previous parquet or this one and never a partial. `complete=False` leaves the buffer, the orphan rows and the complete flag alone (see the module docstring).
 
     Idempotent: a fold with nothing new merges the compacted output with an empty buffer and rewrites the same rows.
 
@@ -134,11 +129,11 @@ def drain_buffer(files: Iterable[UPath]) -> int:
 
 
 def finalize_scan(*, log_dir: str, scan_id: str, scans: str | None = None) -> Summary:
-    """The terminal act of the bracket: the last fold, the transcripts snapshot, then the summary derived from the rows.
+    """The terminal act of the bracket: upstream's finalize, then the summary derived from what survived.
 
-    Upstream's `scan_finalize` with one step left out and one added. Kept: the fold marked complete where no scanner errored (errors leave the scan resumable), which also cleans the buffer, and the snapshot of the recorded transcripts written into `_scan.json`, which is what scout's own resume reads. Left out: upstream's removal of every row whose sample is in no log in the log directory (see the module docstring) — so this reads no log at all, and a log that will not read cannot stop it. Added: the summary upstream leaves is a copy of the buffer's last-writer-wins file, and this rewrites it from the rows, so what a reader finds beside the compacted results is exact.
+    Upstream's `scan_finalize` folds the buffer into the compacted parquets, prunes orphan rows, and snapshots the transcripts — but the summary it leaves is a copy of the buffer's last-writer-wins file (see the module docstring). This rewrites it from the rows, so what a reader finds beside the compacted results is exact.
 
-    Idempotent: a re-run folds nothing new and derives the same summary from the same rows.
+    Idempotent, like the finalize it wraps: a re-run folds nothing new and derives the same summary from the same rows.
 
     Args:
         log_dir: The run's log directory.
@@ -148,27 +143,14 @@ def finalize_scan(*, log_dir: str, scan_id: str, scans: str | None = None) -> Su
     Returns:
         The rebuilt summary, as written to the scan directory.
     """
+    run_coroutine(scan_finalize(scan_id=scan_id, log_dir=log_dir, scans=scans))
     scan_dir = scan_dir_location(log_dir=log_dir, scan_id=scan_id, scans=scans)
-    run_coroutine(_terminal_fold(scan_dir, log_dir))
     summary = rebuild_summary(scan_dir)
     _write_atomic(
         UPath(scan_dir) / SCAN_SUMMARY,
         summary.model_dump_json(indent=2).encode("utf-8"),
     )
     return summary
-
-
-async def _terminal_fold(scan_dir: str, log_dir: str) -> None:
-    """Fold the buffer for the last time and snapshot the transcripts the rows are about.
-
-    The steps of upstream's `scan_finalize` in upstream's order, through upstream's own functions, without its row removal. The scanner errors are read before the fold because they live in the buffer, which a complete fold cleans.
-    """
-    status = await FileRecorder.status(scan_dir)
-    await FileRecorder.sync(scan_dir, complete=not status.errors)
-    root = UPath(scan_dir)
-    snapshot = _snapshot_from_compacted(root, log_dir=log_dir)
-    if snapshot is not None:
-        _write_snapshot_to_scan_spec(root, snapshot)
 
 
 def rebuild_summary(scan_dir: str) -> Summary:

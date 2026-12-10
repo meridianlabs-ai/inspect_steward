@@ -297,7 +297,7 @@ def test_scanning_rides_the_workers_and_a_relaunch_attaches(
     }
     assert rebuild_summary(str(scan_dir)).scanners["transcript_echo"].scans == 4
 
-    # the terminal act: fold, and a summary derived from the rows.
+    # the terminal act: fold, prune, and a summary derived from the rows.
     # This is where the buffer's accumulated `_summary.json` would lie —
     # each of the two workers persisted only its own counts, last writer
     # winning — and the rebuild replaces it with what the compacted rows say
