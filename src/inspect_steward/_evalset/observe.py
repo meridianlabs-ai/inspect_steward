@@ -421,11 +421,6 @@ class ObservedTasks:
         """The run's tasks (`TaskObservation.counted`), in manifest order."""
         return [task for task in self.tasks if task.counted]
 
-    @property
-    def results(self) -> list[LogAttempt]:
-        """The logs whose samples are the run's results: the current log of each counted task that has one."""
-        return [task.current for task in self.counted if task.current is not None]
-
 
 async def observe_logs_async(
     log_dir: str | Path,

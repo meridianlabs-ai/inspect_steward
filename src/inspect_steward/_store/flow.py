@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from inspect_ai.log import read_eval_log
 
-from .store import Published, StoreError, Withdrawn
+from .store import Published, StoreError
 
 if TYPE_CHECKING:
     from inspect_flow._store.store import FlowStoreInternal
@@ -112,46 +112,26 @@ class FlowTableStore:
             written=tuple(read),
         )
 
-    def withdraw(self, locations: Sequence[str]) -> Withdrawn:
+    def withdraw(self, locations: Sequence[str]) -> None:
         """Remove the rows pointing at these logs.
 
         Exact paths as prefixes, which is what upstream's prefix matcher reduces to for a full path and avoids inventing a second removal API for one caller.
 
-        **What happened is read off the table, before the removal and after it.** Upstream's removal returns nothing and reports its count to its own display, so the only account of it a caller can trust is the table's: a path with a row before and none after was removed, a path with no row before was never there to remove, and a path that still has a row was not removed whatever the call said. The table that opened and listed its rows is the store, so *no row* is a fact about it.
-
         Args:
             locations: Logs that are no longer results, by the location they had in `logs/` when they were published.
 
-        Returns:
-            The logs whose rows this call removed, the logs the table had no row for, and the logs whose rows are still there.
-
         Raises:
-            StoreError: The table could not be opened, read or written. The removal is one transaction over the whole batch, so unlike a directory withdrawal it does not partly land.
+            StoreError: The table could not be opened or written.
         """
         if not locations:
-            return Withdrawn()
+            return
         store = self._open()
         try:
-            from inspect_flow._store.deltalake import to_uri
-
-            before = store.get_logs()
-            held = [one for one in locations if to_uri(one) in before]
-            if held:
-                store.remove_log_prefix(held, verbose=False)
-            after = store.get_logs() if held else before
+            store.remove_log_prefix(list(locations), verbose=False)
         except Exception as ex:
             raise StoreError(
                 f"rows in {self._location} could not be withdrawn: {ex}"
             ) from ex
-        return Withdrawn(
-            removed=tuple(one for one in held if to_uri(one) not in after),
-            absent=tuple(one for one in locations if to_uri(one) not in before),
-            failed=tuple(
-                (one, "its row is still in the table after the removal")
-                for one in held
-                if to_uri(one) in after
-            ),
-        )
 
     def _open(self) -> "FlowStoreInternal":
         """The table, opened once and kept.
