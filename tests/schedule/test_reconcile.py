@@ -1223,10 +1223,9 @@ def test_a_dynamic_task_s_log_is_an_orphan_once_its_creator_leaves_the_manifest(
     observed = observe_tasks(manifest, observe_logs(tmp_path))
     result = reconcile(manifest, InFlight(), observed, pool=POOL)
 
-    names = {task.identifier: task.key for task in observed.tasks}
-    assert {names[action.identifier] for action in archives(result)} == {
-        "removed",
-        "rollouts",
+    assert {action.identifier for action in archives(result)} == {
+        removed.identifier,
+        FED.identifier,
     }
 
 

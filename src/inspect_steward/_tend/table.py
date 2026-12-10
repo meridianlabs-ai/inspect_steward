@@ -34,6 +34,14 @@ GLYPH = {
 """One character per state. `·` for a task not yet started reads as *nothing here yet* rather than as a problem, which is what it is."""
 
 
+def dynamic_mark(row: TaskProgress) -> str:
+    """What a page with no state column puts in front of a dynamic task's key: `↳ `, and nothing in front of any other row's.
+
+    The terminal table leads every row with its state's character, so a dynamic task's row is already marked there. The pages that draw the task table in markdown show no state, and a dynamic task's row would read as one of the run's tasks. This is the one answer to which rows those pages mark, and it is the terminal's: the rows whose state is `DYNAMIC`, which are the rows a tend keeps and does not count among the run's tasks.
+    """
+    return f"{GLYPH[TaskState.DYNAMIC]} " if row.state is TaskState.DYNAMIC else ""
+
+
 def progress_table(progress: Progress, *, width: int = 0) -> list[str]:
     """Render the rows.
 
@@ -116,14 +124,14 @@ def task_table_cells(
 
     **One builder for two surfaces**, so the operator's `status.md` and a notification cannot disagree about what a turn found — only about how the cells are drawn. `status.md` wraps column zero in backticks and lays the rows out as a pipe table; a post fences them as a plain table. Both start here.
 
-    Samples rather than task states, because *how is the run going* is a question about samples. No errored or scanned column: what errored is in the by-task table, and coverage is the agent's to read aloud at signoff. No connections either: they stand in the `**resources**` table's `conn` column (`resources_cells`), beside the memory and CPU a reader scanning resource figures is already looking for. Every column is present or absent for the whole table rather than per row.
+    Samples rather than task states, because *how is the run going* is a question about samples. The one state a row does show is that it is a dynamic task's, which is not one of the run's tasks: its key is led by `dynamic_mark`. No errored or scanned column: what errored is in the by-task table, and coverage is the agent's to read aloud at signoff. No connections either: they stand in the `**resources**` table's `conn` column (`resources_cells`), beside the memory and CPU a reader scanning resource figures is already looking for. Every column is present or absent for the whole table rather than per row.
 
     Args:
         result: The turn that just ran.
         width: Clip display keys to this many characters, or 0 for whole. The operator's page passes `KEY_WIDTH`; a post passes the narrower phone width.
 
     Returns:
-        The header and one plain row per task — column zero unadorned, for the caller to decorate in its own dialect — or `((), [])` where the run has no tasks.
+        The header and one plain row per task — column zero the key and its mark with no markup, for the caller to decorate in its own dialect — or `((), [])` where the run has no tasks.
     """
     rows = result.progress.rows
     if not rows:
@@ -147,7 +155,7 @@ def task_table_cells(
     body: list[tuple[str, ...]] = []
     for row, key in zip(rows, short.keys, strict=True):
         cells = [
-            clip(key, width),
+            f"{dynamic_mark(row)}{clip(key, width)}",
             f"{row.completed}/{row.total}",
             f"{round(row.fraction * 100)}%",
         ]
@@ -182,7 +190,7 @@ def _line(cells: tuple[str, ...], widths: list[int]) -> str:
 def _footer(progress: Progress, model: str | None) -> str | None:
     """The line under the table: what every row shares, then the run's totals.
 
-    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second task of the run or for a dynamic task's row (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
+    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second row (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
     """
     parts: list[str] = []
     if model is not None:
@@ -191,7 +199,7 @@ def _footer(progress: Progress, model: str | None) -> str | None:
         parts.append(model)
     totals = fleet_totals(progress)
     if totals is None:
-        # one task and nothing beside it: the totals would restate its row
+        # one row: the totals would restate it
         return f"  {parts[0]}" if parts else None
     parts.append(totals)
     return "  " + " · ".join(parts)

@@ -105,12 +105,12 @@ class TaskProgress:
     """One task's row."""
 
     key: str
-    """Display key — name, args, and model, as the manifest computed it. Unique across the run, and usually longer than a reader needs; `short_keys` shortens it against the rows actually on screen."""
+    """Display key — name, args, and model, as the manifest computed it, or a dynamic task's name and task id (`TaskObservation.key`). Unique across the run, and usually longer than a reader needs; `short_keys` shortens it against the rows actually on screen."""
 
     name: str | None = None
     solver: str | None = None
     model: str | None = None
-    """The key still in pieces, so shortening does not have to parse back out of a string it built. `None` for an orphan, which has no manifest row to take them from."""
+    """The key still in pieces, so shortening does not have to parse back out of a string it built. From the manifest row for a task in the definition. A dynamic task has no manifest row, and its name and model are its log's (`LogAttempt.task`, `LogAttempt.model`). `None` for an orphan."""
 
     state: TaskState = TaskState.MISSING
     identifier: str = ""
@@ -374,15 +374,13 @@ def _row(
         task, attempt, live if answered else None, abandoned
     )
     headline, headline_name, interim = _headline(attempt, live if answered else None)
+    name, solver, model = _key_parts(task)
     return TaskProgress(
         scanned=scanned,
         key=task.key,
-        # `display_name or name`, exactly as `compute_display_keys` builds the
-        # full key from: a task the manifest calls `Friendly Name` must not
-        # shorten to the internal name nothing else in the run ever shows
-        name=(task.task.display_name or task.task.name) if task.task else None,
-        solver=task.task.solver if task.task is not None else None,
-        model=task.task.model if task.task is not None else None,
+        name=name,
+        solver=solver,
+        model=model,
         state=task.state,
         identifier=task.identifier,
         run_match=task.run_match,
@@ -407,6 +405,26 @@ def _row(
         live=answered,
         unavailable=live.unavailable if live is not None else None,
     )
+
+
+def _key_parts(task: TaskObservation) -> tuple[str | None, str | None, str | None]:
+    """A row's task name, solver and model, which its display key is shortened from (`short_keys`).
+
+    **From the manifest row for a task in the definition.** `display_name or name`, exactly as `compute_display_keys` builds the full key from: a task the manifest calls `Friendly Name` must not shorten to the internal name nothing else in the run ever shows.
+
+    **From its log for a dynamic task**, which has no manifest row. The log header records the name and the model the task ran under, and that model is a fact about the row like any other row's: a dynamic task runs under its creator's model unless it sets its own. So a run whose tasks and dynamic tasks all ran under one model still has one model to name under its tables, and a dynamic task that ran under another is a row that does not share it.
+
+    An orphan's row has none of the three.
+    """
+    if task.task is not None:
+        return (
+            task.task.display_name or task.task.name,
+            task.task.solver,
+            task.task.model,
+        )
+    if task.dynamic and task.current is not None:
+        return task.current.task, None, task.current.model
+    return None, None, None
 
 
 def _counts(
@@ -593,13 +611,13 @@ class Progress:
 def fleet_totals(progress: Progress) -> str | None:
     """The run's samples, done, running, queued and errored as one line.
 
-    One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` where the line would only restate one row: a run of one task with no dynamic task's log beside it.
+    One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` where the table has one row, which the line would only restate. Any second row brings the line: a second task of the run, a dynamic task's row, or the row of a task dropped from the definition whose log has not left yet. The totals are still the run's alone, so beside a row that is not one of the run's tasks the line is what says that the row's samples are not in them.
 
     The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 5/6 in 1 dynamic task, 2 running, 1 errored`), so the work is still summed for a reader and is not added to the run's figures. The clause is over the run's dynamic work (`Progress.dynamic`): finished, running and abandoned logs alike. A dynamic task's log that is not known to belong to the run is in neither sum, and the line says how many such rows there are and what ends it.
     """
-    dynamic, undetermined = progress.dynamic, progress.undetermined
-    if len(progress.counted) < 2 and not dynamic and not undetermined:
+    if len(progress.rows) < 2:
         return None
+    dynamic, undetermined = progress.dynamic, progress.undetermined
     parts = [f"{progress.completed}/{progress.total} samples"]
     if progress.total:
         parts.append(f"{round(progress.fraction * 100)}%")

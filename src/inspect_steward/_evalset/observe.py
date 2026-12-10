@@ -52,6 +52,12 @@ if TYPE_CHECKING:
 DEFAULT_READ_CONCURRENCY = 20
 """Headers read at once. A ceiling against file descriptors and connection pools rather than a tuned number."""
 
+TASK_ID_SHOWN = 12
+"""How much of a task id a dynamic task's display key carries (`TaskObservation.key`).
+
+The length `inspect ctl task` cuts a task id to when it lists the running tasks, and `inspect ctl` takes the start of an id as `TASK`. So the id in a key is the id an operator sees there, and can be typed back.
+"""
+
 
 @dataclass(frozen=True)
 class LogAttempt:
@@ -152,6 +158,12 @@ class LogAttempt:
     """Whether this is the log of a dynamic task: a task that was added to a running eval (`enqueue_task()`) and so is not in the definition.
 
     Set for fed tasks only, by the dataset name `samples_from_handle`, because a fed task is the only kind of dynamic task Inspect marks in the log. A fed task gets each sample from its creator through a handle, so only the creator can run one of its samples again, and the number of samples is not known in advance.
+    """
+
+    model: str = ""
+    """The model the log's task ran under (`eval.model`).
+
+    Carried for a dynamic task, whose log is the only record of it: a dynamic task runs under the model of the task that added it unless it sets one of its own, and it has no manifest row to say which. Its row and its display key are named from this log (`TaskObservation.key`, `_tend.progress`).
     """
 
     @property
@@ -390,10 +402,19 @@ class TaskObservation:
 
     @property
     def key(self) -> str:
-        """Human-facing display key, falling back to the log's task name where there is no manifest row."""
+        """Human-facing display key: the manifest's for a task in the definition, and one built from the log for a task with no manifest row.
+
+        **A dynamic task is named by its task name and its task id** (`rollouts (task kZq8NHWLUE3U)`). A creator can add any number of tasks under one name, and the task id is what Inspect gives each of them afresh, so it is the one thing in the log that tells two apart. It does not change from tend to tend, it is in the log's file name, and `inspect ctl` takes it as `TASK`. The key is the same whatever the state of the log, so a statement that names the task (an item, a heading in `analysis.md`) names it the same way for as long as the log is in the directory. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
+
+        An orphan is named by its log's task name alone.
+        """
         if self.task is not None:
             return self.task.key
-        return self.current.task if self.current is not None else self.identifier
+        if self.current is None:
+            return self.identifier
+        if self.dynamic:
+            return f"{self.current.task} (task {self.current.task_id[:TASK_ID_SHOWN]})"
+        return self.current.task
 
     @property
     def observed_samples(self) -> int:
@@ -905,6 +926,7 @@ def _attempt(location: str, mtime: float | None, header: EvalLog) -> LogAttempt:
         run_id=header.eval.run_id,
         # a fed task is the only kind of dynamic task Inspect marks in the log
         dynamic=header.eval.dataset.name == HANDLE_DATASET_NAME,
+        model=header.eval.model,
     )
 
 

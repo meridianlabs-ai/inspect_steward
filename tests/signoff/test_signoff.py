@@ -35,7 +35,7 @@ from inspect_steward._signoff import (
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
 from inspect_steward._tend.detect import detect
-from inspect_steward._tend.items import UNREADABLE
+from inspect_steward._tend.items import UNREADABLE, Owner
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
 from inspect_steward._worker.live import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
@@ -734,6 +734,44 @@ def test_a_dynamic_log_the_signoff_s_own_turn_archived_is_not_a_move_that_failed
     assert not dynamic.exists()
     assert result.warnings == []
     assert result.curated is not None and result.curated.failures == []
+
+
+def test_the_signed_report_says_of_an_unreadable_file_only_what_stays_true_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file acknowledged while a dynamic task's log was kept for it is signed over, and the signoff archives that log, so the report's entry for the file does not say a log is kept.
+
+    The kept log has an item of its own, which the acknowledgment of the file leaves open. It refuses no signoff, and it is gone once the signoff has archived the log.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [TASK])
+    monkeypatch.chdir(workspace.root)
+    write_log(workspace.logs, TASK, run_id="run-2")
+    dynamic = write_log(
+        workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="run-1"
+    )
+    (workspace.logs / "broken.eval").write_bytes(b"not a log")
+    turn(workspace)
+    assert (
+        run(
+            "ack", "unreadable:broken.eval", "--by", "operator", "--reason", "stray"
+        ).exit_code
+        == 0
+    )
+    waiting = [item.id for item in turn(workspace).items if item.owner is Owner.AGENT]
+
+    result = sign(workspace)
+    (happened,) = [
+        line
+        for line in workspace.anomalies.read_text(encoding="utf-8").splitlines()
+        if line.startswith("- **What happened**")
+    ]
+
+    assert waiting == ["kept_dynamic:broken.eval"]
+    assert result.signature is not None and not dynamic.exists()
+    assert "broken.eval could not be read as a log" in happened
+    assert "dynamic" not in happened
+    assert [item.id for item in turn(workspace).items] == []
 
 
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:

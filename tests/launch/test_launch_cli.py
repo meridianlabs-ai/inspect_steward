@@ -538,7 +538,7 @@ def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
     accepted = run("--no-timer", "--accept-archive")
     held = {path.name for path in workspace.logs_archive.iterdir()}
     kept = rollouts.exists()
-    (item,) = [item for item in status(workspace).items if item.kind == "unreadable"]
+    (item,) = [item for item in status(workspace).items if item.kind == "kept_dynamic"]
     stray.unlink()
     tended = CliRunner().invoke(steward, ["tend"])
 

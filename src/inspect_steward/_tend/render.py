@@ -44,6 +44,7 @@ from .progress import (
 from .rulings import Dispositions
 from .table import (
     budget_cell,
+    dynamic_mark,
     pipe_table,
     resources_table,
     score_cell,
@@ -111,7 +112,13 @@ def collect_markdown(result: "TendResult", *, since: int = 0) -> str:
     lines += ["## the run", ""]
     lines += pipe_table(
         ("state", "tasks"),
-        [(state.value, str(summary.states.get(state.value, 0))) for state in TaskState],
+        [
+            (state.value, str(count))
+            for state in TaskState
+            # a run with no dynamic task says nothing about dynamic tasks
+            if (count := summary.states.get(state.value, 0))
+            or state is not TaskState.DYNAMIC
+        ],
     )
     counts = [
         f"{summary.tasks} tasks",
@@ -168,7 +175,7 @@ def status_headline_text(result: "TendResult") -> str:
 def _pulse(result: "TendResult") -> str:
     """The page's opening block: the verdict headline and the fleet total — the run's pulse in two lines at most.
 
-    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent for a run of one task with no dynamic task beside it (`fleet_totals`), so such a run is just the headline.
+    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent where the task table has one row (`fleet_totals`), so such a run is just the headline.
     """
     block = [status_headline(result)]
     if (fleet := fleet_totals(result.progress)) is not None:
@@ -403,6 +410,8 @@ def _progress(result: "TendResult") -> list[str]:
     """The agent's task table, as markdown.
 
     The operator's columns (`_tasks`) plus the two the agent works from: errored, split by ruling, and scanned. Every column is present or absent for the whole table rather than per row, so a settled campaign renders four columns instead of eight.
+
+    A dynamic task's row is marked as on the operator's page (`dynamic_mark`), with the mark outside the backticks: the key inside them is what the agent types back to a verb. Where a row is marked, the totals line follows the table. The line is the operator page's (`fleet_totals`), and it is what says that the marked rows are not in the run's figures, how many samples they hold, and how many of them are counted nowhere until every log reads.
     """
     rows = result.progress.rows
     if not rows:
@@ -441,7 +450,7 @@ def _progress(result: "TendResult") -> list[str]:
     body: list[tuple[str, ...]] = []
     for row, key in zip(rows, short.keys, strict=True):
         cells = [
-            f"`{key}`",
+            f"{dynamic_mark(row)}`{key}`",
             f"{row.completed}/{row.total}",
             f"{round(row.fraction * 100)}%",
         ]
@@ -467,6 +476,9 @@ def _progress(result: "TendResult") -> list[str]:
     # exactly three sections: a fourth `##` would read as a fourth thing to
     # attend to
     lines = ["### tasks", "", *pipe_table(tuple(header), body)]
+    totals = fleet_totals(result.progress)
+    if totals is not None and any(dynamic_mark(row) for row in rows):
+        lines += ["", totals]
 
     notes: list[str] = []
     if short.model is not None:
