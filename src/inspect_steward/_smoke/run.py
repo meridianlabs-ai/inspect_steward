@@ -22,7 +22,7 @@ from inspect_ai.log import EvalLog, read_eval_log
 
 from .._evalset.classify import kind_of, parse_error, task_error_class
 from .._evalset.detect import DefinitionType
-from .._evalset.instances import ClassedCache, classed_instances
+from .._evalset.instances import ClassedCache, classed_instances, sample_uuids
 from .._evalset.manifest import (
     SELECTION,
     Manifest,
@@ -573,8 +573,9 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     # spawns once and respawns nothing, but `eval_set()` retries a failed task
     # inside the worker -- and for a task with two logs the recorded rows are
     # the union across both, which reads as full coverage over transcripts the
-    # current log replaced
-    reused, unverified = reused_samples(observed, found)
+    # current log replaced. Nothing has classified these logs here, so such a
+    # task pays one read of its current log's sample uuids
+    reused, unverified = reused_samples(observed, found, sample_uuids)
     reached = coverage(
         observed,
         found.answered,

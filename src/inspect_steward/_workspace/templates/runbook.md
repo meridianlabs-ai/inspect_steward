@@ -346,7 +346,7 @@ It runs a final turn, archives superseded attempts, records who signed and over 
 
 One thing a signoff can say that needs you:
 
-- **Refused as `unfinalized`.** The scan results could not be folded or could not be read back, and nothing was signed. Run the same command again; nothing has to be undone. If it is refused the same way again, raise it with the operator.
+- **Refused as `unfinalized`.** The scan results could not be folded, or a file needed to count what the scanners reviewed could not be read back, and nothing was signed. Run the same command again; nothing has to be undone. If it is refused the same way again, raise it with the operator.
 
 ### Context discipline
 

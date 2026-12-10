@@ -5,8 +5,7 @@ The claims worth defending: the gate names *every* reason at once and each one n
 
 import shutil
 import subprocess
-from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -1038,10 +1037,41 @@ def scanned(root: Path) -> Workspace:
     return workspace
 
 
+@dataclass
+class Fault:
+    """Which reads of a file fail: those a tend makes, and those signoff's count after the last fold makes."""
+
+    in_a_tend: bool
+    in_the_count: bool = True
+
+    def relent(self) -> None:
+        """Let every read succeed again."""
+        self.in_a_tend = self.in_the_count = False
+
+
+def counting(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """A flag that is set while signoff counts coverage after the last fold, and at no other time."""
+    import importlib
+
+    sign_module = importlib.import_module("inspect_steward._signoff.sign")
+    real_count = sign_module.scan_coverage
+    flag = [False]
+
+    def count(*args: Any) -> Any:
+        flag[0] = True
+        try:
+            return real_count(*args)
+        finally:
+            flag[0] = False
+
+    monkeypatch.setattr(sign_module, "scan_coverage", count)
+    return flag
+
+
 def unreadable_results(
     monkeypatch: pytest.MonkeyPatch, *, during_the_count_only: bool
-) -> Callable[[], None]:
-    """Make the read of every scanner's results file fail, and hand back the way to let it succeed again.
+) -> Fault:
+    """Make the read of every scanner's results file fail, and hand back what says when it does.
 
     The failure is in the projection Steward reads coverage and findings through, so the fold, which goes through scout, still works: the shape of a store that times out on one read, or of a results file written with a schema this version cannot project.
 
@@ -1050,35 +1080,43 @@ def unreadable_results(
         during_the_count_only: Fail only inside signoff's count after the terminal fold, and let every tend read the file.
 
     Returns:
-        A callable that stops the failure.
+        The fault, which a test changes to move the failure or end it.
     """
     import importlib
 
-    sign_module = importlib.import_module("inspect_steward._signoff.sign")
     findings_module = importlib.import_module("inspect_steward._scan.findings")
     real_read = findings_module.read_columns
-    real_count = sign_module.scan_coverage
-    failing = [True]
-    counting = [False]
+    fault = Fault(in_a_tend=not during_the_count_only)
+    in_the_count = counting(monkeypatch)
 
     def read(parquet: Any, wanted: Any) -> Any:
-        if failing[0] and (counting[0] or not during_the_count_only):
+        if fault.in_the_count if in_the_count[0] else fault.in_a_tend:
             raise TimeoutError("the object store timed out reading one file")
         return real_read(parquet, wanted)
 
-    def count(*args: Any) -> Any:
-        counting[0] = True
-        try:
-            return real_count(*args)
-        finally:
-            counting[0] = False
-
-    def relent() -> None:
-        failing[0] = False
-
     monkeypatch.setattr(findings_module, "read_columns", read)
-    monkeypatch.setattr(sign_module, "scan_coverage", count)
-    return relent
+    return fault
+
+
+def unreadable_uuids(monkeypatch: pytest.MonkeyPatch) -> Fault:
+    """Make every read of a log's sample uuids fail inside signoff's count after the last fold, and hand back what says when it does.
+
+    The read is the one coverage makes of a log whose uuids no classification kept. A tend's reads work.
+    """
+    import importlib
+
+    turn_module = importlib.import_module("inspect_steward._tend.turn")
+    real_read = turn_module.sample_uuids
+    fault = Fault(in_a_tend=False)
+    in_the_count = counting(monkeypatch)
+
+    def read(location: str) -> frozenset[str] | None:
+        if fault.in_the_count if in_the_count[0] else fault.in_a_tend:
+            return None
+        return real_read(location)
+
+    monkeypatch.setattr(turn_module, "sample_uuids", read)
+    return fault
 
 
 def acknowledge(workspace: Workspace, name: str) -> None:
@@ -1370,7 +1408,7 @@ class TestWhatTheFinalScanStepMeets:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         workspace = self.covered(tmp_path)
-        relent = unreadable_results(monkeypatch, during_the_count_only=True)
+        relent = unreadable_results(monkeypatch, during_the_count_only=True).relent
 
         refused = sign(workspace)
         recorded = read_signoff(read_journal(workspace.journal).events)
@@ -1411,6 +1449,30 @@ class TestWhatTheFinalScanStepMeets:
         assert result.signature is not None
         assert self.UNREAD_RESULTS in result.signature.exceptions
         assert not any("reviewed 0" in one for one in result.signature.exceptions)
+
+    def test_results_acknowledged_earlier_are_signed_over_by_the_signoff_run_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the file failed for one tend and was acknowledged then. It reads when
+        # the signoff starts and fails in the count, which refuses. The signoff
+        # run again meets it at the gate, already acknowledged, and signs: the
+        # refusal's remedy says that outcome as well as the refusal by name
+        workspace = self.covered(tmp_path)
+        fault = unreadable_results(monkeypatch, during_the_count_only=False)
+        turn(workspace)
+        acknowledge(workspace, "scoring_integrity.parquet")
+        fault.in_a_tend = False
+
+        refused = sign(workspace)
+        fault.in_a_tend = True
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert "refused there" in refused.blockers[0].remedy
+        assert "already acknowledged" in refused.blockers[0].remedy
+        assert signed.blockers == []
+        assert signed.signature is not None
+        assert self.UNREAD_RESULTS in signed.signature.exceptions
 
 
 def test_a_run_that_scans_nothing_finalizes_nothing(tmp_path: Path) -> None:
@@ -1589,22 +1651,77 @@ class TestTheCoverageTheSignatureWasTakenOver:
     def test_the_line_names_a_task_whose_coverage_could_not_be_checked(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # the retry's log will not give up its sample uuids, so whether the
-        # rows under the first attempt are about samples still in the results
-        # is not known. The task is in neither number, and the line says so
+        # the retry's log will not give up its samples, so whether the rows
+        # under the first attempt are about samples still in the results is
+        # not known. The gate refuses over that log until an operator names it.
+        # The signature then says the task is in neither number
+        from ..anomaly.test_scan_items import unreadable_summaries
+
         workspace = self.reused(tmp_path)
+        (retry,) = workspace.logs.glob("2026-01-02*")
+        unreadable_summaries(monkeypatch, retry)
 
-        def unreadable(location: str) -> frozenset[str] | None:
-            return None
-
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
+        refused = sign(workspace)
+        acknowledge(workspace, retry.name)
         result = sign(workspace)
 
+        assert kinds(refused) == [UNREAD]
+        assert f"unreadable:{retry.name}" in refused.blockers[0].summary
         assert result.signature is not None
         assert result.signature.exceptions == (
+            retry.name,
             "scan coverage: could not be checked for 1 task whose current log "
             "would not read",
         )
+
+    def test_the_count_reads_no_log_the_turn_before_it_classified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the turn the gate judged kept the uuids of the retry's log, so the
+        # count after the fold has no log to read, and a store that fails then
+        # cannot put a gap in the signature that the table never showed
+        workspace = self.reused(tmp_path)
+        unreadable_uuids(monkeypatch)
+
+        before = status(workspace).coverage
+        result = sign(workspace)
+        after = status(workspace).coverage
+
+        assert result.blockers == []
+        assert result.signature is not None and result.signature.exceptions == ()
+        assert (before.scanned, before.landed) == (4, 4)
+        assert (after.scanned, after.landed) == (4, 4)
+
+    def test_a_log_the_count_has_to_read_and_cannot_refuses_and_the_retry_signs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the turn's cache could not be written, so the count reads the retry's
+        # log for its uuids. That read failing is news the gate never saw: the
+        # rule is the one for a scanner's results file, so nothing is signed
+        # and no gap is recorded, and the signoff run again counts the samples
+        import importlib
+
+        turn_module = importlib.import_module("inspect_steward._tend.turn")
+
+        def unwritten(path: Path, cache: ClassedCache) -> None:
+            return None
+
+        monkeypatch.setattr(turn_module, "write_classed_cache", unwritten)
+        workspace = self.reused(tmp_path)
+        (retry,) = workspace.logs.glob("2026-01-02*")
+        fault = unreadable_uuids(monkeypatch)
+
+        refused = sign(workspace)
+        recorded = read_signoff(read_journal(workspace.journal).events)
+        fault.relent()
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert retry.name in refused.blockers[0].summary
+        assert "could not be read back" in refused.blockers[0].summary
+        assert "run `steward signoff` again" in refused.blockers[0].remedy
+        assert refused.signature is None and recorded is None
+        assert signed.signature is not None and signed.signature.exceptions == ()
 
     def test_a_second_signature_counts_the_reused_samples_as_the_first_did(
         self, tmp_path: Path
@@ -1658,7 +1775,7 @@ class TestTheCoverageTheSignatureWasTakenOver:
         # for it, and the signoff run again counts the samples whose first log
         # the refused one archived
         workspace = self.reused(tmp_path)
-        relent = unreadable_results(monkeypatch, during_the_count_only=True)
+        relent = unreadable_results(monkeypatch, during_the_count_only=True).relent
 
         refused = sign(workspace)
         recorded = read_signoff(read_journal(workspace.journal).events)

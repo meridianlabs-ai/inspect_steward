@@ -44,6 +44,7 @@ from .._evalset.instances import (
     SampleCounts,
     classed_instances,
     sample_uuids,
+    uuid_reader,
 )
 from .._evalset.observe import (
     LogAttempt,
@@ -116,7 +117,7 @@ def detect(
         memory_before: The host's memory as the previous tend recorded it, or `None` where none did. A worker that died without a traceback is classed the same either way; the reading rides in the evidence, because an OOM kill is the one death that leaves nothing else behind, and the number that explains it was visible a turn earlier.
         settled: The identifiers of the manifest tasks an operator settled as they stand: an `accept` of the failure that keeps the task unfinished, or an acknowledged stall (`_tend.items.settled_by_decision`). Steward does not run such a task again, so its unfinished log will never finish (`_unwritable`).
         archived: Reads the eval id of every log in the run's archive (`placement.Sight.archived`).
-        uuids: Reads the sample uuids a log holds, by its location (`placement.Sight.uuids`).
+        uuids: Reads the sample uuids a log holds, by its location, at the cost of one summaries read. Asked only about a log the classification here did not read: one still being written, or a settled one whose summaries would not read. For every other log the classification's own uuids answer, and nothing is read (`_evalset.instances.uuid_reader`).
 
     Returns:
         One batch per class, what could not be read, and what was seen of every log.
@@ -166,7 +167,13 @@ def detect(
             if location in classed.samples
         },
         unwritable=_unwritable(observed, inflight, abandoned, settled),
-        sight=_sight(observed, logs, classed.whole, archived=archived, uuids=uuids),
+        sight=_sight(
+            observed,
+            logs,
+            classed.whole,
+            archived=archived,
+            uuids=uuid_reader(classed.uuids, uuids),
+        ),
     )
 
 
