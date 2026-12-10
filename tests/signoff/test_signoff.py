@@ -714,6 +714,29 @@ def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
     assert result.curated is not None and result.curated.failures == []
 
 
+def test_a_dynamic_log_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
+    tmp_path: Path,
+) -> None:
+    """A dynamic task's log that a tend kept for an unreadable file becomes an orphan's once the file is gone, and the turn inside signoff is then the first to archive it."""
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [TASK])
+    write_log(workspace.logs, TASK, run_id="run-2")
+    dynamic = write_log(
+        workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="run-1"
+    )
+    broken = workspace.logs / "broken.eval"
+    broken.write_bytes(b"not a log")
+    kept = turn(workspace)
+    broken.unlink()
+
+    result = sign(workspace)
+
+    assert kept.archived == [] and result.signature is not None
+    assert not dynamic.exists()
+    assert result.warnings == []
+    assert result.curated is not None and result.curated.failures == []
+
+
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 
