@@ -658,7 +658,7 @@ def test_a_launch_brings_back_one_copy_of_a_dynamic_log(workspace: Workspace) ->
     assert [item.summary for item in tended.items if item.kind == "anomaly"] == [
         "2 samples in rollouts errored the same way (ValueError)"
     ]
-    assert tended.stranded == {}
+    assert tended.unwritable == {}
     assert tended.archived == []
 
 

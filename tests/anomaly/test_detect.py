@@ -15,9 +15,10 @@ from inspect_steward._anomaly.fold import (
     UnwritableLog,
     absorb,
     as_events,
+    mark_reach,
     read_anomalies,
 )
-from inspect_steward._anomaly.model import Anomalies, Anomaly, AnomalyState, Evidence
+from inspect_steward._anomaly.model import Anomaly, AnomalyState, Evidence
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
@@ -808,11 +809,10 @@ class TestAbandoned:
 
         assert self.errors(detection) == [(self.KEY, 5)]
         assert detection.abandoned == {dead.as_uri()}
-        (batch,) = [batch for batch in detection.batches if batch.kind == "error"]
-        assert detection.stranded(Anomalies()) == {
-            self.KEY: {
-                instance.ref: self.FED.identifier for instance in batch.instances
-            }
+        assert detection.unwritable == {
+            eval_id(dead): UnwritableLog(
+                task=self.FED.identifier, location=dead.as_uri()
+            )
         }
 
     @pytest.mark.parametrize(
@@ -962,7 +962,7 @@ class TestAbandoned:
             policy, _ = policy_rulings(
                 read_anomalies(events),
                 {"error:*": "exclude"},
-                stranded=detection.stranded(read_anomalies(events)),
+                unwritable=detection.unwritable,
             )
             events.extend(as_events(policy, "2026-08-23T20:00:01Z"))
             granted.extend(entry.fields["class"] for entry in policy)
@@ -1036,9 +1036,9 @@ class TestUnwritable:
             if unwritable
             else {}
         )
-        # a ruled sample is found in such a log by its ref, read or not
-        assert detection.stranded(Anomalies(settled=(window,))) == (
-            {self.KEY: {ruled: self.TASK.identifier}} if unwritable else {}
+        # a sample is found in such a log by its ref, read or not
+        assert list(mark_reach([window], detection.unwritable).stranded) == (
+            [ruled] if unwritable else []
         )
 
 

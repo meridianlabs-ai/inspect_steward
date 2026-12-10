@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from .._anomaly.applied import Applied, read_applied
-from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
+from .._anomaly.fold import (
+    Pending,
+    UnwritableLog,
+    absorb,
+    as_events,
+    read_anomalies,
+)
 from .._anomaly.model import Anomalies, Outcome
 from .._evalset.archive import archive_dir, archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
@@ -433,12 +439,12 @@ class TendResult:
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
 
-    stranded: dict[str, dict[str, str]] = field(
-        default_factory=dict[str, dict[str, str]]
+    unwritable: dict[str, UnwritableLog] = field(
+        default_factory=dict[str, UnwritableLog]
     )
-    """Per class, its samples in an unfinished log that will never finish, ref to the task whose log it is (`detect.Detection.stranded`).
+    """By eval id, every unfinished log that will never finish (`detect.Detection.unwritable`).
 
-    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it, so `steward rule` and `steward propose` refuse an `exclude` or a `zero` that would cover a sample named here (`_anomaly.fold.unwritable_tasks`).
+    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it. A sample is in one when its ref names the log's eval id, which is how `steward rule` and `steward propose` find the samples an `exclude` or a `zero` could not be carried out for (`_anomaly.fold.mark_reach`), and how a tend finds the ruled samples to hand back.
     """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
@@ -1285,9 +1291,8 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    stranded = detection.stranded(anomalies)
     policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, affected, stranded=stranded
+        anomalies, settings.preauthorized, affected, unwritable=detection.unwritable
     )
     if policy:
         anomalies = read_anomalies(
@@ -1415,7 +1420,7 @@ def _turn(
         anomalies=anomalies,
         anomaly_pending=pending,
         dispositions=folded,
-        stranded=stranded,
+        unwritable=detection.unwritable,
         stuck_cancel=_cancel_authority(settings.stuck_cancel),
         stuck_action=settings.stuck_action,
         retried=history.retried,

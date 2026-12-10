@@ -17,6 +17,7 @@ from inspect_steward._anomaly.fold import (
     absorb,
     as_events,
     covered_refs,
+    mark_reach,
     read_anomalies,
 )
 from inspect_steward._anomaly.model import (
@@ -596,6 +597,28 @@ class TestUnwritableMarks:
 
         assert second == []
         assert replayed == after
+
+    def test_a_ruling_is_told_beforehand_which_samples_will_be_handed_back(
+        self,
+    ) -> None:
+        """What a ruling is asked before it is recorded and what the hand-back does afterwards are one question, so they name the same samples. A ruling that could be written for none of its samples is the one that is refused."""
+        written = inst(self.KEY, eval_id="done", sample_id="s9")
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        raised = self.excluded(written, *lost)[:-1]
+        nowhere = self.excluded(*lost)[:-1]
+
+        reach = mark_reach(read_anomalies(raised).open, self.UNWRITABLE)
+        (handed_back,) = absorb(
+            read_anomalies(self.excluded(written, *lost)),
+            [batch(written, *lost, dynamic=True)],
+            {},
+            unwritable=self.UNWRITABLE,
+        )
+
+        assert list(reach.stranded) == handed_back.fields["refs"]
+        assert (reach.nowhere, reach.tasks) == (False, ("task-1",))
+        assert mark_reach(read_anomalies(nowhere).open, self.UNWRITABLE).nowhere
+        assert not mark_reach(read_anomalies(raised).open, {}).nowhere
 
     def test_each_hand_back_into_a_window_is_counted_once(self) -> None:
         """One ruling's samples are in two logs that stop being writable on different turns, so they are handed back on two turns, into one window. The window counts both, which is what raises its item a second time, and an event that is folded twice is counted once."""

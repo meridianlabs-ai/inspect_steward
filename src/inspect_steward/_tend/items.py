@@ -22,7 +22,9 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from .._anomaly.fold import MarkReach, UnwritableLog, mark_reach
 from .._anomaly.model import (
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
@@ -287,6 +289,7 @@ def tend_items(
                 if task.state is TaskState.COMPLETE
             ),
             named=display_keys(result.progress),
+            unwritable=result.unwritable,
         ),
         *_signoff(result),
     ]
@@ -1349,6 +1352,7 @@ def _anomalies(
     *,
     landed: frozenset[str],
     named: Mapping[str, str] = MappingProxyType({}),
+    unwritable: Mapping[str, UnwritableLog] = MappingProxyType({}),
 ) -> list[Item]:
     """Every open window's item, with owner following state.
 
@@ -1399,7 +1403,7 @@ def _anomalies(
                 subject=identifier,
                 summary="; ".join(
                     [
-                        proposal_summary(proposal, windows, named),
+                        proposal_summary(proposal, windows, named, unwritable),
                         *(back.detail for back in backs),
                     ]
                 ),
@@ -1441,12 +1445,33 @@ PLAIN = {
 """Each disposition as what it does to the samples, for a sentence an operator reads. The verb names are what `steward rule` takes and what the agent answers with; they are not what the operator is told."""
 
 
+def never_finished(reach: MarkReach, named: Mapping[str, str]) -> str:
+    """The logs that hold the samples a mark cannot be written for, as an operator reads them: `a log that never finished (TASK)`."""
+    return f"a log that never finished ({', '.join(display_tasks(reach.tasks, named))})"
+
+
+def display_tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> list[str]:
+    """Tasks by the display key an operator reads, each said once: two dynamic tasks can have one display key."""
+    return list(dict.fromkeys(named.get(task, task) for task in identifiers))
+
+
 def proposal_summary(
-    proposal: Proposal, windows: list[Anomaly], named: Mapping[str, str]
+    proposal: Proposal,
+    windows: list[Anomaly],
+    named: Mapping[str, str],
+    unwritable: Mapping[str, UnwritableLog],
 ) -> str:
     """One sentence for a proposal, in the eval's words.
 
     `5 samples in cybench@openai/gpt-5 (scoring artifact): the agent proposes to drop them from scoring — the grader could not find its own tests`. The task by its display key, the finding by its label in words, the disposition by its effect, and the agent's reason verbatim — which is the whole of what the operator needs to answer, and nothing they have to look up.
+
+    **Where the proposed mark cannot be written for some of the samples, the sentence says so.** An `exclude` or a `zero` is carried out for the samples whose log can take the write, and the others need an answer of their own (`_anomaly.fold.mark_reach`). An operator who is asked whether to drop five samples from scoring is told when saying yes drops three. Asked afresh each time the sentence is composed, so it also covers a proposal made before the samples' log was left unfinished.
+
+    Args:
+        proposal: The proposal.
+        windows: The open windows it covers.
+        named: Task identifier to the display key an operator reads.
+        unwritable: By eval id, the logs no mark can ever be written into (`TendResult.unwritable`).
     """
     count = sum(window.evidence.count for window in windows)
     tasks = sorted(
@@ -1465,6 +1490,32 @@ def proposal_summary(
     return (
         f"{count} sample{'' if count == 1 else 's'}{where} ({', '.join(labels)}): "
         f"{who} proposes {PLAIN[proposal.action]}{reason}"
+        f"{_beyond_reach(proposal, windows, named, unwritable)}"
+    )
+
+
+def _beyond_reach(
+    proposal: Proposal,
+    windows: list[Anomaly],
+    named: Mapping[str, str],
+    unwritable: Mapping[str, UnwritableLog],
+) -> str:
+    """The clause for the samples a proposed `exclude` or `zero` could not be written for, or empty where it reaches them all or writes nothing.
+
+    Worded to hold however the proposal is answered: said yes to, the mark is recorded for a class it can be written for in part and those samples come back, and it is refused for a class it can be written for nowhere. Either way these samples need another answer.
+    """
+    if proposal.action not in WRITTEN_MARKS:
+        return ""
+    reach = mark_reach(windows, unwritable)
+    count = len(reach.stranded)
+    if not count:
+        return ""
+    one = count == 1
+    return (
+        f"; {count} of them {'is' if one else 'are'} in "
+        f"{never_finished(reach, named)}, which nothing can be written into, so "
+        f"this cannot be done for {'it' if one else 'them'} and "
+        f"{'it needs' if one else 'they need'} another answer"
     )
 
 

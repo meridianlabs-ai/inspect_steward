@@ -16,6 +16,7 @@ from inspect_steward._anomaly.applied import (
     Applied,
     read_applied,
 )
+from inspect_steward._anomaly.fold import UnwritableLog
 from inspect_steward._anomaly.model import (
     Anomalies,
     Anomaly,
@@ -528,7 +529,7 @@ def absorbing(**kwargs: Any) -> Anomalies:
 
 def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
     pending, notes = policy_rulings(
-        absorbing(), {"error:*Timeout*": "rerun"}, stranded={}
+        absorbing(), {"error:*Timeout*": "rerun"}, unwritable={}
     )
 
     (entry,) = pending
@@ -542,7 +543,7 @@ def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
 
 def test_the_first_pattern_wins_in_file_order() -> None:
     pending, _ = policy_rulings(
-        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, stranded={}
+        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, unwritable={}
     )
 
     (entry,) = pending
@@ -553,7 +554,7 @@ def test_the_first_pattern_wins_in_file_order() -> None:
 
 def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
     pending, notes = policy_rulings(
-        absorbing(substrate=True), {"error:*": "rerun"}, stranded={}
+        absorbing(substrate=True), {"error:*": "rerun"}, unwritable={}
     )
 
     assert pending == []
@@ -579,7 +580,7 @@ def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
     pending, notes = policy_rulings(
         absorbing(tasks=("rollouts",), dynamic=dynamic),
         {"error:*": action},
-        stranded={},
+        unwritable={},
     )
 
     assert [entry.fields["disposition"] for entry in pending] == [action] * granted
@@ -606,35 +607,55 @@ def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
     one = replace(window(state=AnomalyState.OPEN, kind="limit"), class_key=key)
     anomalies = Anomalies(open=(replace(one, dynamic=dynamic),))
 
-    pending, _ = policy_rulings(anomalies, {pattern: "score"}, stranded={})
+    pending, _ = policy_rulings(anomalies, {pattern: "score"}, unwritable={})
 
     assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
+STUCK = "dead:s1:1:u-s1"
+"""A sample in a log its worker left unfinished."""
+
+FINISHED = "done:s2:1:u-s2"
+"""A sample of the same class in a log that finished."""
+
+
 @pytest.mark.parametrize(
-    ("action", "covered", "granted"),
+    ("action", "refs", "granted", "effect"),
     [
-        ("exclude", True, False),
-        ("zero", True, False),
-        ("score", True, True),
-        # the class's sample in the abandoned log is one an earlier window
+        # every sample the mark would cover is in the unfinished log
+        ("exclude", {STUCK}, False, ""),
+        ("zero", {STUCK}, False, ""),
+        # a ruling that writes nothing into a log is carried out wherever the
+        # samples are
+        ("score", {STUCK}, True, "1 sample scored as recorded"),
+        # the mark is granted for the sample it can be written for, and its
+        # effect counts that one
+        ("exclude", {STUCK, FINISHED}, True, "1 sample excluded from scoring"),
+        ("zero", {STUCK, FINISHED}, True, "1 sample scored zero"),
+        # the class's sample in the unfinished log is one an earlier window
         # settled, and a ruling on the open window does not cover it
-        ("exclude", False, True),
-        ("zero", False, True),
+        ("exclude", {FINISHED}, True, "1 sample excluded from scoring"),
+        ("zero", {FINISHED}, True, "1 sample scored zero"),
     ],
 )
-def test_a_standing_mark_is_declined_for_samples_it_would_cover_in_an_abandoned_log(
-    action: str, covered: bool, granted: bool
+def test_a_standing_mark_is_granted_for_the_samples_it_can_be_written_for(
+    action: str, refs: set[str], granted: bool, effect: str
 ) -> None:
-    """Nothing can be written into a log its worker left unfinished. Recorded, the mark would be handed back into a new window that the pattern matches again. What declines it is a sample the open window holds, never the class having had one."""
-    stuck = inst("s1").ref
-    anomalies = absorbing(refs=frozenset({stuck if covered else inst("s2").ref}))
-
-    pending, notes = policy_rulings(
-        anomalies, {"error:*": action}, stranded={CLASS: {stuck: "rollouts"}}
+    """Nothing can be written into a log its worker left unfinished. A mark is granted while it can be written for one sample of the open window, and the others are handed back. It is declined once it can be written for none: recorded, all of it would be handed back into a new window that the pattern matches again. What decides is the samples the open window holds, never the class having had one in such a log."""
+    held = replace(
+        window(state=AnomalyState.OPEN, refs=frozenset(refs)),
+        evidence=Evidence(count=len(refs), tasks=(IDENT,)),
     )
 
-    assert [entry.fields["disposition"] for entry in pending] == [action] * granted
+    pending, notes = policy_rulings(
+        Anomalies(open=(held,)),
+        {"error:*": action},
+        unwritable={"dead": UnwritableLog(task="rollouts", location="logs/dead.eval")},
+    )
+
+    assert [
+        (entry.fields["disposition"], entry.fields["effect"]) for entry in pending
+    ] == [(action, effect)] * granted
     assert ["rollouts" in note for note in notes] == [True] * (not granted)
 
 
@@ -648,7 +669,7 @@ def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
         ),
     )
 
-    pending, notes = policy_rulings(history, {"error:*": "rerun"}, stranded={})
+    pending, notes = policy_rulings(history, {"error:*": "rerun"}, unwritable={})
 
     assert pending == []
     (note,) = notes
@@ -666,14 +687,14 @@ def test_a_pending_authorized_rerun_makes_the_pattern_wait_silently() -> None:
         )
     )
 
-    pending, notes = policy_rulings(both, {"error:*": "rerun"}, stranded={})
+    pending, notes = policy_rulings(both, {"error:*": "rerun"}, unwritable={})
 
     assert (pending, notes) == ([], [])
 
 
 def test_a_grant_the_kind_cannot_honestly_carry_is_declined() -> None:
     pending, notes = policy_rulings(
-        absorbing(kind="task"), {"error:*": "exclude"}, stranded={}
+        absorbing(kind="task"), {"error:*": "exclude"}, unwritable={}
     )
 
     assert pending == []

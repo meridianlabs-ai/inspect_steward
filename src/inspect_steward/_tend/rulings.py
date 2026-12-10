@@ -24,7 +24,13 @@ from inspect_ai.log import (
 )
 
 from .._anomaly.applied import RULING_APPLIED, Applied
-from .._anomaly.fold import Pending, covered_refs, unapplied, unwritable_tasks
+from .._anomaly.fold import (
+    Pending,
+    UnwritableLog,
+    covered_refs,
+    mark_reach,
+    unapplied,
+)
 from .._anomaly.model import (
     ABSORBING,
     SAMPLE_MARKED,
@@ -157,7 +163,7 @@ def policy_rulings(
     preauthorized: Mapping[str, str] | None,
     affected: Mapping[str, frozenset[str]] | None = None,
     *,
-    stranded: Mapping[str, Mapping[str, str]],
+    unwritable: Mapping[str, UnwritableLog],
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
@@ -165,13 +171,15 @@ def policy_rulings(
 
     **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
 
-    Five grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). An `exclude` or a `zero` that would cover a sample in an unfinished log that will never finish, which nothing can be written into (`fold.unwritable_tasks` over the class's open windows): recorded, it would be handed back the next turn into a new window, which the pattern would match again. Such a log stays in that state from the first tend after its worker is gone (`detect.Detection.unwritable`), with two exceptions in which the grant goes through on a later tend and is handed back afterwards: a later worker whose spawn instant the in-flight record lost makes a dynamic task's dead log read as being written for as long as that worker runs, and a relaunch puts a settled manifest task back in play. A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Five grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). An `exclude` or a `zero` that could be written for none of the samples it would cover, because every one of them is in an unfinished log that will never finish (`fold.mark_reach` over the class's open windows): recorded, all of it would be handed back the next turn into a new window, which the pattern would match again. Such a log stays in that state from the first tend after its worker is gone (`detect.Detection.unwritable`), with two exceptions in which the grant goes through on a later tend and is handed back afterwards: a later worker whose spawn instant the in-flight record lost makes a dynamic task's dead log read as being written for as long as that worker runs, and a relaunch puts a settled manifest task back in play. A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Args:
         anomalies: The fold, with this turn's census absorbed.
         preauthorized: Class patterns to dispositions, in file order, or `None` where no authority could be read.
         affected: Per class, the refs it left in the data (`affected_refs`), for the composed effect.
-        stranded: Per class, the samples in a log no mark can be written into, ref to task (`detect.Detection.stranded`).
+        unwritable: By eval id, the logs no mark can ever be written into (`detect.Detection.unwritable`).
+
+    **An `exclude` or a `zero` that can be written for some of its samples is granted**, as an operator's is (`_cli.anomalies.refuse_out_of_reach`). The samples in a log nothing can be written into are handed back by the next tend (`fold.absorb`) into a window of their own, whose item says the ruling was not carried out for them. The pattern matches that window too, and the grant is then declined, because the window holds no other sample. The effect sentence counts the samples the mark can be written for.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -216,17 +224,17 @@ def policy_rulings(
                 f"cannot carry it out (skipped)"
             )
             continue
-        unwritable = (
-            unwritable_tasks(_open_windows(anomalies, key), stranded.get(key, {}))
+        reach = (
+            mark_reach(_open_windows(anomalies, key), unwritable)
             if decided in WRITTEN_MARKS
-            else ()
+            else None
         )
-        if unwritable:
+        if reach is not None and reach.nowhere:
             notes.append(
                 f"preauthorized pattern '{pattern}' grants {decided.value}, "
-                f"and {key} has samples in a log its worker left unfinished "
-                f"({', '.join(unwritable)}), which nothing can be written "
-                f"into (skipped)"
+                f"and every sample of {key} it would cover is in a log its "
+                f"worker left unfinished ({', '.join(reach.tasks)}), which "
+                f"nothing can be written into (skipped)"
             )
             continue
         if decided is Disposition.RERUN:
@@ -256,7 +264,13 @@ def policy_rulings(
                     "disposition": decided.value,
                     "reason": f"preauthorized in _steward.yaml ('{pattern}')",
                     "by": "policy",
-                    "effect": composed_effect(anomalies, key, decided, affected),
+                    "effect": composed_effect(
+                        anomalies,
+                        key,
+                        decided,
+                        affected,
+                        stranded=reach.stranded if reach is not None else (),
+                    ),
                 },
             )
         )
