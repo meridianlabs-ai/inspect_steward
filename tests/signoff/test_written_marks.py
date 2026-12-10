@@ -18,7 +18,6 @@ from inspect_steward._signoff import OPEN_WINDOW, UNDECIDED, UNWRITTEN
 from inspect_steward._tend import collect_markdown, status
 from inspect_steward._tend.detect import detect
 from inspect_steward._tend.items import ANOMALY, Item, Owner
-from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._tend.turn import TendResult
 from inspect_steward._worker.live import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
@@ -385,7 +384,7 @@ def ruled_in_a_first_attempt(
     if written:
         turn(workspace)
         apply_marks(workspace)
-        (counts,) = turn(workspace).dispositions.marks.values()
+        (counts,) = turn(workspace).dispositions.marks
         assert counts.written == 1
     return workspace, first
 
@@ -452,7 +451,7 @@ def test_a_sample_whose_log_was_archived_is_out_of_the_results_and_owes_nothing(
     assert [caveat.decision for caveat in again.turn.caveats] == acknowledged
     assert all(
         counts.owed == 0 and counts.written == 0
-        for counts in again.turn.dispositions.marks.values()
+        for counts in again.turn.dispositions.marks
     )
     assert "excluded from scoring" not in workspace.anomalies.read_text()
 
@@ -541,7 +540,8 @@ def test_a_written_scan_exclusion_is_reported_after_its_scanned_attempt_is_archi
     }
     assert excluded == {"s1"}
     for result in (signed.turn, again.turn):
-        assert list(result.dispositions.marks.values()) == [MarkCounts(written=1)]
+        (counts,) = result.dispositions.marks
+        assert (counts.written, counts.owed, counts.gone) == (1, 0, 0)
         assert result.dispositions.marked("excluded", [PROBE.identifier]) == 1
         assert [
             (caveat.decision, caveat.members, caveat.written)

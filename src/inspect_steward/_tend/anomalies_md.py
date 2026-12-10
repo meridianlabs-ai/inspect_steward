@@ -114,7 +114,7 @@ def caveats(
     cleared: Collection[str] = (),
     reused: Mapping[str, frozenset[str]] = {},
     *,
-    marks: Mapping[tuple[str, str], MarkCounts],
+    marks: Sequence[MarkCounts],
     sight: Sight | None = None,
 ) -> list[Caveat]:
     """Every caveat the record carries, from both ways in.
@@ -148,10 +148,12 @@ def caveats(
         else:
             group.absorb(anomaly)
     place = placer(batches, current, reused, sight) if sight is not None else None
+    counted = {(counts.class_key, counts.ruled_at): counts for counts in marks}
     listed = [
         caveat
-        for group in grouped.values()
-        if (caveat := _caveat(group, keys, current, marks, place)) is not None
+        for decision, group in grouped.items()
+        if (caveat := _caveat(group, keys, current, counted.get(decision), place))
+        is not None
     ]
     listed.sort(key=lambda caveat: (caveat.when, caveat.subject))
     listed.extend(
@@ -199,7 +201,7 @@ def _caveat(
     group: _Group,
     keys: Mapping[str, str],
     current: Mapping[str, str],
-    marks: Mapping[tuple[str, str], MarkCounts],
+    counts: MarkCounts | None,
     place: Placer | None,
 ) -> Caveat | None:
     """One decision, as the entry an operator quotes — or nothing, where it left no mark after all.
@@ -209,7 +211,6 @@ def _caveat(
     members, unnamed, affected, holding = _members(group, current, keys, place)
     if affected == 0:
         return None
-    counts = marks.get((group.anomaly.class_key, group.ruling.ts))
     # the tasks the decision's samples are in now, where they were placed, in
     # the window's own order: the window's list goes on naming a task whose
     # samples were handed back or re-run

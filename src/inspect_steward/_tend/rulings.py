@@ -996,7 +996,15 @@ class MarkCounts:
     **Written is a fact the journal records, never the absence of something to do.** A runner journals the uuid of every sample it wrote (`ruling_applied.edited`, `_marks`), under the ruling it wrote for. A sample is written when that record names it, and for no other reason: a sample this turn has no finding for is not thereby written. Counted over the refs the ruling covers (`fold.covered_refs`), which the journal holds, each placed by where its log is (`placement.placer`), so the count does not change when a log or a scan row stops being read.
 
     A sample with no uuid is in none of the counts: the runner addresses a sample by uuid and can write nothing for one without.
+
+    One decision is a class and the instant of its ruling, as the executor applies it (`_grouped`), and both are fields here: every part of a turn's result is printed by `--json` as it stands, so a record names what it is about in fields of its own and nothing is keyed by a pair.
     """
+
+    class_key: str
+    """The class the decision is on."""
+
+    ruled_at: str
+    """The instant of the ruling, which tells two decisions on one class apart."""
 
     written: int = 0
     """Samples the journal records as written under this ruling, in the results or in a log this turn could not place."""
@@ -1036,10 +1044,8 @@ class Dispositions:
     )
     """Task identifier to the samples that did not take the normal course, counted per `OUTCOMES` cell — what `anomalies.md` tabulates per task. Over every sample-marked kind, one cell per sample row."""
 
-    marks: dict[tuple[str, str], MarkCounts] = field(
-        default_factory=dict[tuple[str, str], MarkCounts]
-    )
-    """Per `exclude` or `zero` decision, keyed `(class, ruling instant)` as the executor applies it, where the samples it covers stand.
+    marks: tuple[MarkCounts, ...] = ()
+    """Per `exclude` or `zero` decision, where the samples it covers stand, in the order of class and then ruling instant.
 
     Applied is a state (`_marks`): the journal's mark is the decision, the log's edit is its effect, and until the runner has landed the effect the numbers a reader sees are not the numbers the ruling describes. The caveat says *written* only for a decision with no sample owed, and the by-task counts keep following the journal — a decision is a decision whether or not its effect has landed yet.
     """
@@ -1175,9 +1181,7 @@ def dispositions(
 
 def _mark_counts(
     anomalies: Anomalies, applied: Applied, place: Placer
-) -> tuple[
-    dict[tuple[str, str], MarkCounts], dict[str, str], dict[str, tuple[str, str]]
-]:
+) -> tuple[tuple[MarkCounts, ...], dict[str, str], dict[str, tuple[str, str]]]:
     """Place every sample each marking decision covers: written, waiting, hidden, or gone.
 
     Walked from the decisions and their refs, each sample placed by where its log is (`placement.placer`), so a ruled sample is counted whether or not this turn's census holds a finding for it.
@@ -1185,9 +1189,9 @@ def _mark_counts(
     The decisions are the ones the executor applies (`_grouped` over the settled windows), so the counts and the runner agree about what one decision covers.
 
     Returns:
-        The counts per decision; the samples still owed a write, by uuid, each with the reason it could not be placed (`Dispositions.owed`); and per ref of a sample placed in the results, its task and the bucket of the mark on it (`MARKS`).
+        The counts per decision, ordered by class and ruling instant; the samples still owed a write, by uuid, each with the reason it could not be placed (`Dispositions.owed`); and per ref of a sample placed in the results, its task and the bucket of the mark on it (`MARKS`).
     """
-    counts: dict[tuple[str, str], MarkCounts] = {}
+    counts: list[MarkCounts] = []
     owed: dict[str, str] = {}
     marked: dict[str, tuple[str, str]] = {}
     for disposition in MARKING:
@@ -1222,10 +1226,18 @@ def _mark_counts(
                 else:
                     hidden[placed.unknown] = hidden.get(placed.unknown, 0) + 1
                     owed.setdefault(uuid, placed.unknown)
-            counts[(key, ruled_at)] = MarkCounts(
-                written=written, waiting=waiting, hidden=hidden, gone=gone
+            counts.append(
+                MarkCounts(
+                    class_key=key,
+                    ruled_at=ruled_at,
+                    written=written,
+                    waiting=waiting,
+                    hidden=hidden,
+                    gone=gone,
+                )
             )
-    return counts, owed, marked
+    counts.sort(key=lambda one: (one.class_key, one.ruled_at))
+    return tuple(counts), owed, marked
 
 
 MARKS = ("excluded", "zeroed")

@@ -38,7 +38,6 @@ from inspect_steward._marks.state import (
 )
 from inspect_steward._scan import sync_scan
 from inspect_steward._signoff import FAILED, UNWRITTEN, check
-from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._worker import Fleet
 from inspect_steward._workspace import (
     ACTION,
@@ -461,7 +460,8 @@ def test_a_ruled_scan_finding_is_written_whatever_becomes_of_its_scan_row(
         for sample in read_eval_log(str(log)).samples or []
     }
     assert scores["s1"].reason == "excluded"
-    assert list(settled.dispositions.marks.values()) == [MarkCounts(written=1)]
+    (counts,) = settled.dispositions.marks
+    assert (counts.written, counts.owed, counts.gone) == (1, 0, 0)
     assert settled.dispositions.owed == {}
     assert settled.dispositions.marked("excluded", [TASK.identifier]) == 1
     assert [

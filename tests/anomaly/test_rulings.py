@@ -977,6 +977,11 @@ def test_two_rulings_that_disagree_about_one_sample_settle_on_the_exclusion() ->
     assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
 
 
+def counted(class_key: str = CLASS, **counts: Any) -> MarkCounts:
+    """Where the samples of the one `exclude` these tests make stand."""
+    return MarkCounts(class_key=class_key, ruled_at=RULED_AT, **counts)
+
+
 UNREAD = "in a log that has not finished (a.eval)"
 BLIND = "in no log that could be read, while x.eval cannot be read"
 UNREADABLE_SAMPLES = "in a log whose samples would not read (b.eval)"
@@ -992,17 +997,17 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
     ("in_census", "current", "edited", "sight", "expected"),
     [
         pytest.param(
-            True, "logs/a.eval", False, Sight(), MarkCounts(waiting=1), id="read"
+            True, "logs/a.eval", False, Sight(), counted(waiting=1), id="read"
         ),
         pytest.param(
-            True, "logs/a.eval", True, Sight(), MarkCounts(written=1), id="written"
+            True, "logs/a.eval", True, Sight(), counted(written=1), id="written"
         ),
         pytest.param(
             True,
             "logs/b.eval",
             False,
             Sight(logs={"e1": SUPERSEDED}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="replaced",
         ),
         pytest.param(
@@ -1010,7 +1015,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             True,
             Sight(logs={"e1": SUPERSEDED}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="written, then replaced",
         ),
         pytest.param(
@@ -1018,7 +1023,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(hidden={UNREAD: 1}),
+            counted(hidden={UNREAD: 1}),
             id="its log was not read",
         ),
         pytest.param(
@@ -1026,7 +1031,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             True,
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(written=1),
+            counted(written=1),
             id="written, and its log was not read",
         ),
         pytest.param(
@@ -1034,7 +1039,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(logs={"e1": CURRENT}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log was read whole without it",
         ),
         pytest.param(
@@ -1042,7 +1047,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(blind=("x.eval",)),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(hidden={BLIND: 1}),
             id="no log read holds it and one cannot be read",
         ),
         pytest.param(
@@ -1050,7 +1055,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e0"})),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(hidden={BLIND: 1}),
             id="one cannot be read and the archive holds other logs only",
         ),
         pytest.param(
@@ -1058,7 +1063,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             False,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e1"})),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log is in the archive while one cannot be read",
         ),
         pytest.param(
@@ -1066,7 +1071,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             True,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e1"})),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="written, and its log is in the archive while one cannot be read",
         ),
         pytest.param(
@@ -1074,7 +1079,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             False,
             Sight(logs={"e1": SUPERSEDED}, blind=("x.eval",)),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log is a superseded one while one cannot be read",
         ),
         pytest.param(
@@ -1082,7 +1087,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log left a directory that reads",
         ),
     ],
@@ -1119,7 +1124,7 @@ def test_a_ruled_sample_is_written_only_where_the_journal_records_the_write(
         sight=sight,
     )
 
-    assert fold.marks == {(CLASS, RULED_AT): expected}
+    assert fold.marks == (expected,)
     assert fold.owed == (
         {sample.uuid: next(iter(expected.hidden), "")} if expected.owed else {}
     )
@@ -1136,13 +1141,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
     [
         pytest.param(
             Sight(logs={"e1": CURRENT}),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row is gone and it names the current log",
         ),
         pytest.param(
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row is gone and it names the current log, unfinished",
         ),
@@ -1151,7 +1156,7 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 logs={"e1": SUPERSEDED, "e2": RETRY},
                 uuids=lambda location: frozenset({"u-s1"}),
             ),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="a retry carried it into the current log",
         ),
@@ -1160,19 +1165,19 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 logs={"e1": SUPERSEDED, "e2": RETRY},
                 uuids=lambda location: frozenset({"u-other"}),
             ),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="a retry ran it again",
         ),
         pytest.param(
             Sight(logs={"e1": SUPERSEDED, "e2": RETRY}, uuids=lambda location: None),
-            MarkCounts(hidden={UNREADABLE_SAMPLES: 1}),
+            counted(class_key=TASK_SCAN, hidden={UNREADABLE_SAMPLES: 1}),
             0,
             id="the current log's samples would not read",
         ),
         pytest.param(
             Sight(logs={"e2": RETRY}, uuids=lambda location: frozenset({"u-s1"})),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row names an archived log and the current log holds it",
         ),
@@ -1182,13 +1187,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 blind=("x.eval",),
                 uuids=lambda location: frozenset({"u-s1"}),
             ),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="the current log holds it while a file cannot be read",
         ),
         pytest.param(
             Sight(logs={"e2": RETRY}, uuids=lambda location: frozenset()),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="its row names a log that left and no current log holds it",
         ),
@@ -1198,13 +1203,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 blind=("x.eval",),
                 uuids=lambda location: frozenset(),
             ),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(class_key=TASK_SCAN, hidden={BLIND: 1}),
             0,
             id="no current log holds it and a file cannot be read",
         ),
         pytest.param(
             Sight(),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="its task has no log in a directory that reads",
         ),
@@ -1224,7 +1229,7 @@ def test_a_ruled_scan_finding_is_placed_by_its_sample_and_not_by_its_row(
 
     fold = dispositions([], ruled, current, applied=Applied(), sight=sight)
 
-    assert fold.marks == {(TASK_SCAN, RULED_AT): expected}
+    assert fold.marks == (expected,)
     assert fold.marked("excluded", [IDENT]) == excluded
 
 
@@ -1244,7 +1249,7 @@ def test_a_sample_two_decisions_cover_is_owed_once() -> None:
         sight=Sight(),
     )
 
-    assert [counts.owed for counts in fold.marks.values()] == [1, 1]
+    assert [counts.owed for counts in fold.marks] == [1, 1]
     assert fold.owed == {both.uuid: ""}
 
 
