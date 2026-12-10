@@ -63,9 +63,9 @@ Its `written` list is what makes withdrawal answerable: *this project put these 
 """
 
 WITHDRAWN = "withdrawn"
-"""The `ACTION` recorded when a superseded attempt that stays in `logs/` was withdrawn from a store (`_withdraw_kept`).
+"""The `ACTION` recorded when a store accepted the withdrawal of a superseded attempt that stays in `logs/` (`_withdraw_kept`).
 
-It names the store and the logs. Such a log is met again by every later signoff, so this record is what makes its withdrawal happen once: `_publications` takes the logs it names off what this workspace has in that store. A superseded attempt that curation archives needs no such record and gets none, because it has left the directory a later signoff plans over.
+It names the store and the logs. Such a log is met again by every later signoff, so this record is what makes its withdrawal happen once: `_publications` takes the logs it names off what this workspace has in that store. *Accepted* is the store's own account of success, which is that `LogStore.withdraw` returned. A superseded attempt that curation archives needs no such record and gets none, because it has left the directory a later signoff plans over.
 """
 
 WITHDRAWALS = "withdrawals"
