@@ -1226,7 +1226,11 @@ class TestDynamicTaskLogs:
         again, why = self.rule(key, "exclude")
 
         assert code == 0, output
-        left_out = "not covered: 1 sample is in a log that never finished (rollouts)"
+        # two dynamic tasks have the name `rollouts` here, so each is named with its task id
+        left_out = (
+            "not covered: 1 sample is in a log that never finished "
+            f"(rollouts (task {self.FED.task_id[:12]}))"
+        )
         assert (left_out in output) == (earlier == "still open")
         assert [
             (entry["disposition"], entry["effect"]) for entry in rulings(workspace)
