@@ -12,7 +12,6 @@ The journal answers *was this run conducted properly*. A different reader asks a
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .._anomaly.fold import covered_refs
 from .._anomaly.model import (
     SAMPLE_SHAPED,
     Anomalies,
@@ -188,11 +187,8 @@ class _Group:
         self.absorb(self.anomaly)
 
     def absorb(self, anomaly: Anomaly) -> None:
-        """Fold a window of this decision in — the first one included, so there is one accumulation rather than two that can diverge.
-
-        The refs are the ones the decision covers (`fold.covered_refs`), which the executor and the mark counts use too: a sample that failed again after a re-run is recorded apart from the window's own refs, and a later ruling on the window covers it.
-        """
-        self.refs |= covered_refs(anomaly, self.ruling.ts)
+        """Fold a window of this decision in — the first one included, so there is one accumulation rather than two that can diverge."""
+        self.refs |= set(anomaly.refs)
         self.absorbed += anomaly.evidence.count
         self.tasks = list(dict.fromkeys([*self.tasks, *anomaly.evidence.tasks]))
         self.logs = list(dict.fromkeys([*self.logs, *anomaly.evidence.logs]))
