@@ -429,6 +429,107 @@ def test_a_restore_brings_back_every_attempt_a_dynamic_task_s_log_was_written_wi
     }
 
 
+def an_attempt_under_another_limit_and_a_fed_log_of_each(
+    logs: Path, archive: Path
+) -> dict[Path, list[Path]]:
+    other = write_log(
+        archive, ECHO, run_id="run-1", created=EARLIER, selection={"limit": 3}
+    )
+    first = write_log(
+        archive,
+        SynthTask("rollouts", args={"n": 1}, fed=True),
+        run_id="run-1",
+        created=EARLIER,
+    )
+    answering = write_log(
+        archive, ECHO, run_id="run-2", created=LATER, selection={"limit": 5}
+    )
+    second = write_log(
+        archive,
+        SynthTask("rollouts", args={"n": 2}, fed=True),
+        run_id="run-2",
+        created=LATER,
+    )
+    return {other: [answering], first: [other], second: [answering]}
+
+
+def two_tasks_of_one_eval_call_and_their_fed_log(
+    logs: Path, archive: Path
+) -> dict[Path, list[Path]]:
+    echo = write_log(
+        archive, ECHO, run_id="run-1", created=EARLIER, selection={"limit": 5}
+    )
+    other_model = write_log(
+        archive, OTHER_MODEL, run_id="run-1", created=LATER, selection={"limit": 5}
+    )
+    fed = write_log(archive, FED, run_id="run-1", created=LATER)
+    return {fed: [echo, other_model]}
+
+
+def a_fed_log_with_a_task_of_its_eval_call_already_in_logs(
+    logs: Path, archive: Path
+) -> dict[Path, list[Path]]:
+    write_log(logs, ADDITION, run_id="run-1", selection={"limit": 5})
+    write_log(archive, ECHO, run_id="run-1", selection={"limit": 5})
+    write_log(archive, FED, run_id="run-1")
+    return {}
+
+
+def attempts_under_the_run_s_settings_only(
+    logs: Path, archive: Path
+) -> dict[Path, list[Path]]:
+    write_log(archive, ECHO, created=EARLIER, selection={"limit": 5}, status="error")
+    write_log(archive, ECHO, created=LATER, selection={"limit": 5})
+    return {}
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        an_attempt_under_another_limit_and_a_fed_log_of_each,
+        two_tasks_of_one_eval_call_and_their_fed_log,
+        a_fed_log_with_a_task_of_its_eval_call_already_in_logs,
+        attempts_under_the_run_s_settings_only,
+    ],
+)
+def test_a_restore_row_says_which_logs_come_back_only_beside_another(
+    tmp_path: Path, shape: Callable[[Path, Path], dict[Path, list[Path]]]
+) -> None:
+    """A restore row says which of its logs are safe in the directory only beside another log, and beside which, so a restore can step over a log that will not move without leaving one of those alone.
+
+    An attempt made under the run's settings is never one of them: the tend elects among those attempts, whichever are there. An attempt made under another limit comes back beside one of those. A fed log comes back beside a manifest task's log of its `eval()` call, which with two tasks in one worker is either task's, on its own row or on another. A fed log that already has such a log in the directory waits for nothing.
+    """
+    logs = tmp_path / "logs"
+    archive = tmp_path / "logs-archive"
+    logs.mkdir()
+    expected = shape(logs, archive)
+
+    delta = compute_delta(
+        synth_manifest([ADDITION, ECHO, OTHER_MODEL], limit=5),
+        synth_manifest([ADDITION], limit=5),
+        logs=observe_logs(str(logs)),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+
+    listed = {
+        Path(location).name for row in delta.of(Change.RESTORE) for location in row.logs
+    }
+    needs = {
+        Path(location).name: sorted(Path(beside).name for beside in others)
+        for row in delta.of(Change.RESTORE)
+        for location, others in row.needs.items()
+    }
+    assert needs == {
+        log.name: sorted(other.name for other in others)
+        for log, others in expected.items()
+    }
+    assert {name for others in needs.values() for name in others} <= listed
+    assert not [
+        row for row in delta.changes if row.change is not Change.RESTORE and row.needs
+    ]
+
+
 def test_an_archiving_row_leaves_out_a_dynamic_log_the_same_launch_keeps(
     tmp_path: Path,
 ) -> None:

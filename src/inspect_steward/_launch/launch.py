@@ -768,28 +768,40 @@ def _restore(
 
     A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
 
-    **A row is moved in its own order and ends at the first log that will not move.** The order is the attempt the next tend elects, then the task's other attempts, then the dynamic task logs written with them (`TaskChange.logs`), so whatever part of a row has moved, by a failure or by a launch that died half-way, is a directory the next tend reads the way the delta did: the elected attempt is there before any attempt that is only kept beside it, and every dynamic task's log arrives after the attempt it belongs with. A dynamic task's log that was left behind stays in the archive, and the next launch lists it again if a log it was written with is in the directory by then.
+    **A log is moved once what it needs is in the directory, and a log that needs nothing is moved whatever happens to the others.** The delta says what each log of a restore row needs (`TaskChange.needs`): an attempt made under the settings the run asks for needs nothing, an attempt made under other settings needs one of those, and a dynamic task's log needs a manifest task's log of its `eval()` call. So the rows are gone over in rounds, each moving the logs whose need has landed, a row's logs in the row's own order, which starts with the attempt the next tend elects. Whatever part of the restore has landed, after a failure or in a launch that died half-way, is then a directory the next tend reads as a restore: every task that got a log back has an attempt it carries on from, and no dynamic task's log is there without a log it belongs with.
+
+    **A log whose need never lands is left in the archive, and the launch says so and for how long.** A later launch lists a dynamic task's log again once a manifest task's log of its call is in the directory, and lists a task's own attempts again only while the task has no log in the directory (`_launch.delta`). The tend that ends this launch starts a task that got nothing back, so a log left behind for want of a task's attempt ordinarily stays in the archive.
     """
     restored: list[str] = []
-    for row in delta.of(Change.RESTORE):
-        for index, location in enumerate(row.logs):
+    rows = delta.of(Change.RESTORE)
+    waiting = {location: row for row in rows for location in row.logs}
+    landed: set[str] = set()
+    while ready := [
+        location
+        for location, row in waiting.items()
+        if not (needs := row.needs.get(location)) or not landed.isdisjoint(needs)
+    ]:
+        for location in ready:
+            del waiting[location]
             try:
                 restored.append(restore_log(location, log_dir))
             except OSError as ex:
-                left = len(row.logs) - index - 1
-                _failed(
-                    workspace,
-                    failures,
-                    f"could not restore {location}"
-                    + (
-                        f", so {left} more of the logs of {row.key} "
-                        f"{'was' if left == 1 else 'were'} left in the archive"
-                        if left
-                        else ""
-                    ),
-                    ex,
-                )
-                break
+                _failed(workspace, failures, f"could not restore {location}", ex)
+            else:
+                landed.add(location)
+    for row in rows:
+        if left := sum(1 for held in waiting.values() if held is row):
+            one = left == 1
+            failure = (
+                f"left {left} log{'' if one else 's'} of {row.key} in the archive: "
+                f"{'it is' if one else 'each is'} restored only beside a log that "
+                f"did not come back. A later launch brings "
+                f"{'it' if one else 'them'} back only once such a log is back in "
+                f"logs/, and a launch restores a task's own logs only while the "
+                f"task has none there"
+            )
+            failures.append(failure)
+            steward_log(workspace.log, failure)
     for location in delta.rejoining:
         try:
             restored.append(restore_log(location, log_dir))
