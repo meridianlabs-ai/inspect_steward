@@ -928,7 +928,7 @@ def delta_lines(delta: Delta, *, root: Path | None = None) -> list[str]:
 def _restored_line(result: Launch) -> str:
     """What the restore moved, and what that means for the tasks it was for.
 
-    A restored task is one whose archived logs include an attempt made under the settings the run now asks for, and the next tend takes the newest such attempt as the task's current one (`_launch.delta`). That attempt is the first log of the task to be moved, so a task that got any log back got that one. The sentence that is true of every such task is that it carries on from its logs: a finished attempt stands as the result, and an unfinished one is resumed with its completed samples kept. *That work does not run again* would be untrue of the second. A launch that only moved dynamic task logs back beside logs already in the directory restored no task, and says so.
+    A restored task is one whose archived logs include an attempt made under the settings the run now asks for, and the next tend takes the newest such attempt as the task's current one (`_launch.delta`). A task that got any of its logs back got an attempt made under those settings, the elected one or, where that one would not move, another: a log made under other settings is moved only beside one (`TaskChange.needs`). The sentence that is true of every such task is that it carries on from its logs: a finished attempt stands as the result, and an unfinished one is resumed with its completed samples kept. *That work does not run again* would be untrue of the second. A launch that only moved dynamic task logs back beside logs already in the directory restored no task, and says so.
     """
     logs = _plural(len(result.restored), "log")
     if not result.delta.of(Change.RESTORE):

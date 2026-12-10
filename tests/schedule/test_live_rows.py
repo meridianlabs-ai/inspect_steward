@@ -112,6 +112,7 @@ def test_dynamic_tasks_are_not_tuned_and_do_not_cut_their_creator(
     added = [fed(n) for n in range(dynamic)]
     for task in added:
         write_running_eval(workspace.logs, task, run_id="run-1")
+    working(monkeypatch, (CREATOR,))
     reporting(
         monkeypatch,
         LiveFleet(tasks={task.identifier: row(task) for task in (CREATOR, *added)}),
@@ -136,6 +137,47 @@ def test_dynamic_tasks_are_not_tuned_and_do_not_cut_their_creator(
     ]
 
 
+@pytest.mark.parametrize("handle", [True, False], ids=["fed", "own_dataset"])
+def test_a_task_a_running_task_added_is_not_tuned_or_charged_whichever_kind_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handle: bool
+) -> None:
+    """The loop tunes the tasks a worker was given, so a task that one of them added is left out whether it is fed through a handle or has a dataset of its own.
+
+    Nothing in the log of a task added with its own dataset says it was added, and the tend archives that log as the log of a task the definition does not name. While its worker runs it, its row is named like any other. Charged, it puts two definition tasks at 14 each over a budget of 28 (42/28) and steps all three to 9, the added task included, for a task the run is not keeping.
+    """
+    kept = SynthTask("kept", samples=400)
+    added = SynthTask("addon", samples=400, fed=handle)
+    workspace, _ = prepared(tmp_path, [CREATOR, kept])
+    write_running_eval(workspace.logs, kept, run_id="run-0")
+    for task in (CREATOR, added):
+        write_running_eval(workspace.logs, task, run_id="run-1")
+    working(monkeypatch, (CREATOR,), (kept,))
+    reporting(
+        monkeypatch,
+        LiveFleet(
+            tasks={
+                task.identifier: row(task, BUDGET // 2)
+                for task in (CREATOR, kept, added)
+            }
+        ),
+    )
+    sent = retunes(monkeypatch)
+
+    result = turn(workspace)
+
+    assert sent == []
+    assert result.tuning.moves == []
+    assert result.tuning.record["levels"] == {
+        CREATOR.identifier: BUDGET // 2,
+        kept.identifier: BUDGET // 2,
+    }
+    assert (
+        "1 dynamic task running — not tuned, and not counted against the sandbox budget"
+    ) in result.tuning.lines
+    # only a fed task's log is kept with the run
+    assert len(result.archived) == (0 if handle else 1)
+
+
 def test_a_task_dropped_from_the_definition_is_still_tuned_while_its_worker_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -144,6 +186,7 @@ def test_a_task_dropped_from_the_definition_is_still_tuned_while_its_worker_runs
     workspace, _ = prepared(tmp_path, [kept])
     for task in (kept, dropped):
         write_running_eval(workspace.logs, task)
+    working(monkeypatch, (kept,), (dropped,))
     reporting(
         monkeypatch,
         LiveFleet(tasks={task.identifier: row(task) for task in (kept, dropped)}),
@@ -244,6 +287,7 @@ def test_a_dynamic_task_its_worker_has_finished_is_not_counted_as_running(
         write_log(workspace.logs, task, run_id="run-1", total=3)
     for task in feeding:
         write_running_eval(workspace.logs, task, run_id="run-1")
+    working(monkeypatch, (CREATOR,))
     reporting(
         monkeypatch,
         LiveFleet(

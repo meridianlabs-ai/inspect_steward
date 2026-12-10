@@ -35,7 +35,7 @@ import pytest
 from inspect_ai.log import list_eval_logs, read_eval_log
 from inspect_steward._evalset.observe import TaskState
 from inspect_steward._launch import Change, Launch, launch
-from inspect_steward._tend import TendResult
+from inspect_steward._tend import TendResult, status
 from inspect_steward._tend.progress import TaskProgress
 from inspect_steward._workspace import (
     Workspace,
@@ -207,6 +207,45 @@ def test_a_dynamic_task_is_kept_with_the_run_and_shown_on_its_own_row(
     (raised,) = finished.anomalies.open
     assert raised.kind == "error"
     assert raised.class_key.endswith(":dynamic")
+
+
+def test_a_task_added_with_a_dataset_of_its_own_is_left_out_of_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real run where one task adds a task that has its own dataset, which nothing in its log marks as added.
+
+    The worker reports the added task as one more row, and the row is named by the log it writes like any other. What tells it from the worker's own tasks is that the worker was never given it, and only a real worker shows that the record of what a worker was given and the rows it reports are compared on the same identifiers: the added task's setpoint is not recorded as one Steward steers, and the tuning block counts it as running untuned. One launch, one worker running both tasks of the definition.
+    """
+    fake_cron(monkeypatch)
+    create_workspace(tmp_path, git=False)
+    workspace = Workspace.at(tmp_path)
+    workspace.directives.write_text("max_workers: 1\n", encoding="utf-8")
+    definition = workspace.root / "evalset.py"
+    shutil.copy(FIXTURES / "added_evalset.py", definition)
+
+    started = launch(workspace, definition)
+    assert isinstance(started, Launch), f"refused by {started}"
+    given = {task.identifier for task in started.manifest.tasks}
+    seen: list[TendResult] = []
+
+    def added_live() -> bool:
+        # a status and not a tend: a tend archives the added task's log, and
+        # its row is named only while that log is in the directory
+        seen.append(status(workspace))
+        return any(
+            row.live and row.state is TaskState.ORPHANED
+            for row in seen[-1].progress.rows
+        )
+
+    until("the task the creator added to be live", added_live)
+    running = seen[-1]
+    (workspace.root / "release").touch()
+    settle(workspace)
+
+    levels = set(running.tuning.record["levels"])
+    assert levels and levels <= given
+    assert {move.identifier for move in running.tuning.moves} <= given
+    assert "1 dynamic task running — not tuned" in running.tuning.lines
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

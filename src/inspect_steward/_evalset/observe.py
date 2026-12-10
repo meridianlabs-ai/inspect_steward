@@ -363,7 +363,7 @@ class TaskObservation:
     def dynamic(self) -> bool:
         """Whether these are the logs of a dynamic task, whatever has happened to its creator.
 
-        True of the log itself, so it does not change when a relaunch drops the tasks it ran with and the state goes from `DYNAMIC` to `ORPHANED`, or when a log in the directory stops reading. It is the question to ask about how the task runs: a dynamic task is started by its creator and never given to a worker, and its `max_samples` is never Steward's to tune. Whether its samples are reported with the run is a second question (`run_dynamic`).
+        True of the log itself, so it does not change when a relaunch drops the tasks it ran with and the state goes from `DYNAMIC` to `ORPHANED`, or when a log in the directory stops reading. It is the question to ask about what the log is: the log of a task that its creator started and no worker was given, so one that is never scheduled and never retried. Whether its samples are reported with the run is a second question (`run_dynamic`). It is true only of a task fed through a handle, the one kind of dynamic task Inspect marks in the log, so it is not the question the tuning loop asks, which leaves out every task a worker was not given (`_tend.turn._signals`).
         """
         return self.run_match is not None
 
