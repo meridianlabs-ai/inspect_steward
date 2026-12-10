@@ -18,6 +18,7 @@ from typing import Any, Literal
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
+from inspect_steward._evalset.manifest import Manifest
 from inspect_steward._evalset.observe import (
     IncompleteReason,
     ObservedLogs,
@@ -319,11 +320,69 @@ def test_a_fed_log_is_an_orphan_only_once_every_log_reads(tmp_path: Path) -> Non
     read = observe_tasks(manifest, observe_logs(tmp_path))
 
     def states(observed: Any) -> dict[str, tuple[TaskState, RunMatch | None]]:
-        return {task.key: (task.state, task.run_match) for task in observed.tasks}
+        return {
+            task.identifier: (task.state, task.run_match) for task in observed.tasks
+        }
 
-    assert states(failed)["rollouts"] == (TaskState.DYNAMIC, RunMatch.UNDETERMINED)
-    assert states(failed)["removed"] == (TaskState.ORPHANED, None)
-    assert states(read)["rollouts"] == (TaskState.DYNAMIC, RunMatch.MATCHED)
+    assert states(failed)[FED.identifier] == (
+        TaskState.DYNAMIC,
+        RunMatch.UNDETERMINED,
+    )
+    assert states(failed)[dropped.identifier] == (TaskState.ORPHANED, None)
+    assert states(read)[FED.identifier] == (TaskState.DYNAMIC, RunMatch.MATCHED)
+
+
+def test_a_dynamic_task_is_named_by_its_task_id_whatever_the_state_of_its_log(
+    tmp_path: Path,
+) -> None:
+    """Two tasks a creator added under one name have different keys, and each keeps its key while its log is kept, is held for an unreadable file, and is on its way to the archive.
+
+    The key carries the start of the task id, which is what Inspect gives each added task afresh and what `inspect ctl` takes as `TASK`. An orphan, which is a task that was in the definition, is still named by its log's task name alone.
+    """
+    first = SynthTask("rollouts", args={"n": 1}, fed=True)
+    second = SynthTask("rollouts", args={"n": 2}, fed=True)
+    dropped = SynthTask("removed")
+    creator = write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, dropped, run_id="run-0")
+    write_log(tmp_path, first, run_id="run-1")
+    write_log(tmp_path, second, status="started", run_id="run-1")
+    whole = creator.read_bytes()
+
+    def keys(manifest: Manifest) -> dict[str, tuple[str, TaskState, RunMatch | None]]:
+        return {
+            task.identifier: (task.key, task.state, task.run_match)
+            for task in observe_tasks(manifest, observe_logs(tmp_path)).tasks
+        }
+
+    named = {
+        task.identifier: f"rollouts (task {task.task_id[:12]})"
+        for task in (first, second)
+    }
+    assert named[first.identifier] != named[second.identifier]
+
+    kept = keys(synth_manifest([TASK]))
+    creator.write_bytes(whole[:20])
+    undetermined = keys(synth_manifest([TASK]))
+    creator.write_bytes(whole)
+    leaving = keys(synth_manifest([dropped]))
+
+    for task in (first, second):
+        assert kept[task.identifier] == (
+            named[task.identifier],
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+        )
+        assert undetermined[task.identifier] == (
+            named[task.identifier],
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+        )
+        assert leaving[task.identifier] == (
+            named[task.identifier],
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+        )
+    assert kept[dropped.identifier] == ("removed", TaskState.ORPHANED, None)
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(

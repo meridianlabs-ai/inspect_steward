@@ -285,11 +285,14 @@ def test_the_report_counts_the_samples_an_exclusion_still_covers(
 ) -> None:
     """The effect was recorded as three samples when the ruling was made. Two went back, so the entry a signature refers to says one, in the one task that still holds it, on the scope line and the effect line alike."""
     workspace, _, result = partly_handed_back(tmp_path, monkeypatch, limit=limit)
+    # the two dynamic tasks have one name, so the entry names the one that
+    # finished by its task id
+    kept = SynthTask("rollouts", args={"of": "survey"}, samples=2, fed=True)
 
     (caveat,) = result.caveats
     assert (caveat.decision, caveat.scope, caveat.effect) == (
         "exclude",
-        "1 sample in `rollouts`",
+        f"1 sample in `rollouts (task {kept.task_id[:12]})`",
         "1 sample excluded from scoring",
     )
     report = workspace.anomalies.read_text()

@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
+from inspect_steward._cli.main import steward
 from inspect_steward._evalset.observe import RunMatch, TaskState
 from inspect_steward._tend import Progress, TendResult, status
-from inspect_steward._tend.progress import TaskProgress, fleet_totals
-from inspect_steward._tend.render import marks_note
+from inspect_steward._tend.progress import TaskProgress, display_keys, fleet_totals
+from inspect_steward._tend.render import collect_markdown, marks_note
 from inspect_steward._tend.table import progress_table
 from inspect_steward._workspace import RULING, Workspace, append_event, create_workspace
 
@@ -248,3 +250,134 @@ def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_
     assert fleet_totals(read.progress) == (
         "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     )
+
+
+@pytest.mark.parametrize(
+    ("added", "named"),
+    [
+        pytest.param(None, True, id="no_dynamic_task"),
+        pytest.param("mockllm/model", True, id="under_its_creator_s_model"),
+        pytest.param("mockllm/other", False, id="under_a_model_of_its_own"),
+    ],
+)
+def test_the_model_every_row_ran_under_is_named_with_a_dynamic_task_in_the_table(
+    added: str | None, named: bool, tmp_path: Path
+) -> None:
+    """A dynamic task's row has the model its log records, so a run whose every row ran under one model names it under the table, in the agent's page and in the signed report.
+
+    A dynamic task that ran under a model of its own is a row that does not share the run's, and then no page says that every task ran under one model.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    write_log(
+        workspace.logs,
+        CREATOR,
+        run_id="run-1",
+        completed=1,
+        samples=[errored("s0"), SynthSample("s1", score=1.0)],
+    )
+    if added is not None:
+        write_log(
+            workspace.logs,
+            SynthTask("rollouts", model=added, samples=3, fed=True),
+            run_id="run-1",
+        )
+
+    result = turn(workspace)
+
+    said = [
+        "mockllm/model ·" in progress_table(result.progress)[-1]
+        or progress_table(result.progress)[-1].strip() == "mockllm/model",
+        "All tasks ran against `mockllm/model`." in collect_markdown(result),
+        "Every task runs `mockllm/model`." in workspace.anomalies.read_text(),
+    ]
+    assert said == [named] * 3
+    if added is not None:
+        (dynamic,) = [row for row in result.progress.rows if not row.counted]
+        assert (dynamic.name, dynamic.model) == ("rollouts", added)
+
+
+def test_two_dynamic_tasks_with_one_name_are_told_apart_wherever_they_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A creator added two tasks called `rollouts`. Each is named with the start of its task id in the tables, in the report's scope, sample list and by-task rows, in `analysis.md`'s headings, and in the names the verbs take.
+
+    The name is the same at every tend, and a dynamic task that is the only one of its name is called by the name alone in a table.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
+    alone = turn(workspace)
+    first = finished_rollouts(workspace, run_id="run-1", created=EARLY)
+    one = turn(workspace)
+    second = SynthTask("rollouts", args={"call": "again"}, samples=3, fed=True)
+    write_log(
+        workspace.logs,
+        second,
+        run_id="run-1",
+        created=EARLY,
+        total=3,
+        completed=2,
+        samples=[
+            errored("r0"),
+            SynthSample("r1", score=1.0),
+            SynthSample("r2", score=1.0),
+        ],
+    )
+    opened = turn(workspace)
+    (timeouts,) = [anomaly.class_key for anomaly in opened.anomalies.open]
+    ruling: dict[str, Any] = {
+        "class": timeouts,
+        "disposition": "score",
+        "reason": "the provider was down",
+        "by": "kaia",
+    }
+    append_event(workspace.journal, RULING, **ruling)
+
+    result = turn(workspace)
+
+    names = {
+        task.identifier: f"rollouts (task {task.task_id[:12]})"
+        for task in (first, second)
+    }
+    a, b = names[first.identifier], names[second.identifier]
+    assert a != b
+    assert alone.progress.rows[0].key == "search[default]@mockllm/model"
+    # the only dynamic task of its name is called by the name in a table, and
+    # by its full key in a statement that names it alone
+    assert display_keys(one.progress)[first.identifier] == "rollouts"
+    assert row(one, first).key == a
+    assert {
+        identifier: key
+        for identifier, key in display_keys(result.progress).items()
+        if identifier in names
+    } == names
+    assert row(result, first).key == a
+
+    table = progress_table(result.progress)
+    assert {line.split("  ")[0] for line in table[1:3]} == {f"↳ {a}", f"↳ {b}"}
+    report = workspace.anomalies.read_text()
+    by_task = report[report.index("## By task") : report.index("## `")]
+    assert f"{a}  " in by_task and f"{b}  " in by_task
+    assert f"2 samples in `{a}`, `{b}`" in report or (
+        f"2 samples in `{b}`, `{a}`" in report
+    )
+    assert f"`{a}/r0:1`" in report and f"`{b}/r0:1`" in report
+    headings = [
+        line
+        for line in workspace.analysis.read_text().splitlines()
+        if line.startswith("## ")
+    ]
+    assert f"## {a}" in headings and f"## {b}" in headings
+    assert len(headings) == len(set(headings)) == 3
+
+    # a verb takes the name the table shows: the whole name is one task, and
+    # the name they share is refused as two
+    monkeypatch.chdir(workspace.root)
+    said = [
+        CliRunner().invoke(steward, ["rule", token, "--reason", "r", "--by", "kaia"])
+        for token in (a, "rollouts")
+    ]
+    assert f"nothing is proposed for {a}" in said[0].output
+    assert "'rollouts' names 2 tasks" in said[1].output
+    assert a in said[1].output and b in said[1].output
