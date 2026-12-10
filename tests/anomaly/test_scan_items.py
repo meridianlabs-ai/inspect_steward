@@ -3,6 +3,7 @@
 Layer 1 like the rest of the item suite, and the whole point of step 30 is that this file is short: the rows are real (scout's own recorder wrote them), the fold is the tend's real fold, the window comes out of the real journal — and *nothing* between the class key and the signoff gate was written for scanning. What is asserted here is that the general machinery holds a finding as well as it holds an error, plus the things that are genuinely new: the notification hold, the construction posture, and what the signer is told about dismissals and scores kept as recorded.
 """
 
+import importlib
 import json
 import os
 import traceback
@@ -30,6 +31,7 @@ from inspect_steward._tend import (
     TendResult,
     Verdict,
     collect_markdown,
+    status,
     turn_post,
 )
 from inspect_steward._tend.coverage import Coverage, TaskCoverage
@@ -209,6 +211,37 @@ def corrupt(workspace: Workspace) -> None:
 
 def repair(workspace: Workspace) -> None:
     parquet(workspace).unlink()
+
+
+def unreadable_summaries(monkeypatch: pytest.MonkeyPatch, *logs: Path) -> None:
+    """Make every read Steward makes of these logs' sample summaries fail, while their headers still read.
+
+    The shape of a store that times out on one object, or of a log whose summaries were damaged: the task still shows its landed samples, and which samples they are cannot be read.
+    """
+    module = importlib.import_module("inspect_steward._evalset.instances")
+    real = module.read_eval_log_sample_summaries
+    names = {log.name for log in logs}
+
+    def read(location: str) -> Any:
+        if Path(location).name in names:
+            raise TimeoutError("the object store timed out reading one file")
+        return real(location)
+
+    monkeypatch.setattr(module, "read_eval_log_sample_summaries", read)
+
+
+def uuid_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every read of a log's sample uuids that a turn or a signoff makes beyond the one that classifies a settled log."""
+    from inspect_steward._evalset.instances import sample_uuids
+
+    read: list[str] = []
+
+    def counted(location: str) -> frozenset[str] | None:
+        read.append(location)
+        return sample_uuids(location)
+
+    monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", counted)
+    return read
 
 
 def collected(workspace: Workspace) -> None:
@@ -696,24 +729,26 @@ class TestCoverage:
     def test_a_current_log_that_will_not_read_reports_unknown_not_full(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # the gap above with its one read failing. Falling back to counting rows
-        # here says 4 of 4 — a run reported as fully scanned on the strength of
-        # rows about samples it replaced, which is the reassuring answer and the
-        # wrong one. Unknown is neither, and every surface has to say so
+        # the gap above with the retry's samples unreadable. Falling back to
+        # counting rows here says 4 of 4 — a run reported as fully scanned on
+        # the strength of rows about samples it replaced, which is the
+        # reassuring answer and the wrong one. Unknown is neither, and every
+        # surface has to say so
         workspace = scanning(tmp_path, land=False)
         first = self.whole()
         old = self.landed(workspace, first, created=self.FIRST, status="error")
         rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
-        self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
+        new = self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
         self.scanned(workspace, old, first)
-
-        def unreadable(location: str) -> frozenset[str] | None:
-            return None
-
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
+        unreadable_summaries(monkeypatch, new)
 
         result = turn(workspace)
 
+        # the log is reported for itself, so the unknown is never the only
+        # sign that something would not read
+        assert [item.id for item in result.items if item.kind == UNREADABLE] == [
+            f"{UNREADABLE}:{new.name}"
+        ]
         entry = result.coverage.by_task[TASK.identifier]
         assert not entry.known
         assert not entry.complete
@@ -762,31 +797,40 @@ class TestCoverage:
         assert result.coverage.scanners == {SCANNER: scanned}
 
     @pytest.mark.parametrize(
-        ("own_rows", "departed_row", "reads"),
+        ("shape", "scanned"),
         [
             # the ordinary run: every row names the task's current log
-            pytest.param(3, False, 0, id="no_row_names_a_departed_log"),
-            # the scanner already answered for every sample under the current
-            # log, so a row under a departed log cannot add to it
-            pytest.param(4, True, 0, id="the_task_is_covered_without_it"),
-            pytest.param(3, True, 1, id="the_task_falls_short_without_it"),
+            pytest.param("own_rows", 3, id="every_row_names_the_current_log"),
+            # a retry reused two samples whose rows name the first attempt,
+            # which is still in the directory
+            pytest.param("retried", 2, id="an_earlier_attempt_holds_the_rows"),
+            # a row names a log that has left the directory, and the scanner
+            # falls short of the task without it
+            pytest.param("departed_row", 3, id="a_row_names_a_departed_log"),
         ],
     )
-    def test_a_log_s_uuids_are_read_only_where_a_row_under_another_log_could_count(
+    def test_coverage_reads_no_settled_log_of_its_own(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        own_rows: int,
-        departed_row: bool,
-        reads: int,
+        shape: str,
+        scanned: int,
     ) -> None:
-        from inspect_steward._evalset.instances import sample_uuids
-
+        # the uuids of a settled log come from the read that classified it, on
+        # this turn or on the one the cache remembers. So no shape of scan row
+        # costs a tend or a `status` a read of its own, and there is no read
+        # whose failure could change the figure
         workspace = scanning(tmp_path, land=False)
         samples = self.whole()
-        log = self.landed(workspace, samples)
-        self.scanned(workspace, log, samples[:own_rows])
-        if departed_row:
+        if shape == "retried":
+            old = self.landed(workspace, samples, created=self.FIRST, status="error")
+            rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
+            self.landed(workspace, [*samples[:2], *rerun], created=self.SECOND)
+            self.scanned(workspace, old, samples)
+        else:
+            log = self.landed(workspace, samples)
+            self.scanned(workspace, log, samples[:3])
+        if shape == "departed_row":
             gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
             record(
                 workspace,
@@ -797,19 +841,109 @@ class TestCoverage:
                 source_id="eval-gone",
             )
             sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
-        read: list[str] = []
+        read = uuid_reads(monkeypatch)
 
-        def counted(location: str) -> frozenset[str] | None:
-            read.append(location)
-            return sample_uuids(location)
+        counts = [
+            turn(workspace).coverage.by_task[TASK.identifier],
+            turn(workspace).coverage.by_task[TASK.identifier],
+            status(workspace).coverage.by_task[TASK.identifier],
+        ]
 
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", counted)
+        assert read == []
+        assert counts == [TaskCoverage(scanned=scanned, landed=4)] * 3
+
+    @pytest.mark.parametrize(
+        ("elsewhere", "expected"),
+        [
+            # every row names the log itself, so each is about a sample in it
+            # and the count of rows is exact without the uuids
+            pytest.param(
+                None, TaskCoverage(scanned=3, landed=4), id="no_row_elsewhere"
+            ),
+            # a row under a log that has left may be about the fourth sample,
+            # and only the uuids could say
+            pytest.param(
+                "departed_row",
+                TaskCoverage(scanned=0, landed=4, known=False),
+                id="a_row_names_a_departed_log",
+            ),
+        ],
+    )
+    def test_a_log_whose_samples_will_not_read_is_counted_by_the_rows_that_name_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        elsewhere: str | None,
+        expected: TaskCoverage,
+    ) -> None:
+        # the known shortfall stays on the page: three rows name this log and
+        # it landed four samples, whatever else will not read. The figure gives
+        # way to unknown only where a row under another log could change it
+        workspace = scanning(tmp_path, land=False)
+        samples = self.whole()
+        log = self.landed(workspace, samples)
+        self.scanned(workspace, log, samples[:3])
+        if elsewhere is not None:
+            gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
+            record(
+                workspace,
+                gone,
+                uuid="elsewhere",
+                value=False,
+                label=None,
+                source_id="eval-gone",
+            )
+            sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
+        unreadable_summaries(monkeypatch, log)
+
         result = turn(workspace)
 
-        assert len(read) == reads
-        assert result.coverage.by_task[TASK.identifier] == TaskCoverage(
-            scanned=own_rows, landed=4
+        assert result.coverage.by_task[TASK.identifier] == expected
+        assert [item.id for item in result.items if item.kind == UNREADABLE] == [
+            f"{UNREADABLE}:{log.name}"
+        ]
+
+    def test_scan_rows_of_an_archived_log_do_not_hide_another_task_s_gap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # an ordinary run: a task was dropped from the definition after its log
+        # was scanned, and a tend archived the log. Its rows stay in the scan
+        # directory until signoff. The task beside it has one of two samples
+        # scanned, and that shortfall is shown on every tend, with no read of
+        # the log that a store hiccup could turn into an unknown
+        second = SynthTask("second", samples=2)
+        workspace, manifest = prepared(tmp_path, [TASK, second])
+        write_manifest(
+            manifest.model_copy(update={"scan": MATERIAL, "eval_set_id": SCAN_ID}),
+            workspace.manifest,
         )
+        initialize_scan(MATERIAL, log_dir=str(workspace.logs), scan_id=SCAN_ID)
+        samples = self.whole()
+        self.scanned(workspace, self.landed(workspace, samples), samples)
+        pair = [SynthSample("o0"), SynthSample("o1")]
+        short = write_log(workspace.logs, second, samples=pair)
+        record(workspace, str(short), uuid=pair[0].uuid, value=False, label=None)
+        dropped = [SynthSample(f"d{n}") for n in range(3)]
+        orphan = write_log(
+            workspace.logs, SynthTask("dropped", samples=3), samples=dropped
+        )
+        self.scanned(workspace, orphan, dropped)
+        archived = turn(workspace).archived
+
+        def unreadable(location: str) -> frozenset[str] | None:
+            return None
+
+        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
+        result = turn(workspace)
+
+        assert [Path(location).name for location in archived] == [orphan.name]
+        assert result.coverage.by_task[second.identifier] == TaskCoverage(
+            scanned=1, landed=2
+        )
+        assert (result.coverage.scanned, result.coverage.landed) == (5, 6)
+        assert result.coverage.unverified == ()
+        note = coverage_note(result)
+        assert note is not None and "1 not yet scanned" in note
 
     def test_a_finding_on_a_reused_sample_is_still_in_the_results(
         self, tmp_path: Path

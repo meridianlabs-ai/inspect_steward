@@ -84,7 +84,7 @@ class Sight:
     """Reads the eval id of every log in the run's archive whose header reads. Called only for a sample whose log is not in `logs` while `blind` is not empty: a log that is in the archive is not one of the files that cannot be read."""
 
     uuids: Callable[[str], frozenset[str] | None] = sample_uuids
-    """Reads the sample uuids a log holds, by its location, or `None` where they would not read. Called only for a scan finding whose row names another log than its task's current one."""
+    """Reads the sample uuids a log holds, by its location, or `None` where they would not read. Asked only about the current log of a task whose scan rows may name another log: here, to place a scan finding whose row does, and by scan coverage (`_tend.turn.reused_samples`). A turn's reader answers from the uuids its classification kept and reads only a log that classification did not cover (`_evalset.instances.uuid_reader`)."""
 
     @cached_property
     def _current(self) -> dict[str, Seen]:

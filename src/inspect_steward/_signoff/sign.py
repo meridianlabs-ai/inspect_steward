@@ -15,6 +15,7 @@ from typing import cast
 
 from inspect_ai._util.file import basename
 
+from .._evalset.instances import read_classed_cache
 from .._evalset.manifest import ManifestError, read_manifest
 from .._notify import (
     NARROW,
@@ -903,14 +904,14 @@ def _finalize_scan(
 
     **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names.
 
-    **A scanner's file that will not read back is a refusal too, unless the gate has already judged that hole.** How many samples that scanner reviewed is then unknown, and the signature must not record a number for it. The turn the gate judged lists every file it could not read (`ObservedTasks.unreadable`), and the gate passed only because each was acknowledged by name; such a file is signed over, and the signature says its results could not be read (`_uncovered_exception`). A file that read for that turn and will not read now is a hole nobody has seen, so nothing is signed. The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing: curation and the finalize are idempotent, and the count does not depend on the logs curation moved, so the signoff run again either counts what this one could not or meets the file at the gate, by name.
+    **A file the count needs and cannot read is a refusal too, unless the gate has already judged that hole — one rule for every read the count makes.** The count reads each scanner's results file. It reads no log in the ordinary case, because the sample uuids of each task's current log are in the classification cache the turn just wrote; it reads a current log only where that cache has no entry for it and a scan row under another log could change the task's count. Whichever file it is, what it would have said is unknown, and the signature must not record a number in its place. The turn the gate judged lists every file it could not read (`ObservedTasks.unreadable`), and the gate passed only because each was acknowledged by name; such a file is signed over, and the signature says that a scanner's results could not be read, or that a task's coverage could not be checked (`_uncovered_exception`). A file that read for that turn and will not read now is a hole nobody has seen, so nothing is signed. The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing: curation and the finalize are idempotent, and the count does not depend on the logs curation moved, so the signoff run again either counts what this one could not or meets the file at the gate, by name, where it is refused or is found already acknowledged.
 
     Args:
-        workspace: The workspace, whose journal carries the episode's edges.
+        workspace: The workspace, whose journal carries the episode's edges and whose classification cache holds the sample uuids the turn kept.
         result: The turn the signature is being taken over.
 
     Returns:
-        The blocker where the finalize failed or its rows would not read back, and the coverage where both worked. Neither where this run does not scan.
+        The blocker where the finalize failed or a file the count needs would not read back, and the coverage where both worked. Neither where this run does not scan.
     """
     material = result.scan
     if not scanned(result) or material is None:
@@ -940,21 +941,22 @@ def _finalize_scan(
     if result.fold_failing is not None:
         _journal(workspace, SCAN_FOLD_RESTORED, target=scan_dir)
     covered, unread = scan_coverage(
-        result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
+        result.observed,
+        scan_dir,
+        tuple(sorted(merged_scanners(material))),
+        read_classed_cache(workspace.classed),
     )
     judged = {log.location for log in result.observed.unreadable}
     if revealed := [log for log in unread if log.location not in judged]:
-        one = len(revealed) == 1
         named = ", ".join(
             f"{basename(log.location)} ({log.what}: {log.reason})" for log in revealed
         )
         return Blocker(
             kind=UNFINALIZED,
             summary=(
-                f"the scan results were folded and "
-                f"{named} could not be read back, so how much of "
-                f"this run {'that scanner' if one else 'those scanners'} "
-                f"reviewed is not known and nothing has been signed"
+                f"the scan results were folded and {named} could not be read "
+                f"back, so how much of this run the scanners reviewed is not "
+                f"known and nothing has been signed"
             ),
             remedy=(
                 "run `steward signoff` again — nothing that was done has to be "
@@ -972,7 +974,7 @@ def _uncovered_exception(covered: Coverage | None) -> str | None:
 
     **Not a refusal, deliberately, and `gate` is where that argument lives** — briefly: nothing in Steward closes a coverage gap, several perfectly correct configurations produce one, and a flag every signoff has to carry is the same as no gate. So the operator signing is told the number and the number is recorded. That is the *explicit, durable* half; the decision is the signature itself.
 
-    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number. A scanner whose results would not read is said apart too and given no number: what it reviewed is unknown, and *reviewed 0* would be a statement about rows nobody read.
+    **Per scanner**, because *which* scanner fell short is what somebody would go and look at: `Coverage.scanned` counts a sample only once every scanner has answered for it, so one scanner that was filtered away from a task reads there as nothing scanned at all. A task whose coverage could not be checked is said apart, as it is under the task table (`_tend.render.coverage_note`), because its samples are in neither number. A scanner whose results would not read is said apart too and given no number: what it reviewed is unknown, and *reviewed 0* would be a statement about rows nobody read. Either of those two is in a signature only over a file the gate's turn listed as unreadable and an operator acknowledged (`_finalize_scan`).
 
     Args:
         covered: The run's coverage as counted after the terminal finalize (`_finalize_scan`), or `None` where this run does not scan.

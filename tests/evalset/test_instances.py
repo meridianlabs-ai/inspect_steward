@@ -5,6 +5,7 @@ The claims: a settled log's summaries are read once ever; a running log's classe
 Every log here is a file `tests/_logs.py` wrote; no evals run.
 """
 
+import json
 from pathlib import Path
 
 from inspect_steward._evalset.instances import (
@@ -334,6 +335,53 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
         f'"version": {CLASSED_VERSION}', '"version": 0'
     )
     path.write_text(stamped, encoding="utf-8")
+    assert read_classed_cache(path).logs == {}
+
+
+def test_a_settled_log_s_sample_uuids_are_kept_by_the_read_that_classifies_it(
+    tmp_path: Path,
+) -> None:
+    # scan coverage counts a task's samples by uuid, and gets them from here:
+    # the one summaries read a settled log ever gets, and the cache after it
+    log_dir = tmp_path / "logs"
+    samples = [SynthSample(id="s1", score=1.0), errored("s2"), SynthSample(id="s3")]
+    write_log(log_dir, TASK, completed=2, samples=samples)
+    held = frozenset(sample.uuid for sample in samples)
+    logs = observe_logs(log_dir)
+    (attempt,) = logs.attempts[TASK.identifier]
+    path = tmp_path / "classed.json"
+
+    first = ClassedCache()
+    read = classed_instances(
+        logs, errored_running=set(), cache=first, abandoned=frozenset()
+    )
+    write_classed_cache(path, first)
+    second = read_classed_cache(path)
+    remembered = classed_instances(
+        logs, errored_running=set(), cache=second, abandoned=frozenset()
+    )
+
+    assert read.uuids == {attempt.location: held}
+    assert (second.hits, remembered.uuids) == (1, read.uuids)
+    assert second.uuids(attempt) == held
+
+
+def test_a_cache_entry_without_sample_uuids_is_not_used(tmp_path: Path) -> None:
+    # an entry written before the uuids were kept: its log is read again, so
+    # nothing downstream meets a settled log whose uuids are missing
+    log_dir = tmp_path / "logs"
+    write_log(log_dir, TASK, completed=2, samples=[errored("s1")])
+    cache = ClassedCache()
+    classed_instances(
+        observe_logs(log_dir), errored_running=set(), cache=cache, abandoned=frozenset()
+    )
+    path = tmp_path / "classed.json"
+    write_classed_cache(path, cache)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    for entry in document["logs"].values():
+        del entry["uuids"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+
     assert read_classed_cache(path).logs == {}
 
 
