@@ -112,7 +112,13 @@ def collect_markdown(result: "TendResult", *, since: int = 0) -> str:
     lines += ["## the run", ""]
     lines += pipe_table(
         ("state", "tasks"),
-        [(state.value, str(summary.states.get(state.value, 0))) for state in TaskState],
+        [
+            (state.value, str(count))
+            for state in TaskState
+            # a run with no dynamic task says nothing about dynamic tasks
+            if (count := summary.states.get(state.value, 0))
+            or state is not TaskState.DYNAMIC
+        ],
     )
     counts = [
         f"{summary.tasks} tasks",

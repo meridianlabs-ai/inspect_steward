@@ -417,12 +417,13 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
     assert "| `search` " in collect
     assert "| ↳ `rollouts` " in collect and "| ↳ `strays` " in collect
     assert collect.count(totals) == 1
+    assert "| dynamic    |     2 |" in collect
 
 
-def test_a_run_with_no_dynamic_task_has_no_mark_and_no_totals_line_in_collect(
+def test_a_run_with_no_dynamic_task_says_nothing_of_dynamic_tasks_in_collect(
     tmp_path: Path,
 ) -> None:
-    """The agent's page of a run with no dynamic task reads as it always has: no row is marked, and the totals line stays on the operator's page."""
+    """The agent's page of a run with no dynamic task reads as it always has: no row is marked, the totals line stays on the operator's page, and the state table has no row for a state none of its tasks can be in."""
     create_workspace(tmp_path, git=False)
     other = SynthTask("probe", samples=2)
     workspace, _ = prepared(tmp_path, [CREATOR, other])
@@ -435,3 +436,10 @@ def test_a_run_with_no_dynamic_task_has_no_mark_and_no_totals_line_in_collect(
     collect = collect_markdown(result)
     assert "↳" not in collect
     assert "samples ·" not in collect
+    states = collect[collect.index("| state") : collect.index("2 tasks ·")]
+    assert [line.split()[1] for line in states.splitlines()[2:] if line] == [
+        "complete",
+        "incomplete",
+        "missing",
+        "orphaned",
+    ]
