@@ -1322,7 +1322,7 @@ def _turn(
         if progress.live is not None
         else None
     )
-    answered = _signals(observed, fleet)
+    answered = _signals(observed, fleet, inflight)
     plan = plan_tuning(
         answered,
         ramp=resolve_samples_ramp(manifest, settings.pool),
@@ -1335,7 +1335,7 @@ def _turn(
         now=now,
         absent=_absent(inflight, fleet, answered),
         memory=memory,
-        dynamic=_dynamic_running(observed, fleet),
+        dynamic=_dynamic_running(fleet, inflight),
     )
     if history.paused is not None:
         # a paused run makes no changes to itself, and a retune is a change --
@@ -1629,16 +1629,21 @@ def _turn(
     return result
 
 
-def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
+def _signals(
+    observed: ObservedTasks, fleet: LiveFleet, inflight: InFlight
+) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
-    Only the tasks a worker reports running (`LiveTask.running`), because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out. A task its worker has finished and still lists is not running: its limiter is still registered with nothing under it, and a setpoint nothing runs under holds no sandbox, so it leaves the sum when the task ends and not when the worker exits (scheduling.md §3.7).
+    **The tasks a running worker was given, and of those the ones it reports running.** The loop steers the setpoints Steward chose, for work Steward handed out, and the one record of what was handed out is the worker record (`InFlight.running_identifiers`): a worker's tasks are fixed when it is spawned, and are read back from the process itself where the record was lost. So that record is the test, and no property of a log or of a task's state is. It puts on the tuned side every task of the manifest that is running, and a task that a relaunch dropped from the manifest while its worker runs on: its setpoint is still one Steward chose, and its samples hold sandboxes until the worker stops.
 
-    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). The loop steers the setpoints Steward chose, for work the manifest fixed. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes. The test is whether the log is a dynamic task's (`TaskObservation.dynamic`), which is true of it in every state: a relaunch that drops the creator turns the dynamic task's state into `ORPHANED` while its worker is still running it, and it is no more Steward's to tune then than before. The state is not the test in the other direction either: a task of the manifest that a relaunch dropped is also `ORPHANED`, and it keeps its place in the sum until its worker stops.
+    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). A worker also reports a row for each task that one of its tasks added to the eval, and no worker was given one of those. That holds for a task fed through a handle and for one added with a dataset of its own, which no log marks, and it holds in every state the log is in: kept with the run, held because its creator was dropped, or about to be archived as an orphan. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes.
+
+    Only while the worker reports the task running (`LiveTask.running`), because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out. A task its worker has finished and still lists is not running: its limiter is still registered with nothing under it, and a setpoint nothing runs under holds no sandbox, so it leaves the sum when the task ends and not when the worker exits (scheduling.md §3.7).
     """
+    given = inflight.running_identifiers
     rows: list[TaskSignals] = []
     for task in observed.tasks:
-        if task.dynamic:
+        if task.identifier not in given:
             continue
         live = fleet.tasks.get(task.identifier)
         if live is None or not live.running or not live.task_id:
@@ -1659,17 +1664,16 @@ def _absent(
     return inflight.running_identifiers - read - finished
 
 
-def _dynamic_running(observed: ObservedTasks, fleet: LiveFleet) -> int:
+def _dynamic_running(fleet: LiveFleet, inflight: InFlight) -> int:
     """How many dynamic tasks a worker reports running, which the tuning block reports as left out.
 
-    Over the same tasks `_signals` leaves out for being dynamic, so the count and the omission cannot be taken over different sets: every dynamic task's log whatever its state, and only while its worker says it is running. A dynamic task its creator has finished with stays listed by its worker until the `eval()` call ends, and is not counted.
+    The rows `_signals` leaves out for not being a task any running worker was given, so the count and the omission are two sides of one test: a row is tuned or it is counted here. Only while its worker says the task is running: a dynamic task its creator has finished with stays listed by its worker until the `eval()` call ends, and is not counted. A row is named by the log it writes (`_worker.live`), so a dynamic task is counted from the tend that first observes its log, and one added with a dataset of its own is not counted on a tend that finds its log already archived.
     """
+    given = inflight.running_identifiers
     return sum(
         1
-        for task in observed.tasks
-        if task.dynamic
-        and (live := fleet.tasks.get(task.identifier)) is not None
-        and live.running
+        for task in fleet.tasks.values()
+        if task.running and task.identifier not in given
     )
 
 
