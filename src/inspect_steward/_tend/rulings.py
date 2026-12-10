@@ -1023,6 +1023,12 @@ class MarkCounts:
     written: int = 0
     """Samples the journal records as written under this ruling, in the results or in a log this turn could not place."""
 
+    unseen: dict[str, int] = field(default_factory=dict[str, int])
+    """Of the written samples, those this turn could not place, counted per reason (`placement.Placed.unknown`), each reason worded to follow the count.
+
+    The write happened and the journal says so, but the turn's totals are read from the logs, and a sample in a log the turn could not look into is in none of them. So the report entry of a decision with any of these says that the totals do not count them (`anomalies_md.written_phrase`), where it would otherwise say *written into the log* over totals that show nothing excluded.
+    """
+
     waiting: int = 0
     """Samples in the results this turn, with no write recorded: the runner has not landed yet, or its log cannot take the write yet."""
 
@@ -1196,7 +1202,7 @@ def dispositions(
 def _mark_counts(
     anomalies: Anomalies, applied: Applied, place: Placer
 ) -> tuple[tuple[MarkCounts, ...], dict[str, str], dict[str, tuple[str, str]]]:
-    """Place every sample each marking decision covers: written, waiting, hidden, or gone.
+    """Place every sample each marking decision covers: written (and, of those, unseen), waiting, hidden, or gone.
 
     Walked from the decisions and their refs, each sample placed by where its log is (`placement.placer`), so a ruled sample is counted whether or not this turn's census holds a finding for it.
 
@@ -1215,6 +1221,7 @@ def _mark_counts(
                 continue
             edited = applied.edited_uuids(key, ruled_at)
             written = waiting = gone = 0
+            unseen: dict[str, int] = {}
             hidden: dict[str, int] = {}
             for ref in sorted(refs):
                 if not (uuid := ref_uuid(ref)):
@@ -1232,6 +1239,8 @@ def _mark_counts(
                         marked[ref] = (placed.task, bucket)
                 if uuid in edited:
                     written += 1
+                    if not placed.location:
+                        unseen[placed.unknown] = unseen.get(placed.unknown, 0) + 1
                 elif placed.location:
                     waiting += 1
                     # a sample one decision placed in the results is waiting,
@@ -1245,6 +1254,7 @@ def _mark_counts(
                     class_key=key,
                     ruled_at=ruled_at,
                     written=written,
+                    unseen=unseen,
                     waiting=waiting,
                     hidden=hidden,
                     gone=gone,

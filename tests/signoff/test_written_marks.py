@@ -336,6 +336,58 @@ def test_the_window_the_samples_went_back_into_raises_an_item(
     assert item.id.rpartition(":")[2].startswith("back")
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_written_exclusion_in_a_log_that_stopped_reading_says_the_totals_miss_it(
+    damaged: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `exclude` was written into a dynamic task's finished log, and the file was then damaged and the damage acknowledged. The run signs, because a dynamic task's log is not one of its results. The write is on the record, so the report says the exclusion is written, and it says that the totals do not count the two samples, which are read from the logs and show nothing excluded."""
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
+    fed = write_log(
+        workspace.logs,
+        FED,
+        run_id="run-1",
+        created=EARLY,
+        completed=6,
+        samples=[failed(1), failed(2)]
+        + [SynthSample(n, score=1.0) for n in range(3, 9)],
+    )
+    monkeypatch.chdir(workspace.root)
+    excluded = run(
+        "rule", ERROR_CLASS, "--disposition", "exclude", "--by", "kaia", "--reason", "x"
+    )
+    assert excluded.exit_code == 0, excluded.output
+    turn(workspace)
+    apply_marks(workspace)
+    if damaged:
+        fed.write_bytes(b"not a log")
+        turn(workspace)
+        acknowledged = run(
+            "ack", f"unreadable:{fed.name}", "--by", "operator", "--reason", "known"
+        )
+        assert acknowledged.exit_code == 0, acknowledged.output
+
+    signed = sign(workspace)
+
+    assert signed.signature is not None
+    unseen = f"2 in no log that could be read, while {fed.name} cannot be read"
+    (counts,) = signed.turn.dispositions.marks
+    assert (counts.written, counts.unseen) == (2, {unseen[2:]: 2} if damaged else {})
+    assert signed.turn.dispositions.marked("excluded", [FED.identifier]) == (
+        0 if damaged else 2
+    )
+    (caveat,) = [
+        caveat for caveat in signed.turn.caveats if caveat.decision == "exclude"
+    ]
+    assert (caveat.written, caveat.unseen) == (True, unseen if damaged else "")
+    effect = "- **Effect on the data** — 2 samples excluded from scoring, written into the log"
+    assert (
+        effect + (f"; not counted in the totals: {unseen}\n" if damaged else "\n")
+        in workspace.anomalies.read_text()
+    )
+
+
 # --- a ruled sample is placed by where its log is --------------------------
 
 PROBE = SynthTask("probe", samples=4)

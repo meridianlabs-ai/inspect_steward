@@ -1052,7 +1052,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             True,
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            counted(written=1),
+            counted(written=1, unseen={UNREAD: 1}),
             id="written, and its log was not read",
         ),
         pytest.param(

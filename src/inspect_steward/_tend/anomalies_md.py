@@ -104,6 +104,12 @@ class Caveat:
     written: bool | None = None
     """For an exclusion or a zero, whether the journal records it as written for every sample it covers (`rulings.MarkCounts`); `None` for a decision that writes nothing."""
 
+    unseen: str = ""
+    """For a written exclusion or zero, the samples it was written for that this turn could not place, as counts with the reason for each (`2 in a log whose samples would not read (NAME)`); empty where every one was placed.
+
+    The turn's totals count a mark only on a sample it found in the results, so they do not count these, and the entry says so.
+    """
+
 
 def caveats(
     anomalies: Anomalies,
@@ -246,6 +252,11 @@ def _caveat(
             if group.ruling.disposition in WRITTEN
             else None
         ),
+        unseen=(
+            ", ".join(f"{count} {why}" for why, count in counts.unseen.items())
+            if counts is not None and group.ruling.disposition in WRITTEN
+            else ""
+        ),
     )
 
 
@@ -254,12 +265,17 @@ WRITTEN = (Disposition.EXCLUDE, Disposition.ZERO)
 
 
 def written_phrase(caveat: Caveat) -> str:
-    """The clause that says whether a written decision has reached the log — empty for one that writes nothing."""
+    """The clause that says whether a written decision has reached the log — empty for one that writes nothing.
+
+    A decision that is written says so, and says which of its samples the totals do not count: those in a log the turn could not look into (`Caveat.unseen`). The sentence is otherwise printed beside totals that show nothing excluded, with no word on why the two differ.
+    """
     if caveat.written is None:
         return ""
-    return (
-        ", written into the log" if caveat.written else ", not yet written into the log"
-    )
+    if not caveat.written:
+        return ", not yet written into the log"
+    if caveat.unseen:
+        return f", written into the log; not counted in the totals: {caveat.unseen}"
+    return ", written into the log"
 
 
 def _what(group: _Group, affected: int) -> str:
