@@ -171,7 +171,10 @@ def test_a_log_not_known_to_be_the_run_s_is_shown_and_summed_nowhere(
 def test_a_dropped_creator_s_held_logs_are_shown_as_leaving_and_summed_nowhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A dynamic task's log held after its creator left the definition is an orphan's: it has a row, with its worker's counts, and it is not the run's dynamic work."""
+    """A dynamic task's log held after its creator left the definition is an orphan's: it has a row, with its worker's counts, and it is not the run's dynamic work.
+
+    The totals line is the kept task's figures alone, with no dynamic clause.
+    """
     workspace, _, _, added = dropped_creator(tmp_path, monkeypatch, level=9, dynamic=2)
 
     result = turn(workspace)
@@ -181,7 +184,7 @@ def test_a_dropped_creator_s_held_logs_are_shown_as_leaving_and_summed_nowhere(
         (TaskState.ORPHANED, 3, 3)
     ] * 2
     assert result.progress.dynamic == []
-    assert fleet_totals(result.progress) is None
+    assert fleet_totals(result.progress) == "0/400 samples · 0% · 9 running"
 
 
 @pytest.mark.parametrize(

@@ -467,6 +467,22 @@ def test_the_totals_appear_only_when_there_is_more_than_one_row(
     assert "16/16 samples" in lines[-1]
 
 
+def test_the_totals_are_the_run_s_beside_the_row_of_a_dropped_task(
+    tmp_path: Path,
+) -> None:
+    # a task dropped from the definition keeps its row until its log leaves.
+    # That is a second row, so the line is printed, and it is what says the
+    # dropped task's samples are not the run's
+    dropped = SynthTask("dropped", samples=6)
+    write_log(tmp_path, TASK)
+    write_log(tmp_path, dropped)
+
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
+
+    assert [line.split()[0] for line in lines[:2]] == ["✓", "⌫"]
+    assert lines[-1].strip() == "10/10 samples · 100%"
+
+
 FED = SynthTask("rollouts", samples=3, fed=True)
 
 

@@ -182,7 +182,7 @@ def _line(cells: tuple[str, ...], widths: list[int]) -> str:
 def _footer(progress: Progress, model: str | None) -> str | None:
     """The line under the table: what every row shares, then the run's totals.
 
-    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second task of the run or for a dynamic task's row (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
+    **The two halves are gated separately**, because only one of them is a total. Summing one task's samples restates its row, so the totals wait for a second row (`fleet_totals`) — but a model elided out of the keys has to be said *somewhere*, and a single-task run that shows neither the model in its key nor a footer to name it has simply lost it.
     """
     parts: list[str] = []
     if model is not None:
@@ -191,7 +191,7 @@ def _footer(progress: Progress, model: str | None) -> str | None:
         parts.append(model)
     totals = fleet_totals(progress)
     if totals is None:
-        # one task and nothing beside it: the totals would restate its row
+        # one row: the totals would restate it
         return f"  {parts[0]}" if parts else None
     parts.append(totals)
     return "  " + " · ".join(parts)

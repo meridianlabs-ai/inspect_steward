@@ -168,7 +168,7 @@ def status_headline_text(result: "TendResult") -> str:
 def _pulse(result: "TendResult") -> str:
     """The page's opening block: the verdict headline and the fleet total — the run's pulse in two lines at most.
 
-    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent for a run of one task with no dynamic task beside it (`fleet_totals`), so such a run is just the headline.
+    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent where the task table has one row (`fleet_totals`), so such a run is just the headline.
     """
     block = [status_headline(result)]
     if (fleet := fleet_totals(result.progress)) is not None:
