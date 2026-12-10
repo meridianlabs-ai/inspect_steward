@@ -597,6 +597,33 @@ class TestUnwritableMarks:
         assert second == []
         assert replayed == after
 
+    def test_each_hand_back_into_a_window_is_counted_once(self) -> None:
+        """One ruling's samples are in two logs that stop being writable on different turns, so they are handed back on two turns, into one window. The window counts both, which is what raises its item a second time, and an event that is folded twice is counted once."""
+        later = "logs/dead-later.eval"
+        samples = [
+            self.stranded("s1"),
+            replace(inst(self.KEY, eval_id="later", sample_id="s2"), location=later),
+        ]
+        events = self.excluded(*samples)
+        census = [batch(*samples, dynamic=True)]
+        both = {
+            **self.UNWRITABLE,
+            "later": UnwritableLog(task="task-2", location=later),
+        }
+
+        first = absorb(read_anomalies(events), census, {}, unwritable=self.UNWRITABLE)
+        second = absorb(folded(events, first), census, {}, unwritable=both)
+
+        def counted(pending: list[Pending]) -> list[tuple[int, int]]:
+            return [
+                (window.evidence.count, window.hand_backs)
+                for window in folded(events, pending).open
+            ]
+
+        assert counted(first) == [(1, 1)]
+        assert counted([*first, *second]) == [(2, 2)]
+        assert counted([*first, *first, *second, *second]) == [(2, 2)]
+
     def test_a_ruling_that_writes_nothing_keeps_its_samples(self) -> None:
         """`score` marks no log, so a sample in an abandoned log stays ruled."""
         lost = [self.stranded("s1")]

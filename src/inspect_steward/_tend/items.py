@@ -1387,7 +1387,7 @@ def _anomalies(
         # written for joined a window the question covers, and the proposal's
         # item is the one that stands for that window
         backs = [back for window in windows if (back := _handed_back(window))]
-        edge = _back_edge(backs)
+        edge = _back_edge(sum(window.hand_backs for window in windows))
         items.append(
             Item(
                 id=":".join(
@@ -1520,14 +1520,14 @@ def _handed_back(anomaly: Anomaly) -> Resolution | None:
     return resolution
 
 
-def _back_edge(backs: Sequence[Resolution]) -> str:
+def _back_edge(hand_backs: int) -> str:
     """The id segment for the hand-backs an item stands for, or empty where there are none.
 
     Handed-back samples join the class's open window where it has one, whose item is already on the list, or is the proposal's. The item's sentence changes then, and this segment changes its id with it, so the appeared-diff notifies once per hand-back: a decision that was made and not carried out is news, however long the window has been open.
+
+    The segment is the number of hand-backs the item's windows have received (`Anomaly.hand_backs`), which the fold counts the same whether the hand-back's event is in the journal yet or not. So the id a `status` shows, the id the tend that hands back records, and the id every later tend records are one id, and a hand-back is announced once.
     """
-    if not backs:
-        return ""
-    return f"back{_digest8(','.join(sorted(back.ts for back in backs)))}"
+    return f"back{hand_backs}" if hand_backs else ""
 
 
 def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
@@ -1605,16 +1605,15 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
 
 
 def _anomaly_id(anomaly: Anomaly) -> str:
-    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<digest8>]` — readable, then unique, then the edges."""
+    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<n>]` — readable, then unique, then the edges."""
     name = anomaly_name(anomaly.class_key)
     generation = f"g{anomaly.generation}"
     parts = [ANOMALY, name, _digest8(anomaly.class_key), generation]
     bucket = _bucket(anomaly.evidence.count)
     if bucket:
         parts.append(bucket)
-    back = _handed_back(anomaly)
-    if back is not None:
-        parts.append(_back_edge([back]))
+    if edge := _back_edge(anomaly.hand_backs):
+        parts.append(edge)
     return ":".join(parts)
 
 

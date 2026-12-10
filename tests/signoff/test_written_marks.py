@@ -622,7 +622,10 @@ def test_an_exclude_in_the_log_of_a_task_accepted_as_it_stands_is_handed_back(
 def test_samples_handed_back_into_an_open_window_raise_its_item_again(
     proposed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The class already has an open window when the samples of an earlier `exclude` are handed back, so they join it. The item for that window was raised before; it is raised again, under a new id, saying the ruling was not carried out. Where the window is under a proposal, the proposal's item is the one."""
+    """The class already has an open window when the samples of an earlier `exclude` are handed back, so they join it. The item for that window was raised before; it is raised again, under a new id, saying the ruling was not carried out. Where the window is under a proposal, the proposal's item is the one.
+
+    It is raised again once. The id is the same in the `status` that previews the hand-back, on the tend that records it and on every tend after, so the hand-back is news on one tend only.
+    """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [PROBE, OTHER])
     write_log(
@@ -672,7 +675,9 @@ def test_samples_handed_back_into_an_open_window_raise_its_item_again(
     )
     assert accepted.exit_code == 0, accepted.output
 
+    previewed = question(status(workspace))
     result = turn(workspace)
+    following = turn(workspace)
 
     after = question(result)
     (window,) = result.anomalies.open
@@ -682,4 +687,8 @@ def test_samples_handed_back_into_an_open_window_raise_its_item_again(
     )
     assert "not carried out" not in before.summary
     assert "the ruling was not carried out for them" in after.summary
-    assert after.id != before.id and after.id.startswith(f"{before.id}:back")
+    assert after.id != before.id
+    assert (previewed.id, question(following).id) == (after.id, after.id)
+    assert question(status(workspace)).id == after.id
+    assert after.id in result.appeared and after.id not in following.appeared
+    assert after.id == f"{before.id}:back1"

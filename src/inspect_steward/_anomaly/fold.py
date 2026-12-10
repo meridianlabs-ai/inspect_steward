@@ -80,6 +80,9 @@ class _Window:
     handed_back: bool = False
     """Whether samples left this window because its ruling could not be written for them (`_handed_back`)."""
 
+    hand_backs: int = 0
+    """How many hand-backs put samples into this window (`_handed_back`)."""
+
 
 def read_anomalies(events: list[JournalEvent]) -> Anomalies:
     """Fold a journal down to what its anomalies are.
@@ -370,7 +373,7 @@ def _handed_back(
 ) -> None:
     """Move the samples a mark can never be written for out of the ruled windows and into the absorbing one.
 
-    The event names the ruling (`for`) and the refs. Every window standing under that ruling gives up the refs it holds, and they join the class's absorbing window, opened here as the next generation if there is none. Decided by what the windows hold, so a replayed event moves nothing: a deciding verb can land the same event a concurrent tend also lands.
+    The event names the ruling (`for`) and the refs. Every window standing under that ruling gives up the refs it holds, and they join the class's absorbing window, opened here as the next generation if there is none. Decided by what the windows hold, so a replayed event moves nothing and is not counted as a hand-back: a deciding verb can land the same event a concurrent tend also lands.
     """
     ruled_at = event.payload.get("for")
     listed = event.payload.get("refs")
@@ -396,6 +399,7 @@ def _handed_back(
     window = _current(windows, class_key) or _open_window(event, windows, class_key)
     window.refs |= moved
     window.count += len(moved)
+    window.hand_backs += 1
     window.resolution = Resolution(
         outcome=Outcome.UNWRITABLE,
         detail=_text(event.payload.get("detail")),
@@ -535,6 +539,7 @@ def _anomaly(window: _Window, precedent: tuple[Ruling, ...]) -> Anomaly:
         resolution=window.resolution,
         precedent=precedent,
         failed_resolutions=window.failed,
+        hand_backs=window.hand_backs,
         refs=frozenset(window.refs),
         failed_refs=dict(window.failed_refs),
     )

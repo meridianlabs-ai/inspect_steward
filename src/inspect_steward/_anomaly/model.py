@@ -275,6 +275,11 @@ class Anomaly:
     failed_resolutions: int = 0
     """Re-runs this window that failed again — what re-arms the recurrence-review item."""
 
+    hand_backs: int = 0
+    """How many times samples that an `exclude` or a `zero` could not be written for were handed back into this window (`fold.absorb`) — what raises its item anew.
+
+    A count the fold keeps, and not the instant of the hand-back's event: a `status`, and the tend that hands back, fold the event before it is in the journal, under an instant the journal will not give it, and the item's id must be the same before and after."""
+
     refs: frozenset[str] = frozenset()
     """The content-derived ref of every instance this window absorbed — the window's full membership, rebuilt from its `instance` events at fold time.
 
