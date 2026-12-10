@@ -1117,10 +1117,8 @@ def test_a_finalize_that_fails_refuses_and_signs_nothing(
     assert result.signature is None
     assert read_signoff(read_journal(workspace.journal).events) is None
     # and it is retryable rather than terminal, which is what keeps a
-    # transient store failure from being a run nobody can ever sign. Every
-    # results file reads, so nothing but the store is named as in the way
-    assert "run `steward signoff` again" in result.blockers[0].remedy
-    assert "will not read" not in result.blockers[0].summary
+    # transient store failure from being a run nobody can ever sign
+    assert "run it again" in result.blockers[0].remedy
 
 
 def test_a_finding_the_terminal_fold_uncovers_un_signs_the_signature(
@@ -1317,14 +1315,13 @@ def test_a_finalize_that_worked_stops_the_last_turn_folding_over_it(
 
 
 class TestWhatTheFinalScanStepMeets:
-    """Every statement the final scan step makes rests on something it read, and every refusal names an act that answers it.
+    """What the count after the last fold does with a scanner's results file it cannot read.
 
-    The step folds the last scan rows and then counts how much of the run each scanner reviewed. A file it cannot read is never counted as *reviewed 0*: it is either a hole the gate has already judged, which is signed over by name, or one nobody has seen, which is refused.
+    The step folds the last scan rows and then counts how much of the run each scanner reviewed. A file the count cannot read is never counted as *reviewed 0*: it is either a hole the gate has already judged, which is signed over by name, or one nobody has seen, which is refused.
     """
 
     COVERED = ()
     UNREAD_RESULTS = "scan coverage: the results of scoring_integrity could not be read"
-    NOTHING_REVIEWED = "scan coverage: of 4 transcripts, scoring_integrity reviewed 0"
 
     def covered(self, root: Path) -> Workspace:
         """A finished run of `TASK` whose four samples the scanner answered for, with the rows folded."""
@@ -1391,64 +1388,6 @@ class TestWhatTheFinalScanStepMeets:
         assert result.signature is not None
         assert self.UNREAD_RESULTS in result.signature.exceptions
         assert not any("reviewed 0" in one for one in result.signature.exceptions)
-
-    def test_results_nothing_can_open_are_named_with_the_act_that_answers_them(
-        self, tmp_path: Path
-    ) -> None:
-        # the fold merges into the file, so it fails every time, acknowledged
-        # or not. The refusal names the file rather than saying to run it again
-        from inspect_steward._scan import buffer_files, drain_buffer
-
-        from ..anomaly.test_scan_items import SCAN_ID, corrupt, parquet
-
-        workspace = self.covered(tmp_path)
-        # as a tend leaves it: the rows it folded are drained from the buffer,
-        # so the results file is the only copy of them
-        drain_buffer(buffer_files(log_dir=str(workspace.logs), scan_id=SCAN_ID))
-        corrupt(workspace)
-        turn(workspace)
-        acknowledge(workspace, "scoring_integrity.parquet")
-
-        refused = [sign(workspace), sign(workspace)]
-
-        for result in refused:
-            assert kinds(result) == [UNFINALIZED]
-            assert "scoring_integrity.parquet" in result.blockers[0].summary
-            assert "move it out of" in result.blockers[0].remedy
-            assert result.signature is None
-
-        # and the act it names works: the scanner then has no rows, which is
-        # what the signature records
-        parquet(workspace).rename(tmp_path / "set-aside.parquet")
-        signed = sign(workspace)
-
-        assert signed.signature is not None
-        assert self.NOTHING_REVIEWED in signed.signature.exceptions
-
-    def test_a_scan_directory_that_will_not_fold_at_all_says_to_run_it_again(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import importlib
-
-        module = importlib.import_module("inspect_steward._signoff.sign")
-        workspace = self.covered(tmp_path)
-        real = module.finalize_scan
-        failing = [True]
-
-        def once(**kwargs: Any) -> Any:
-            if failing:
-                failing.clear()
-                raise OSError("the store would not answer")
-            return real(**kwargs)
-
-        monkeypatch.setattr(module, "finalize_scan", once)
-        refused = sign(workspace)
-        signed = sign(workspace)
-
-        assert kinds(refused) == [UNFINALIZED]
-        assert "run `steward signoff` again" in refused.blockers[0].remedy
-        assert signed.signature is not None
-        assert signed.signature.exceptions == self.COVERED
 
 
 def test_a_run_that_scans_nothing_finalizes_nothing(tmp_path: Path) -> None:

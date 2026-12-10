@@ -16,7 +16,6 @@ from inspect_ai._util.file import basename
 
 from .._evalset.logkey import log_key
 from .._evalset.manifest import ManifestError, read_manifest
-from .._evalset.observe import UnreadableLog
 from .._notify import (
     NARROW,
     Block,
@@ -28,7 +27,7 @@ from .._notify import (
     establish_channel,
     send_post,
 )
-from .._scan import finalize_scan, merged_scanners, scan_dir_location, scan_findings
+from .._scan import finalize_scan, merged_scanners, scan_dir_location
 from .._store import Published, StoreError, open_store, store_location
 from .._tend import TendError, TendResult, tend
 from .._tend.anomalies_md import outcomes_grid
@@ -887,7 +886,7 @@ def _finalize_scan(
 
     **A finalize that succeeded closes the fold episode, and it has to.** The episode keeps a mid-run `sync(complete=False)` running every turn until one works (`_tend.turn._findings`), which is exactly right until this call lands — after it, the buffer has been cleaned and the summary rebuilt from the rows, and one more mid-run fold would overwrite that summary with `complete=false` and the counts of a buffer that is no longer there. `_rerender`'s turn is the one that would do it, so the edge is journalled here rather than after it. A finalize that *failed* deliberately leaves the episode open: nothing was cleaned, the rows are still owed, and the next turn should go on trying.
 
-    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. The refusal says which results file is in the way where one is (`_unfolded`), because running it again only helps where the failure was the store's.
+    **What the finalize could not do is a refusal and not a warning.** It was a warning on `_rerender`'s reasoning — a filesystem that will not cooperate must not unmake a decision an operator made — and that reasoning does not reach this call, which happens *before* the `SIGNOFF` event and so unmakes nothing by stopping. What it costs is not tidiness: rows that were never compacted are rows the census never read, so a signature taken over them says *nothing was flagged* about samples nothing has looked at. `FAILED` is the precedent and the remedy is its: run it again, and one that keeps failing is a defect rather than a state to sign around.
 
     **The *incompleteness* the finalize reports is deliberately not read here**, and the reason is that its two halves already have better homes than a second predicate over a summary file. A scanner that **errored** is a `scanerror:` window, refused by `OPEN_WINDOW` until it is ruled — read off the compacted rows both this verb and the tend share, so the gate and the census cannot come to disagree. A transcript nothing **reached** is a coverage shortfall (`_tend.coverage`), reported on the table and in the note under it and deliberately **not** refused: what would close it is scout's resume over the scan directory, which Steward has no verb for, so a blocker over a scanner added at a re-launch would wedge the run permanently — the same trap the acknowledgeable `scan_incomplete` item was retired for. The operator signing is told the number and decides.
 
@@ -910,26 +909,39 @@ def _finalize_scan(
     scan_dir = scan_dir_location(
         log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
     )
-    scanners = tuple(sorted(merged_scanners(material)))
     try:
         finalize_scan(
             log_dir=result.log_dir, scan_id=result.scan_id, scans=material.scans
         )
     except Exception as ex:
-        # everything under this call is the store's or upstream's, so whatever
-        # it raises is a fold that did not happen
-        return _unfolded(ex, scan_dir, scanners), None
+        return Blocker(
+            kind=UNFINALIZED,
+            summary=(
+                f"the last of the scan results could not be folded "
+                f"({type(ex).__name__}: {ex}), so what was flagged is not "
+                f"settled and nothing has been signed"
+            ),
+            remedy=(
+                "run it again — the finalize is idempotent, and one that keeps "
+                "failing is a defect to look at rather than a state to sign over"
+            ),
+        ), None
     if result.fold_failing is not None:
         _journal(workspace, SCAN_FOLD_RESTORED, target=scan_dir)
-    covered, unread = scan_coverage(result.observed, scan_dir, scanners)
+    covered, unread = scan_coverage(
+        result.observed, scan_dir, tuple(sorted(merged_scanners(material)))
+    )
     judged = {log.location for log in result.observed.unreadable}
     if revealed := [log for log in unread if log.location not in judged]:
         one = len(revealed) == 1
+        named = ", ".join(
+            f"{basename(log.location)} ({log.what}: {log.reason})" for log in revealed
+        )
         return Blocker(
             kind=UNFINALIZED,
             summary=(
                 f"the scan results were folded and "
-                f"{_named(revealed)} could not be read back, so how much of "
+                f"{named} could not be read back, so how much of "
                 f"this run {'that scanner' if one else 'those scanners'} "
                 f"reviewed is not known and nothing has been signed"
             ),
@@ -940,54 +952,6 @@ def _finalize_scan(
             ),
         ), None
     return None, covered
-
-
-def _unfolded(ex: Exception, scan_dir: str, scanners: tuple[str, ...]) -> Blocker:
-    """The refusal for a terminal fold that failed, with the remedy that fits what is in the way.
-
-    **Two causes, and running it again answers only one of them.** A store that would not answer or take the write is answered by trying again. A scanner's results file that will not read is not: the fold merges the buffer into that file, so it fails the same way every time, including for a file whose acknowledgment got it past the gate. So the scanners' files are read here, and one that will not read is named with the two acts that do answer it. Moving the file out is a real answer and an honest one: the fold then writes a new file from whatever rows are still in the buffer, and the count says how many samples that scanner answered for, which is none where the buffer had been drained.
-
-    Args:
-        ex: What the fold raised.
-        scan_dir: The run's scan directory.
-        scanners: The scanner names this run records under.
-    """
-    summary = (
-        f"the last of the scan results could not be folded "
-        f"({type(ex).__name__}: {ex}), so what was flagged is not settled and "
-        f"nothing has been signed"
-    )
-    unread = scan_findings(scan_dir, scanners=scanners, attempts={}).unreadable
-    if not unread:
-        return Blocker(
-            kind=UNFINALIZED,
-            summary=summary,
-            remedy=(
-                f"run `steward signoff` again once {scan_dir} can be read and "
-                f"written — the fold is safe to repeat. One that keeps failing "
-                f"while the store answers is a defect to report rather than a "
-                f"state to sign over"
-            ),
-        )
-    one = len(unread) == 1
-    return Blocker(
-        kind=UNFINALIZED,
-        summary=f"{summary}; {_named(unread)} will not read",
-        remedy=(
-            f"if the same file is named when `steward signoff` is run again, "
-            f"restore {'it' if one else 'them'} or move {'it' if one else 'them'} "
-            f"out of {scan_dir} — a scanner whose results file is gone is "
-            f"counted only for the scan rows not yet folded into it, which "
-            f"may be none, and the signature records how many it reviewed"
-        ),
-    )
-
-
-def _named(unread: list[UnreadableLog]) -> str:
-    """The files a read could not open, each with its reason, as one clause."""
-    return ", ".join(
-        f"{basename(log.location)} ({log.what}: {log.reason})" for log in unread
-    )
 
 
 def _uncovered_exception(covered: Coverage | None) -> str | None:

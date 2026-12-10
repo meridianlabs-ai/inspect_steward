@@ -346,7 +346,7 @@ It runs a final turn, archives superseded attempts, records who signed and over 
 
 Two things a signoff can say that need you:
 
-- **Refused as `unfinalized`.** The scan results could not be folded or could not be read back, and nothing was signed. Run the same command again; nothing has to be undone. If it is refused again and names a results file, the file itself is the problem: follow the remedy it prints.
+- **Refused as `unfinalized`.** The scan results could not be folded or could not be read back, and nothing was signed. Run the same command again; nothing has to be undone. If it is refused the same way again, raise it with the operator.
 - **A warning that logs could not be withdrawn from the log store.** A log this project published is no longer a result, and the store can still hand it to other projects. Tell the operator. Once the store is reachable at the path the warning names, run `steward signoff` again: on a run that is already signed it is refused with *nothing needs signing*, signs nothing, and withdraws what is owed, saying how many logs it withdrew.
 
 ### Context discipline
