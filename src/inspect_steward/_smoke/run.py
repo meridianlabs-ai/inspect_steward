@@ -22,7 +22,7 @@ from inspect_ai.log import EvalLog, read_eval_log
 
 from .._evalset.classify import kind_of, parse_error, task_error_class
 from .._evalset.detect import DefinitionType
-from .._evalset.instances import ClassedCache, classed_instances
+from .._evalset.instances import ClassedCache, classed_instances, sample_uuids
 from .._evalset.manifest import (
     SELECTION,
     Manifest,
@@ -62,7 +62,7 @@ from .._store import StoreError, satisfied, store_location
 from .._tend.coverage import coverage
 from .._tend.detect import scan_attempts
 from .._tend.notify import notify_failure
-from .._tend.turn import reused_samples
+from .._tend.turn import logs_beside_run, reused_samples
 from .._worker import Fleet, resolve_eval_set_id
 from .._worker.inflight import RunningWorker, resolve_inflight
 from .._worker.stop import StopRequest, stop_workers
@@ -564,6 +564,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
         directory,
         scanners=plan.scanners,
         attempts=scan_attempts(observed, logs),
+        beside=logs_beside_run(observed),
     )
     errors.extend(
         f"{one.what} {one.location}: {one.reason}" for one in found.unreadable
@@ -572,13 +573,16 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     # spawns once and respawns nothing, but `eval_set()` retries a failed task
     # inside the worker -- and for a task with two logs the recorded rows are
     # the union across both, which reads as full coverage over transcripts the
-    # current log replaced
-    reused, unverified = reused_samples(observed, found)
+    # current log replaced. Nothing has classified these logs here, so such a
+    # task pays one read of its current log's sample uuids
+    reused, unverified = reused_samples(observed, found, sample_uuids)
     reached = coverage(
         observed,
-        found.recorded,
+        found.answered,
+        unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
+        unread=found.unread,
         scanning=True,
     )
     return Folded(
@@ -770,7 +774,11 @@ def failures(logs: ObservedLogs) -> tuple[tuple[str, ...], int]:
     Returns:
         One line per class — errored samples and operator-terminated ones alike — and the number of *errored* samples, which is the count that fails the rehearsal. A sample stopped by a message or token limit ran as designed and is reported without blocking.
     """
-    classed = classed_instances(logs, errored_running=set(), cache=ClassedCache())
+    # no log is read as abandoned: a rehearsal classes the logs its workers
+    # finished, and the tasks whose workers died are reported by exit status
+    classed = classed_instances(
+        logs, errored_running=set(), cache=ClassedCache(), abandoned=frozenset()
+    )
     errored = sum(1 for one in classed.instances if kind_of(one.class_key) == "error")
     return findings(classed.instances), errored
 

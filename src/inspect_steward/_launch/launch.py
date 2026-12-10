@@ -30,6 +30,7 @@ from inspect_ai._util.file import basename, filesystem
 
 from .._evalset.archive import archive_dir, restore_log
 from .._evalset.detect import DefinitionType
+from .._evalset.logkey import TasksByLog
 from .._evalset.manifest import (
     Manifest,
     ManifestError,
@@ -763,15 +764,49 @@ def _restore(
 ) -> list[str]:
     """Move every restorable log back into the run's directory.
 
+    The logs on the restore rows, then the dynamic task logs that come back to a log already in the directory (`Delta.rejoining`). The delta decided all of them from one observation of the directory as this step leaves it, so nothing is worked out again here.
+
     A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
+
+    **A log is moved once what it needs is in the directory, and a log that needs nothing is moved whatever happens to the others.** The delta says what each log of a restore row needs (`TaskChange.needs`): an attempt made under the settings the run asks for needs nothing, an attempt made under other settings needs one of those, and a dynamic task's log needs a manifest task's log of its `eval()` call. So the rows are gone over in rounds, each moving the logs whose need has landed, a row's logs in the row's own order, which starts with the attempt the next tend elects. Whatever part of the restore has landed, after a failure or in a launch that died half-way, is then a directory the next tend reads as a restore: every task that got a log back has an attempt it carries on from, and no dynamic task's log is there without a log it belongs with.
+
+    **A log whose need never lands is left in the archive, and the launch says so and for how long.** A later launch lists a dynamic task's log again once a manifest task's log of its call is in the directory, and lists a task's own attempts again only while the task has no log in the directory (`_launch.delta`). The tend that ends this launch starts a task that got nothing back, so a log left behind for want of a task's attempt ordinarily stays in the archive.
     """
     restored: list[str] = []
-    for row in delta.of(Change.RESTORE):
-        for location in row.logs:
+    rows = delta.of(Change.RESTORE)
+    waiting = {location: row for row in rows for location in row.logs}
+    landed: set[str] = set()
+    while ready := [
+        location
+        for location, row in waiting.items()
+        if not (needs := row.needs.get(location)) or not landed.isdisjoint(needs)
+    ]:
+        for location in ready:
+            del waiting[location]
             try:
                 restored.append(restore_log(location, log_dir))
             except OSError as ex:
                 _failed(workspace, failures, f"could not restore {location}", ex)
+            else:
+                landed.add(location)
+    for row in rows:
+        if left := sum(1 for held in waiting.values() if held is row):
+            one = left == 1
+            failure = (
+                f"left {left} log{'' if one else 's'} of {row.key} in the archive: "
+                f"{'it is' if one else 'each is'} restored only beside a log that "
+                f"did not come back. A later launch brings "
+                f"{'it' if one else 'them'} back only once such a log is back in "
+                f"logs/, and a launch restores a task's own logs only while the "
+                f"task has none there"
+            )
+            failures.append(failure)
+            steward_log(workspace.log, failure)
+    for location in delta.rejoining:
+        try:
+            restored.append(restore_log(location, log_dir))
+        except OSError as ex:
+            _failed(workspace, failures, f"could not restore {location}", ex)
     return restored
 
 
@@ -960,7 +995,7 @@ def _stop(
         for worker in running
         if worker.worker in wanted
     ]
-    stopped = stop_workers(targets, locations=_locations(logs))
+    stopped = stop_workers(targets, logs=TasksByLog.observed(logs))
 
     for stop in stopped:
         if not stop.graceful:
@@ -969,18 +1004,6 @@ def _stop(
             )
             steward_log(workspace.log, failures[-1])
     return stopped
-
-
-def _locations(logs: ObservedLogs) -> dict[str, str]:
-    """Log location to task identifier, which is how a control-channel row is named.
-
-    A running task's log is created when it starts, so the observation this launch already read names every task the fleet is working on. The pre-boundary window is the exception, and a worker in it has no row to match either.
-    """
-    return {
-        attempt.location: identifier
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-    }
 
 
 def _supervise(

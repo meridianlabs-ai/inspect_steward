@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
 from inspect_steward._anomaly.model import (
     Anomalies,
     Anomaly,
@@ -25,10 +26,14 @@ from inspect_steward._tend.anomalies_md import (
     caveats,
     outcomes_block,
     outcomes_table,
+    written_phrase,
 )
 from inspect_steward._tend.history import happened
 from inspect_steward._tend.items import STALLED, SYNC_FAILED, UNREADABLE
+from inspect_steward._tend.placement import Sight
 from inspect_steward._tend.progress import Progress, TaskProgress
+from inspect_steward._tend.render import marks_note
+from inspect_steward._tend.rulings import MarkCounts
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
     Workspace,
@@ -37,11 +42,17 @@ from inspect_steward._workspace import (
 )
 from inspect_steward._workspace.journal import Ack
 
+from .._logs import SynthSample, SynthTask, write_log
 from ..marks._runner import apply_marks
 from ..schedule.test_tend import turn
-from .test_items import CLASS, erroring, ruling
+from .test_items import CLASS, errored, erroring, ruling
 
 RULED_AT = "2026-08-31T02:00:00Z"
+LIVE = {
+    "probe@openai/gpt-4o": "logs/a.eval",
+    "second@openai/gpt-4o": "logs/a.eval",
+}
+"""Each task's current log, where `instance()` puts a sample by default."""
 REASON = "the provider was down all night; these two are not coming back"
 
 
@@ -110,10 +121,19 @@ def rendered(
     acks: dict[str, Ack] | None = None,
     batches: list[InstanceBatch] | None = None,
     current: dict[str, str] | None = None,
+    sight: Sight | None = None,
 ) -> str:
     """The document over the caveats a turn would have computed."""
     return anomalies_markdown(
-        caveats(anomalies, acks or {}, batches or [], {}, current or {})
+        caveats(
+            anomalies,
+            acks or {},
+            batches or [],
+            {},
+            current or {},
+            marks=(),
+            sight=sight,
+        )
     )
 
 
@@ -150,7 +170,7 @@ def test_a_resolved_window_is_not_a_caveat() -> None:
         window(state=AnomalyState.RESOLVED, disposition=Disposition.RERUN), ruling=None
     )
 
-    assert caveats(Anomalies(settled=(resolved,)), {}) == []
+    assert caveats(Anomalies(settled=(resolved,)), {}, marks=()) == []
     assert "No caveats" in rendered(Anomalies(settled=(resolved,)))
 
 
@@ -158,13 +178,18 @@ def test_the_members_are_every_sample_and_not_the_capped_twenty() -> None:
     """The journal caps its evidence at twenty; a record somebody quotes may not.
 
     *Which samples exactly* is the question an entry exists to answer, so the
-    membership comes from the census joined against the window's refs rather
-    than from the capped list the journal carries.
+    membership is every ref the window recorded that is still in the results,
+    rather than the capped list the journal carries.
     """
     listed = [instance(f"s{n}") for n in range(25)]
     absorbed = window(count=25, refs=frozenset(one.ref for one in listed))
 
-    document = rendered(Anomalies(settled=(absorbed,)), batches=census(*listed))
+    document = rendered(
+        Anomalies(settled=(absorbed,)),
+        batches=census(*listed),
+        current=LIVE,
+        sight=Sight(),
+    )
 
     for n in range(25):
         assert f"`s{n}:1`" in document
@@ -177,14 +202,21 @@ def test_a_window_past_the_naming_bound_says_how_many_it_is_not_naming() -> None
         count=SAMPLES_NAMED + 10, refs=frozenset(one.ref for one in listed)
     )
 
-    document = rendered(Anomalies(settled=(absorbed,)), batches=census(*listed))
+    document = rendered(
+        Anomalies(settled=(absorbed,)),
+        batches=census(*listed),
+        current=LIVE,
+        sight=Sight(),
+    )
 
     assert "and 10 more" in document
 
 
-def test_a_window_whose_census_has_gone_quiet_falls_back_to_what_it_recorded() -> None:
-    # the logs were curated away, or a worker's record aged out -- the entry
-    # says what it can and is honest that the list is partial
+def test_a_caller_that_read_no_directory_falls_back_to_what_the_window_recorded() -> (
+    None
+):
+    # nothing places the samples, so the entry says what the journal's capped
+    # evidence can and is honest that the list is partial
     absorbed = window(count=9, refs=frozenset({"e1:gone:1:u-gone"}), samples=("s0:1",))
 
     document = rendered(Anomalies(settled=(absorbed,)))
@@ -220,8 +252,8 @@ def test_two_generations_under_one_ruling_are_one_entry_and_two_are_two() -> Non
         settled=(window(), replace(window(ts="2026-08-31T09:00:00Z"), generation=2))
     )
 
-    assert len(caveats(shared, {})) == 1
-    assert len(caveats(separate, {})) == 2
+    assert len(caveats(shared, {}, marks=())) == 1
+    assert len(caveats(separate, {}, marks=())) == 2
 
 
 def test_a_merged_entry_carries_every_generation_the_decision_covered() -> None:
@@ -246,6 +278,9 @@ def test_a_merged_entry_carries_every_generation_the_decision_covered() -> None:
         Anomalies(settled=(first, second)),
         {},
         census(instance("s0"), instance("s1"), elsewhere),
+        current=LIVE,
+        marks=(),
+        sight=Sight(),
     )
 
     # qualified, because the group spans tasks and `s0:1` in one of them is a
@@ -285,6 +320,9 @@ def test_one_sample_id_in_two_tasks_is_two_samples() -> None:
                 class_key=CLASS, kind="error", substrate=False, instances=(here, there)
             )
         ],
+        current=LIVE,
+        marks=(),
+        sight=Sight(),
     )
 
     assert len(caveat.members) == 2
@@ -313,6 +351,8 @@ def test_a_decision_the_relaunch_left_behind_is_no_longer_a_caveat() -> None:
         {},
         census(*superseded),
         current={"probe@openai/gpt-4o": "logs/second.eval"},
+        marks=(),
+        sight=Sight(),
     )
 
     assert listed == []
@@ -341,8 +381,13 @@ def test_an_accepted_task_failure_a_relaunch_replaced_is_not_a_caveat() -> None:
     )
     settled = Anomalies(settled=(failed,))
 
-    assert caveats(settled, {}, current={"probe@openai/gpt-4o": "logs/a.eval"})
-    assert caveats(settled, {}, current={"probe@openai/gpt-4o": "logs/b.eval"}) == []
+    assert caveats(
+        settled, {}, current={"probe@openai/gpt-4o": "logs/a.eval"}, marks=()
+    )
+    assert (
+        caveats(settled, {}, current={"probe@openai/gpt-4o": "logs/b.eval"}, marks=())
+        == []
+    )
 
 
 def test_an_acknowledgment_whose_condition_cleared_is_not_a_caveat() -> None:
@@ -356,11 +401,13 @@ def test_an_acknowledgment_whose_condition_cleared_is_not_a_caveat() -> None:
     """
     disposed = {"unreadable:x": ack(UNREADABLE)}
 
-    assert caveats(Anomalies(), disposed) != []
-    assert caveats(Anomalies(), disposed, cleared={"probe@openai/gpt-4o"}) == []
+    assert caveats(Anomalies(), disposed, marks=()) != []
+    assert (
+        caveats(Anomalies(), disposed, cleared={"probe@openai/gpt-4o"}, marks=()) == []
+    )
     # and a subject this cannot place keeps its caveat: losing a footnote
     # nobody asked to lose is the worse of the two mistakes
-    assert caveats(Anomalies(), disposed, cleared={"something else"}) != []
+    assert caveats(Anomalies(), disposed, cleared={"something else"}, marks=()) != []
 
 
 def test_the_effect_counts_this_ruling_and_not_the_whole_class() -> None:
@@ -410,6 +457,8 @@ def test_the_counts_are_what_reached_the_data_not_what_the_window_absorbed() -> 
         {},
         census(*old, *new),
         current={"probe@openai/gpt-4o": "logs/second.eval"},
+        marks=(),
+        sight=Sight(),
     )
 
     assert caveat.members == ("s0:1", "s1:1", "s2:1")
@@ -449,6 +498,8 @@ def test_an_accepted_scan_failure_says_the_scan_failed_and_not_the_sample() -> N
         [batch],
         {},
         {"probe@openai/gpt-4o": "logs/a.eval"},
+        marks=(),
+        sight=Sight(),
     )
 
     assert "the scanner threw on 2 transcripts" in caveat.what
@@ -474,7 +525,7 @@ def test_an_acknowledged_propagation_failure_does_not() -> None:
     caveat saying otherwise would be a caveat list growing by accident — which
     is a caveat list nobody trusts.
     """
-    assert caveats(Anomalies(), {"sync_failed:x": ack(SYNC_FAILED)}) == []
+    assert caveats(Anomalies(), {"sync_failed:x": ack(SYNC_FAILED)}, marks=()) == []
 
 
 def test_an_acknowledged_unreadable_log_moves_the_denominator() -> None:
@@ -491,7 +542,7 @@ def test_the_status_line_and_the_entry_describe_the_same_caveat() -> None:
     part that must not differ.
     """
     accepted = Anomalies(settled=(window(),))
-    (caveat,) = caveats(accepted, {})
+    (caveat,) = caveats(accepted, {}, marks=())
 
     line = caveat_line(caveat)
     document = rendered(accepted)
@@ -619,6 +670,47 @@ def test_a_tend_tabulates_what_did_not_take_the_normal_course(tmp_path: Path) ->
 # --- through real turns ----------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("errors", "note"),
+    [
+        pytest.param(
+            0,
+            "Scores of dynamic tasks are over 2 of 3 samples (1 excluded).",
+            id="a_mark_in_the_dynamic_task_only",
+        ),
+        pytest.param(
+            1,
+            "Scores are over 3 of 4 samples (1 excluded). "
+            "Scores of dynamic tasks are over 2 of 3 samples (1 excluded).",
+            id="a_mark_in_each",
+        ),
+    ],
+)
+def test_the_scoring_note_counts_a_dynamic_task_s_samples_apart(
+    tmp_path: Path, errors: int, note: str
+) -> None:
+    """The run's scores are over the samples of its own tasks, so a dynamic task's samples are not in that denominator and an exclusion there is not subtracted from it."""
+    workspace = erroring(tmp_path, errors=errors, samples=4)
+    write_log(
+        workspace.logs,
+        SynthTask("rollouts", samples=3, fed=True),
+        total=3,
+        completed=2,
+        samples=[
+            errored("r0"),
+            SynthSample("r1", score=1.0),
+            SynthSample("r2", score=1.0),
+        ],
+    )
+    for anomaly in turn(workspace).anomalies.open:
+        ruling(workspace, "exclude", **{"class": anomaly.class_key})
+
+    result = turn(workspace)
+
+    assert marks_note(result) == note
+    assert note in workspace.anomalies.read_text(encoding="utf-8")
+
+
 def test_a_tend_writes_the_caveats_beside_the_status(tmp_path: Path) -> None:
     workspace = erroring(tmp_path, errors=3, samples=10)
     turn(workspace)
@@ -676,6 +768,36 @@ def test_an_acknowledged_stall_survives_into_the_file(tmp_path: Path) -> None:
     document = workspace.anomalies.read_text(encoding="utf-8")
     assert "the host is gone; 8 of 10 is enough" in document
     assert "has finished nothing new in 3 attempts" in document
+
+
+@pytest.mark.parametrize(
+    ("counts", "phrase"),
+    [
+        # no record of this decision at all is no record of a write
+        (None, ", not yet written into the log"),
+        ({"written": 2}, ", written into the log"),
+        ({"written": 1, "waiting": 1}, ", not yet written into the log"),
+        (
+            {"written": 1, "hidden": {"in a log that has not finished (a)": 1}},
+            ", not yet written into the log",
+        ),
+    ],
+)
+def test_an_exclusion_reads_as_written_only_on_a_record_of_the_write(
+    counts: dict[str, Any] | None, phrase: str
+) -> None:
+    """The entry says written only where every sample still owed a mark has a recorded write."""
+    decision = Anomalies(settled=(window(disposition=Disposition.EXCLUDE),))
+
+    (entry,) = caveats(
+        decision,
+        {},
+        marks=()
+        if counts is None
+        else (MarkCounts(class_key=CLASS, ruled_at=RULED_AT, **counts),),
+    )
+
+    assert written_phrase(entry) == phrase
 
 
 def test_caveats_that_cannot_be_written_are_never_a_failed_turn(

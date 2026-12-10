@@ -118,7 +118,7 @@ class FlowTableStore:
         Exact paths as prefixes, which is what upstream's prefix matcher reduces to for a full path and avoids inventing a second removal API for one caller.
 
         Args:
-            locations: Logs that have left `logs/`.
+            locations: Logs that are no longer results, by the location they had in `logs/` when they were published.
 
         Raises:
             StoreError: The table could not be opened or written.

@@ -33,7 +33,10 @@ from pathlib import Path
 
 import pytest
 from inspect_ai.log import list_eval_logs, read_eval_log
+from inspect_steward._evalset.observe import TaskState
 from inspect_steward._launch import Change, Launch, launch
+from inspect_steward._tend import TendResult, status
+from inspect_steward._tend.progress import TaskProgress
 from inspect_steward._workspace import (
     Workspace,
     create_workspace,
@@ -41,6 +44,7 @@ from inspect_steward._workspace import (
     read_launched,
 )
 
+from .._fault import until
 from ..timer._fake import fake_cron
 from .test_tend import settle, turn
 
@@ -154,6 +158,94 @@ def test_a_run_converges_and_then_stays_converged(
     assert relaunched.turn is not None
     assert (relaunched.turn.spawned, relaunched.turn.archived) == ([], [])
     assert len(list_eval_logs(str(workspace.logs))) == 2
+
+
+def test_a_dynamic_task_is_kept_with_the_run_and_shown_on_its_own_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real run where one task adds a fed task with `enqueue_task()` and sends it samples.
+
+    A synthesized log cannot show that Inspect and Steward agree about a fed task: that Inspect writes the dataset name and `run_id` that observation matches on, and that the worker reports the fed task's log location the way observation records it. One launch, one worker.
+    """
+    fake_cron(monkeypatch)
+    create_workspace(tmp_path, git=False)
+    workspace = Workspace.at(tmp_path)
+    definition = workspace.root / "evalset.py"
+    shutil.copy(FIXTURES / "fed_evalset.py", definition)
+
+    def rows(result: TendResult) -> dict[TaskState, TaskProgress]:
+        return {row.state: row for row in result.progress.rows}
+
+    started = launch(workspace, definition)
+    assert isinstance(started, Launch), f"refused by {started}"
+    # the fixture holds the fed samples until this is seen: both tasks running
+    # in one worker, each reported on its own row
+    until(
+        "the creator and its fed task to both be live",
+        lambda: [row.live for row in rows(turn(workspace)).values()] == [True, True],
+    )
+    running = turn(workspace)
+    (workspace.root / "release").touch()
+    settle(workspace)
+    finished = turn(workspace)
+
+    # mid-run the fed task is not counted as one of the run's tasks, and its
+    # log is left where its worker is writing it
+    assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.DYNAMIC}
+    assert running.summary.tasks == 1
+    assert rows(running)[TaskState.DYNAMIC].running == 3
+    assert running.archived == []
+
+    # the log stays after the worker exits, and no worker is spawned for it
+    assert set(rows(finished)) == {TaskState.COMPLETE, TaskState.DYNAMIC}
+    assert (finished.spawned, finished.archived) == ([], [])
+    assert len(list_eval_logs(str(workspace.logs))) == 2
+    fed = rows(finished)[TaskState.DYNAMIC]
+    assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
+
+    # the errored sample is raised like any task's, in a separate `:dynamic` class
+    (raised,) = finished.anomalies.open
+    assert raised.kind == "error"
+    assert raised.class_key.endswith(":dynamic")
+
+
+def test_a_task_added_with_a_dataset_of_its_own_is_left_out_of_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real run where one task adds a task that has its own dataset, which nothing in its log marks as added.
+
+    The worker reports the added task as one more row, and the row is named by the log it writes like any other. What tells it from the worker's own tasks is that the worker was never given it, and only a real worker shows that the record of what a worker was given and the rows it reports are compared on the same identifiers: the added task's setpoint is not recorded as one Steward steers, and the tuning block counts it as running untuned. One launch, one worker running both tasks of the definition.
+    """
+    fake_cron(monkeypatch)
+    create_workspace(tmp_path, git=False)
+    workspace = Workspace.at(tmp_path)
+    workspace.directives.write_text("max_workers: 1\n", encoding="utf-8")
+    definition = workspace.root / "evalset.py"
+    shutil.copy(FIXTURES / "added_evalset.py", definition)
+
+    started = launch(workspace, definition)
+    assert isinstance(started, Launch), f"refused by {started}"
+    given = {task.identifier for task in started.manifest.tasks}
+    seen: list[TendResult] = []
+
+    def added_live() -> bool:
+        # a status and not a tend: a tend archives the added task's log, and
+        # its row is named only while that log is in the directory
+        seen.append(status(workspace))
+        return any(
+            row.live and row.state is TaskState.ORPHANED
+            for row in seen[-1].progress.rows
+        )
+
+    until("the task the creator added to be live", added_live)
+    running = seen[-1]
+    (workspace.root / "release").touch()
+    settle(workspace)
+
+    levels = set(running.tuning.record["levels"])
+    assert levels and levels <= given
+    assert {move.identifier for move in running.tuning.moves} <= given
+    assert "1 dynamic task running — not tuned" in running.tuning.lines
 
 
 def test_scanning_rides_the_workers_and_a_relaunch_attaches(

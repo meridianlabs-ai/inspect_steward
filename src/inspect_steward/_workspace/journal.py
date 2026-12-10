@@ -230,7 +230,7 @@ Read across the whole file rather than back to the last observation, because the
 OPENED = "opened"
 """Journal event: a class of failures has a window absorbing instances.
 
-Written by a tend, mechanically, when detection finds instances of a class with no absorbing window — the first ever, or the first after a ruling closed the previous one. Carries `class`, `kind` (`error` | `limit` | `task` | `score`), and `substrate` (whether the failure is the machinery under the run, which forbids a re-run proposal until an operator has looked — execution.md §9.1).
+Written by a tend, mechanically, when detection finds instances of a class with no absorbing window — the first ever, or the first after a ruling closed the previous one. Carries `class`, `kind` (`error` | `limit` | `task` | `score`), `substrate` (whether the failure is the machinery under the run, which forbids a re-run proposal until an operator has looked — execution.md §9.1), and `dynamic` (whether the class holds the samples of dynamic tasks, for which `rerun` and `zero` are refused — execution.md §5.9).
 """
 
 INSTANCE = "instance"
@@ -272,9 +272,11 @@ Carries `by` (free text, a name on a document), an optional `note`, the `digest`
 """
 
 RESOLUTION = "resolution"
-"""Journal event: what happened after a `rerun` ruling, or a task class healing.
+"""Journal event: what happened after a ruling, or a task class healing.
 
-Written by a tend, mechanically, when it observes the outcome. Carries `class`, `outcome` (`reran_passed` | `reran_failed`), and `detail`; a `reran_failed` also carries the `refs` ledger entries for the instances it consumed, so the fold absorbs them rather than re-counting them as news. **Not** written for accepted dispositions — ACCEPTED derives from the ruling itself, and an echo event is two records that can disagree (the same argument as `NOTIFIED`).
+Written by a tend, mechanically, when it observes the outcome. Carries `class`, `outcome` (`reran_passed` | `reran_failed` | `unwritable`), and `detail`; a `reran_failed` also carries the `refs` ledger entries for the instances it consumed, so the fold absorbs them rather than re-counting them as news. **Not** written for accepted dispositions — ACCEPTED derives from the ruling itself, and an echo event is two records that can disagree (the same argument as `NOTIFIED`).
+
+An `unwritable` is the one outcome of an `exclude` or a `zero`: some of the ruled samples are in a log that never finished and that nothing can be written into (execution.md §5.9). It carries `for` (the ruling's instant) and the `refs` of those samples, which leave the ruled window and open the class's next generation, plus what an `instance` carries for the window they join (`kind`, `substrate`, `dynamic`, and the capped evidence). The one outcome the history reports (`_tend.history`).
 """
 
 JournalEvent = Event

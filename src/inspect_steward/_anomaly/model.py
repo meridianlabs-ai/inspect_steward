@@ -9,7 +9,7 @@ An errored sample is not a bug to fix, it is a question with exactly four honest
 Everything is frozen and pure: state is a fold over the journal (`fold.read_anomalies`), which is what makes crash recovery the ordinary code path and `status` an honest preview.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -60,10 +60,13 @@ class Disposition(StrEnum):
 
 
 class Outcome(StrEnum):
-    """How a pending re-run turned out, as a tend observed it."""
+    """What became of a ruling, as a tend observed it."""
 
     RERAN_PASSED = "reran_passed"
     RERAN_FAILED = "reran_failed"
+
+    UNWRITABLE = "unwritable"
+    """Not a re-run's outcome: an `exclude` or a `zero` that can never be written into the log some of its samples are in. Those samples leave the ruled window and open the next generation (`fold.absorb`)."""
 
 
 SAMPLE_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO, Disposition.SCORE})
@@ -187,7 +190,7 @@ class Ruling:
 
 @dataclass(frozen=True)
 class Resolution:
-    """What a tend observed happen after a `rerun` ruling."""
+    """What a tend observed happen after a ruling: a re-run's outcome, or a mark that could not be written."""
 
     outcome: Outcome
     detail: str
@@ -244,6 +247,11 @@ class Anomaly:
     substrate: bool = False
     """Whether the failure is the machinery under the run. A substrate class gets no re-run proposal until an operator has looked (execution.md §9.1)."""
 
+    dynamic: bool = False
+    """Whether this is a class of dynamic tasks' samples, as detection recorded when the window opened.
+
+    A dynamic task is one a running task added to the eval, so it is not in the manifest. Detection keeps the samples of dynamic tasks in classes of their own (`_evalset.classify.dynamic_class`), so this is a fact about the whole class and every sample in it, and `needs_manifest_task` refuses on it."""
+
     generation: int = 1
     """Which window this is, 1-based. A ruling closes a window; recurrence opens the next generation."""
 
@@ -259,13 +267,18 @@ class Anomaly:
     """The ruling in force. Last wins; superseded ones fold into `precedent`."""
 
     resolution: Resolution | None = None
-    """The most recent observed outcome of a pending re-run."""
+    """The most recent observed outcome of a pending re-run. On a window that holds samples an earlier `exclude` or `zero` could not be written for, the `unwritable` resolution that handed them back, whose detail says why they need a decision again."""
 
     precedent: tuple[Ruling, ...] = ()
     """Every earlier ruling on this class, oldest first — prior windows and superseded decisions. Attached, never a lookup (workflow.md §12.8)."""
 
     failed_resolutions: int = 0
     """Re-runs this window that failed again — what re-arms the recurrence-review item."""
+
+    hand_backs: int = 0
+    """How many times samples that an `exclude` or a `zero` could not be written for were handed back into this window (`fold.absorb`) — what raises its item anew.
+
+    A count the fold keeps, and not the instant of the hand-back's event: a `status`, and the tend that hands back, fold the event before it is in the journal, under an instant the journal will not give it, and the item's id must be the same before and after."""
 
     refs: frozenset[str] = frozenset()
     """The content-derived ref of every instance this window absorbed — the window's full membership, rebuilt from its `instance` events at fold time.
@@ -285,6 +298,34 @@ class Anomaly:
     @property
     def open(self) -> bool:
         return self.state not in TERMINAL
+
+
+NEEDS_MANIFEST_TASK = frozenset({Disposition.RERUN, Disposition.ZERO})
+"""The dispositions Steward carries out by running a task from the manifest, which it cannot do for a dynamic task.
+
+A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it and cannot construct it to run its scorer. If either were recorded for a sample of a dynamic task, the ruling would stay unapplied: a `rerun` invalidates the sample and waits for a result that never arrives, and a `zero` fails every time it is tried.
+"""
+
+WRITTEN_MARKS = frozenset({Disposition.EXCLUDE, Disposition.ZERO})
+"""The dispositions Steward carries out by writing into the sample's log, which it cannot do for a log that never finished.
+
+Steward does not rewrite an unfinished log: the file would then claim results nobody computed. Some unfinished logs stay that way (`_tend.detect.Detection.unwritable`): a dynamic task's log that its eval left unfinished (an abandoned log), and the log of a manifest task that an operator settled as it stands. Neither mark can ever be written for a sample in one.
+"""
+
+
+def needs_manifest_task(anomaly: Anomaly, disposition: Disposition) -> bool:
+    """Whether a disposition cannot be carried out for a class because its samples are in dynamic tasks.
+
+    `steward rule`, `steward propose` and pre-authorized patterns refuse a disposition this is true for. It reads the class's own record (`Anomaly.dynamic`), so the answer is the same wherever it is asked and does not depend on which logs are in the directory now. The same failure in manifest tasks is a different class, and this is never true for it.
+
+    Args:
+        anomaly: The window a disposition would be recorded against.
+        disposition: The answer being considered.
+
+    Returns:
+        Whether Steward would have to run a manifest task to carry it out, and the class has none.
+    """
+    return anomaly.dynamic and disposition in NEEDS_MANIFEST_TASK
 
 
 @dataclass(frozen=True)
@@ -343,6 +384,8 @@ def composed_effect(
     key: str,
     decided: Disposition,
     affected: Mapping[str, frozenset[str]] | None = None,
+    *,
+    stranded: Collection[str] = (),
 ) -> str:
     """The report-facing sentence a marking disposition composes when nobody wrote one.
 
@@ -352,34 +395,44 @@ def composed_effect(
 
     **And it counts this decision's rows, not the class's**, which is the second way the two come apart. A class key outlives its generations: three samples ruled and settled under a prior one, two open under this one, and the class's own current population is five. Counting that composed *5 samples excluded from scoring* as the effect of a ruling whose entry in `anomalies.md` scopes two — one entry contradicting itself, in the document written to be quoted. So the narrowed population is intersected with what the open windows of this class actually cover.
 
+    **And not the rows the mark can never be written for** (`fold.mark_reach`). An `exclude` or a `zero` is recorded when it can be written for some of the samples it covers, and the rest are handed back for a decision of their own. They are not excluded and not zeroed, so the sentence does not count them.
+
     Args:
         anomalies: The fold, for the class's open population — the fallback where no census was read.
         key: The class being ruled.
         decided: The disposition being recorded.
         affected: Per class, the refs it left in the data (`Dispositions.affected`). `None` — a caller with no census — falls back to the window's own population, which overstates a class that has been re-run.
+        stranded: The refs of the samples the ruling covers and can never be written for (`fold.MarkReach.stranded`). Empty for a disposition that writes nothing into a log.
 
     Returns:
         The sentence, or empty where the disposition composes none.
     """
     if decided not in SAMPLE_MARKS:
         return ""
+    windows = [anomaly for anomaly in anomalies.open if anomaly.class_key == key]
     if affected is not None and key in affected:
         covered = frozenset[str]().union(
-            *(
-                anomaly.refs | frozenset(anomaly.failed_refs)
-                for anomaly in anomalies.open
-                if anomaly.class_key == key
-            )
+            *(anomaly.refs | frozenset(anomaly.failed_refs) for anomaly in windows)
         )
         # a window that recorded no refs cannot narrow anything, and the class's
         # own population is the honest answer rather than an empty intersection
-        count = len(affected[key] & covered) if covered else len(affected[key])
+        reached = affected[key] & covered if covered else affected[key]
+        count = len(reached.difference(stranded))
     else:
         count = sum(
-            anomaly.evidence.count
-            for anomaly in anomalies.open
-            if anomaly.class_key == key
+            anomaly.evidence.count - len(anomaly.refs.intersection(stranded))
+            for anomaly in windows
         )
+    return effect_sentence(decided, count)
+
+
+def effect_sentence(decided: Disposition, count: int) -> str:
+    """The sentence a sample mark composes over a number of samples: `2 samples excluded from scoring`.
+
+    Args:
+        decided: One of `SAMPLE_MARKS`.
+        count: The samples the mark covers.
+    """
     plural = "" if count == 1 else "s"
     if decided is Disposition.EXCLUDE:
         return f"{count} sample{plural} excluded from scoring"
@@ -388,12 +441,38 @@ def composed_effect(
     return f"{count} sample{plural} scored as recorded"
 
 
+def standing_effect(ruling: Ruling, count: int) -> str:
+    """A ruling's effect as it stands now, over the samples it still covers in the data.
+
+    A ruling records its effect once, when it is made, and the samples it covers can change afterwards: some are handed back because the mark could not be written for them (`fold.absorb`), some are re-run, some leave the run with their log. A count recorded then would go on being printed in `anomalies.md`, the document a signature refers to, beside a scope line that counts what is covered now.
+
+    So a sentence Steward composed is composed again over the current count. One an operator wrote (`--effect`, and every `accept`) is theirs and stays word for word: it is recognised by not being a sentence `effect_sentence` composes for this disposition.
+
+    Args:
+        ruling: The ruling in force.
+        count: The samples the decision covers in the data now.
+
+    Returns:
+        The sentence to print for the ruling, or empty where the ruling recorded none.
+    """
+    number = ruling.effect.partition(" ")[0]
+    if (
+        ruling.disposition in SAMPLE_MARKS
+        and number.isdecimal()
+        and ruling.effect == effect_sentence(ruling.disposition, int(number))
+    ):
+        return effect_sentence(ruling.disposition, count)
+    return ruling.effect
+
+
 __all__ = [
     "ABSORBING",
+    "NEEDS_MANIFEST_TASK",
     "SAMPLE_MARKED",
     "SAMPLE_MARKS",
     "SAMPLE_SHAPED",
     "TERMINAL",
+    "WRITTEN_MARKS",
     "Anomalies",
     "Anomaly",
     "AnomalyState",
@@ -405,5 +484,8 @@ __all__ = [
     "Resolution",
     "Ruling",
     "composed_effect",
+    "effect_sentence",
     "honest",
+    "needs_manifest_task",
+    "standing_effect",
 ]

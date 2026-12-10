@@ -74,7 +74,7 @@ def test_an_exclusion_lands_in_the_log_from_a_detached_runner(
 
     # the turn starts the runner and reports the samples as not yet written...
     spawned = turn(workspace)
-    assert spawned.dispositions.pending == {window.class_key: 2}
+    assert len(spawned.dispositions.owed) == 2
     assert UNWRITTEN in [blocker.kind for blocker in check(spawned, None)]
     (run,) = read_runs(workspace.marks_runs)
 
@@ -113,7 +113,7 @@ def test_an_exclusion_lands_in_the_log_from_a_detached_runner(
     assert len(list_eval_logs(str(workspace.logs))) == 1
     assert workspace.inflight.read_text(encoding="utf-8") == inflight_before
     settled = turn(workspace)
-    assert settled.dispositions.pending == {}
+    assert settled.dispositions.owed == {}
     assert UNWRITTEN not in [blocker.kind for blocker in check(settled, None)]
     assert settled.failures == []
 

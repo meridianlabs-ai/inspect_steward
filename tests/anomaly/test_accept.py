@@ -28,6 +28,7 @@ from inspect_steward._evalset.observe import (
 )
 from inspect_steward._schedule import InFlight
 from inspect_steward._tend.items import SIGNOFF_READY, Verdict
+from inspect_steward._tend.placement import Sight
 from inspect_steward._tend.rulings import ACCEPTANCE_KEY, accepted_tasks, apply_rulings
 from inspect_steward._worker import LiveFleet
 from inspect_steward._workspace import (
@@ -132,6 +133,7 @@ def accept(
         observed,
         spawned or set(),
         acted,
+        sight=Sight(),
     )
     return acted
 

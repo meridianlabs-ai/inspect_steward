@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 from inspect_ai._util.file import FileSystem
-from inspect_steward._signoff.sign import WITHDRAWALS
+from inspect_steward._evalset.manifest import read_manifest, write_manifest
+from inspect_steward._signoff.sign import WITHDRAWALS, WITHDRAWN
 from inspect_steward._store import DirectoryStore, StoreError, directory
 from inspect_steward._tend.items import SIGNOFF_READY, Item
 from inspect_steward._workspace import Workspace, create_workspace, read_journal
@@ -20,7 +21,7 @@ from inspect_steward._workspace import Workspace, create_workspace, read_journal
 from .._logs import SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
-from ..schedule.test_tend import turn
+from ..schedule.test_tend import prepared, turn
 from .test_signoff import TASK, done, logs, ruling, sign
 
 OTHER = SynthTask("second", samples=2)
@@ -52,6 +53,20 @@ def withdrawals(workspace: Workspace) -> list[dict[str, Any]]:
         for event in read_journal(workspace.journal).events
         if event.type == "action" and event.payload.get("action") == WITHDRAWALS
     ]
+
+
+def withdrawn(workspace: Workspace) -> list[list[str]]:
+    """The file names each `withdrawn` event in the journal names, oldest first."""
+    return [
+        [Path(one).name for one in event.payload["logs"]]
+        for event in read_journal(workspace.journal).events
+        if event.type == "action" and event.payload.get("action") == WITHDRAWN
+    ]
+
+
+def served(store: Path) -> list[str]:
+    """The file names of the logs a directory store hands out."""
+    return sorted(one.name for one in store.iterdir() if one.is_file())
 
 
 def superseded(workspace: Workspace) -> Path:
@@ -204,6 +219,31 @@ class TestOnlyWhatTheSignatureCovers:
         assert result.published.count == 1
         assert [one.name for one in store.iterdir() if one.is_file()] == [
             Path(logs(workspace)[0]).name
+        ]
+
+    def test_a_dynamic_task_s_log_is_signed_over_and_not_published(
+        self, tmp_path: Path
+    ) -> None:
+        # a fed log records how its creator's result was produced, so it stays
+        # in the log directory and the signature covers it. It is not
+        # published: the store holds results looked up by task identifier, and
+        # a fed task's identifier is unique to the eval that ran it
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [TASK])
+        result_log = write_log(workspace.logs, TASK, run_id="r1")
+        fed = write_log(
+            workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="r1"
+        )
+        store = tmp_path / "store"
+        configured(workspace, store)
+
+        result = sign(workspace, publish=True)
+
+        assert result.signature is not None
+        assert result.curated is not None and not result.curated.moved
+        assert fed.exists()
+        assert [one.name for one in store.iterdir() if one.is_file()] == [
+            result_log.name
         ]
 
     def test_a_failed_withdrawal_does_not_erase_a_publication_that_worked(
@@ -450,6 +490,225 @@ class TestAWithdrawalThatDidNotHappen:
 
         assert (elsewhere / name).exists()
         assert not (elsewhere / "withdrawn").exists()
+
+
+def reshape(workspace: Workspace, limit: int) -> None:
+    """Commit a different sample slice, as a relaunch with another `--limit` does."""
+    manifest = read_manifest(workspace.manifest)
+    write_manifest(
+        manifest.model_copy(update={"options": {**manifest.options, "limit": limit}}),
+        workspace.manifest,
+    )
+
+
+def sliced(tmp_path: Path) -> tuple[Workspace, Path, Path, Path]:
+    """A published log `a` over one sample slice and an unpublished log `b` over another, both kept in `logs/`.
+
+    Each was written by its own `eval()` call, which also wrote a dynamic task's log, so each has a dynamic task's log with its `run_id` and signoff archives neither. Whichever slice the manifest asks for decides which of the two is the task's result.
+
+    Returns:
+        The workspace with the manifest asking for `b`'s slice, the store, `a` and `b`.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [TASK], limit=2)
+    rollouts = SynthTask("rollouts", samples=2, fed=True)
+    a = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-01-01T00:00:00+00:00",
+        run_id="run-1",
+        selection={"limit": 2},
+    )
+    write_log(
+        workspace.logs, rollouts, created="2026-01-01T00:00:00+00:00", run_id="run-1"
+    )
+    store = tmp_path / "store"
+    configured(workspace, store)
+    sign(workspace, publish=True)
+    reshape(workspace, 3)
+    b = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-02-01T00:00:00+00:00",
+        run_id="run-2",
+        selection={"limit": 3},
+    )
+    write_log(
+        workspace.logs, rollouts, created="2026-02-01T00:00:00+00:00", run_id="run-2"
+    )
+    return workspace, store, a, b
+
+
+class TestASupersededAttemptThatStaysInTheDirectory:
+    """Signoff keeps a superseded attempt in `logs/` when a dynamic task's log was written with it, and still withdraws it.
+
+    Curation never moves such an attempt, so it is not among the logs the withdrawal above works from. It is as replaced as an attempt that was archived, and a store that went on handing it out would be serving a result this project has replaced.
+    """
+
+    def kept(
+        self, tmp_path: Path, *, reused: bool = False
+    ) -> tuple[Workspace, Path, Path, Path]:
+        """A published log that a retry then superseded, with a dynamic task's log that has its `run_id`.
+
+        Args:
+            tmp_path: Where the workspace and the store go.
+            reused: Whether the store already holds the log when this project publishes, as it does for a log the run reused from that store.
+
+        Returns:
+            The workspace before the signoff that follows the retry, the store, the superseded log and the dynamic task's log.
+        """
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [TASK])
+        old = write_log(
+            workspace.logs, TASK, created="2026-01-01T00:00:00+00:00", run_id="run-1"
+        )
+        dynamic = write_log(
+            workspace.logs,
+            SynthTask("rollouts", samples=2, fed=True),
+            created="2026-01-01T00:00:00+00:00",
+            run_id="run-1",
+        )
+        store = tmp_path / "store"
+        configured(workspace, store)
+        if reused:
+            store.mkdir()
+            shutil.copy(old, store / old.name)
+        sign(workspace, publish=True)
+        write_log(
+            workspace.logs, TASK, created="2026-02-01T00:00:00+00:00", run_id="run-2"
+        )
+        return workspace, store, old, dynamic
+
+    def test_it_is_withdrawn_from_the_store(self, tmp_path: Path) -> None:
+        workspace, store, old, _ = self.kept(tmp_path)
+
+        result = sign(workspace, again=True)
+
+        assert result.signature is not None
+        assert result.curated is not None and not result.curated.moved
+        assert old.exists()
+        assert served(store) == []
+        assert (store / "withdrawn" / old.name).exists()
+        assert DirectoryStore(str(store)).search({TASK.identifier}) == {}
+        assert withdrawn(workspace) == [[old.name]]
+
+    def test_and_it_is_withdrawn_once(self, tmp_path: Path) -> None:
+        # the log is a kept superseded attempt at every later signoff too. A
+        # directory store matches on the filename, so withdrawing it again
+        # would take out a copy another project has since put there
+        workspace, store, old, _ = self.kept(tmp_path)
+        sign(workspace, again=True)
+        shutil.copy(old, store / old.name)
+
+        sign(workspace, again=True)
+
+        assert served(store) == [old.name]
+        assert withdrawn(workspace) == [[old.name]]
+
+    def test_and_not_again_when_a_later_signoff_archives_it(
+        self, tmp_path: Path
+    ) -> None:
+        # the dynamic task's log is gone, so curation moves the attempt it
+        # had kept, and the attempt is not owed a second withdrawal for it
+        workspace, store, old, dynamic = self.kept(tmp_path)
+        sign(workspace, again=True)
+        shutil.copy(old, store / old.name)
+        dynamic.unlink()
+
+        result = sign(workspace, again=True)
+
+        assert result.curated is not None and len(result.curated.moved) == 1
+        assert not old.exists()
+        assert served(store) == [old.name]
+
+    def test_an_attempt_this_project_only_reused_stays_in_the_store(
+        self, tmp_path: Path
+    ) -> None:
+        # the store already held the log under its own name when this project
+        # published, so the copy there is its producer's and is not withdrawn
+        workspace, store, old, _ = self.kept(tmp_path, reused=True)
+
+        sign(workspace, again=True)
+
+        assert served(store) == [old.name]
+        assert withdrawn(workspace) == []
+
+    def test_a_withdrawal_the_store_refuses_is_tried_again_by_the_next_signoff(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the log is still in `logs/`, still superseded and still recorded as
+        # published, which is all the next signoff needs to find it owed
+        workspace, store, old, _ = self.kept(tmp_path)
+        relent = refuse_withdrawal(monkeypatch)
+
+        refused = sign(workspace, again=True)
+        between = served(store)
+        relent()
+        sign(workspace, again=True)
+
+        assert refused.signature is not None
+        [warning] = [one for one in refused.warnings if "withdrawn" in one]
+        assert "1 superseded log(s) kept in the log directory" in warning
+        assert "the rows would not come out" in warning
+        assert "--again" in warning
+        assert between == [old.name]
+        assert withdrawals(workspace) == []
+        assert served(store) == []
+        assert withdrawn(workspace) == [[old.name]]
+
+    def test_a_refused_withdrawal_is_dropped_once_the_attempt_is_the_result_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the store refused the withdrawal while `b` was the result. The slice
+        # then went back, so `a` is what the signature covers: publishing it and
+        # then acting on the old refusal would leave the store with nothing
+        workspace, store, a, _ = sliced(tmp_path)
+        relent = refuse_withdrawal(monkeypatch)
+        refused = sign(workspace)
+        relent()
+        reshape(workspace, 2)
+
+        result = sign(workspace, publish=True)
+
+        assert any("could not be withdrawn" in one for one in refused.warnings)
+        assert result.published is not None and result.published.count == 1
+        assert served(store) == [a.name]
+        assert withdrawn(workspace) == []
+        assert set(DirectoryStore(str(store)).search({TASK.identifier})) == {
+            TASK.identifier
+        }
+
+    def test_an_attempt_withdrawn_and_then_the_result_again_is_published_again(
+        self, tmp_path: Path
+    ) -> None:
+        # publish, withdraw, publish again: each signoff leaves the store
+        # holding the log that is the result then, and no other
+        workspace, store, a, b = sliced(tmp_path)
+
+        sign(workspace, publish=True)
+        second = served(store)
+        reshape(workspace, 2)
+        sign(workspace, publish=True)
+        third = served(store)
+        sign(workspace, publish=True, again=True)
+
+        assert second == [b.name]
+        assert third == [a.name]
+        assert served(store) == [a.name]
+        assert withdrawn(workspace) == [[a.name], [b.name]]
+
+    def test_a_run_with_no_dynamic_task_journals_no_such_withdrawal(
+        self, tmp_path: Path
+    ) -> None:
+        # curation archives the superseded attempt, and withdrawing an
+        # archived attempt writes nothing to the journal
+        workspace, store, old = published_then_superseded(tmp_path)
+
+        sign(workspace, again=True)
+
+        assert (store / "withdrawn" / old.name).exists()
+        assert withdrawn(workspace) == []
+        assert withdrawals(workspace) == []
 
 
 class TestNothingLeavesAnUnfinishedRun:

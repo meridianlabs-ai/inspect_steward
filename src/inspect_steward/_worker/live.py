@@ -23,6 +23,8 @@ from typing import cast
 
 import httpx
 
+from .._evalset.logkey import TasksByLog
+
 TIMEOUT = 2.0
 """Seconds to wait for one worker's reads.
 
@@ -92,6 +94,10 @@ class LiveParked:
     @property
     def total(self) -> int:
         return self.approvals + self.questions
+
+
+COMPLETED = "completed"
+"""The `status` of a task row whose task has finished. Inspect stamps it when the task's last sample ends, and for a task fed through a handle when the task itself ends, and goes on listing the row until the `eval()` call ends (`inspect_ai._control.state.current_eval_summaries`)."""
 
 
 DEFAULT_STUCK_AFTER = 5 * 60 * 60
@@ -225,8 +231,41 @@ class LiveTask:
     With `refusals`, the pair that says whether a run is *slow* or *in trouble*, and both are **live-only**: inspect tallies them per task on the control channel and records neither in an eval log, so nothing can report them for a task that has finished. Any total built from these describes what is running at this instant and falls as tasks complete — which has to be said wherever it is rendered, because a falling number otherwise reads as a problem fixing itself (agent.md §4.2).
     """
 
+    finished: bool = False
+    """Whether the worker reports this task as finished (its row's `status` is `completed`).
+
+    Inspect lists a task from the moment it is queued until the whole `eval()` call ends, so a task that finished while others of its worker run keeps its row: a packed worker's finished task, and every dynamic task a creator has finished with. The row's counts are the task's final ones and are still read. Its limiter is still registered too, with nothing running under it, which is why everything that describes what is running now asks `running` and not whether a row exists.
+    """
+
     unavailable: str | None = None
-    """Why this worker could not be read — `busy`, `gone`, or a reason. `None` when the reading worked."""
+    """Why there is no reading for this task, or `None` when the reading worked.
+
+    `busy` and `gone` are about the worker. `finished` is a worker that listed no task at all, or listed no row for this task while every row it did list was named. `unmatched` is a task with no row of its own in a worker that reported a row nothing could name (`UnplacedRow`), so whether the task is that row is not known. Anything else is the error that stopped the read. A task the worker lists as finished has a reading, and says so in `finished`.
+    """
+
+    @property
+    def running(self) -> bool:
+        """Whether the worker answered for this task and has not finished it.
+
+        The one test for *running now*: the tuning loop's inputs, the count of dynamic tasks left out of it, and the live block's tallies are all over the tasks this is true for.
+        """
+        return self.unavailable is None and not self.finished
+
+
+@dataclass(frozen=True)
+class UnplacedRow:
+    """A row a worker reported that no observed log names, so no task could be put to it.
+
+    The ordinary cause is timing: a task is listed before it opens a log, and a log opened after this turn listed the directory is not in the observation yet. A row that stays unplaced across turns while naming a log is the other cause, and the one worth a reader's attention: the worker is writing a log the observation does not hold.
+    """
+
+    pid: int
+
+    task: str
+    """The task's name as the worker reports it."""
+
+    log_location: str
+    """The log the row says it is writing, as the worker spells it, or empty where it has not opened one."""
 
 
 @dataclass(frozen=True)
@@ -234,6 +273,9 @@ class LiveFleet:
     """Every worker that answered, keyed by the identifier it is running."""
 
     tasks: dict[str, LiveTask] = field(default_factory=dict[str, LiveTask])
+
+    unplaced: tuple[UnplacedRow, ...] = ()
+    """The rows no task could be put to, which contribute nothing to `tasks`."""
 
     @property
     def unavailable(self) -> list[LiveTask]:
@@ -250,16 +292,16 @@ class LiveTarget:
 
     @property
     def only(self) -> str | None:
-        """The one task this worker is running, or `None` where it is running several.
+        """The one task this worker was given, or `None` where it was given several.
 
-        What lets a worker at the default width skip correlation entirely: with one task there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
+        What lets a worker at the default width skip correlation for its own task: with one there is nothing to tell apart, so a row is that task whatever it says its log is — which matters in the window where a task has begun but its log has not appeared in anyone's observation yet.
         """
         return self.identifiers[0] if len(self.identifiers) == 1 else None
 
 
 def read_fleet(
     targets: list[LiveTarget],
-    locations: Mapping[str, str],
+    logs: TasksByLog,
     *,
     known: Mapping[str, Interim] | None = None,
     timeout: float = TIMEOUT,
@@ -269,7 +311,7 @@ def read_fleet(
 
     Args:
         targets: Running workers with a discovered socket. An empty list is an empty fleet and costs nothing — which is the common shape late in a campaign, when everything has finished and there is nothing live to ask.
-        locations: Log location to task identifier, for naming the rows a packed worker reports. Required rather than defaulted, and positional rather than keyword, because a caller that omits it is only ever wrong: at the default width it is unread, and at any other width its absence silently costs every row its identity and reports a running task as finished. An empty mapping says *nothing to correlate* out loud.
+        logs: The task writing each observed log, for naming the rows a worker reports. Required rather than defaulted, and positional rather than keyword, because a caller that omits it is only ever wrong: a worker given one task does not need it for that task, and any other row has no identity without it. An empty one says *nothing to correlate* out loud.
         known: The last turn's interim harvest by eval id, reused wherever the scored count has not moved.
         timeout: Seconds to wait per worker.
         stuck_after: Seconds a running sample may go without activity before it reads as stuck.
@@ -281,14 +323,14 @@ def read_fleet(
         return LiveFleet()
     return asyncio.run(
         read_fleet_async(
-            targets, locations, known=known, timeout=timeout, stuck_after=stuck_after
+            targets, logs, known=known, timeout=timeout, stuck_after=stuck_after
         )
     )
 
 
 async def read_fleet_async(
     targets: list[LiveTarget],
-    locations: Mapping[str, str],
+    logs: TasksByLog,
     *,
     known: Mapping[str, Interim] | None = None,
     timeout: float = TIMEOUT,
@@ -298,7 +340,7 @@ async def read_fleet_async(
 
     Args:
         targets: Running workers with a discovered socket.
-        locations: Log location to task identifier, for naming the rows a packed worker reports.
+        logs: The task writing each observed log, for naming the rows a worker reports.
         known: The last turn's interim harvest by eval id.
         timeout: Seconds to wait per worker.
         stuck_after: Seconds a running sample may go without activity before it reads as stuck.
@@ -313,31 +355,34 @@ async def read_fleet_async(
     now = time.time()
     read = await asyncio.gather(
         *(
-            _read(target, timeout, locations, stuck_after, now, known or {})
+            _read(target, timeout, logs, stuck_after, now, known or {})
             for target in targets
         ),
     )
-    return LiveFleet(tasks={task.identifier: task for tasks in read for task in tasks})
+    return LiveFleet(
+        tasks={task.identifier: task for tasks, _ in read for task in tasks},
+        unplaced=tuple(row for _, rows in read for row in rows),
+    )
 
 
 async def _read(
     target: LiveTarget,
     timeout: float,
-    locations: Mapping[str, str],
+    logs: TasksByLog,
     stuck_after: float = DEFAULT_STUCK_AFTER,
     now: float = 0.0,
     known: Mapping[str, Interim] | None = None,
-) -> list[LiveTask]:
-    """One worker's reads, or why they did not happen.
+) -> tuple[list[LiveTask], list[UnplacedRow]]:
+    """One worker's reads, or why they did not happen, and the rows it reported that no task could be put to.
 
-    One entry per task the worker is running, because a packed process reports a row for each. A task the worker has already finished while its siblings run has no row and reads `finished` — which is true of it, and is exactly what the same word meant when a worker only ever held one.
+    One entry per task the worker lists, because a packed process reports a row for each. Inspect keeps a task's row until the `eval()` call ends, so a task the worker has already finished while its siblings run is still listed, with the status `completed`, and is read like any row and marked `LiveTask.finished`. A task the worker was given and lists no row for reads `finished` where every listed row was named, and `unmatched` where the worker also reported a row nothing could name: it may be that row, so nothing is known of it.
     """
 
-    def unavailable(reason: str) -> list[LiveTask]:
+    def unavailable(reason: str) -> tuple[list[LiveTask], list[UnplacedRow]]:
         return [
             LiveTask(pid=target.pid, identifier=identifier, unavailable=reason)
             for identifier in target.identifiers
-        ]
+        ], []
 
     try:
         transport = httpx.AsyncHTTPTransport(uds=str(target.socket))
@@ -419,14 +464,30 @@ async def _read(
         return unavailable(f"{type(ex).__name__}: {ex}")
 
     live: list[LiveTask] = []
-    claimed = frozenset(model for row in rows if (model := _text(row.get("model"))))
-    for row in rows:
-        identifier = _identify(row, target, locations)
+    unplaced: list[UnplacedRow] = []
+    identifiers = _identify(rows, target, logs)
+    # the models the worker's own tasks name, which is what narrows a packed
+    # row's pushback to its own controller. A dynamic task's row is left out:
+    # its window is not one the tuning loop reads, so a controller only it
+    # names has to stay unclaimed and be charged to every row of the process
+    claimed = frozenset(
+        model
+        for row, identifier in zip(rows, identifiers, strict=True)
+        if identifier in target.identifiers and (model := _text(row.get("model")))
+    )
+    for row, identifier in zip(rows, identifiers, strict=True):
         if identifier is None:
-            # a row this worker is running that nothing can name. Dropped
-            # rather than guessed at: the cost is one row's live columns for
-            # one turn, and the alternative is attributing a task's numbers to
-            # a sibling that is not the one doing the work
+            # a row this worker is running that nothing can name. Reported as
+            # unplaced rather than guessed at: the cost is one row's live
+            # columns for one turn, and the alternative is attributing a
+            # task's numbers to a sibling that is not the one doing the work
+            unplaced.append(
+                UnplacedRow(
+                    pid=target.pid,
+                    task=_text(row.get("task")),
+                    log_location=_text(row.get("log_location")),
+                )
+            )
             continue
         config = configs.get(_text(row.get("task_id")))
         model = _model(row, target)
@@ -450,30 +511,44 @@ async def _read(
                 total_tokens=_number(row.get("total_tokens")),
                 refusals=_number(row.get("refusals")),
                 http_retries=_number(row.get("http_retries")),
+                finished=row.get("status") == COMPLETED,
             )
         )
 
     named = {task.identifier for task in live}
     live.extend(
-        LiveTask(pid=target.pid, identifier=identifier, unavailable="finished")
+        LiveTask(
+            pid=target.pid,
+            identifier=identifier,
+            unavailable="unmatched" if unplaced else "finished",
+        )
         for identifier in target.identifiers
         if identifier not in named
     )
-    return live
+    return live, unplaced
 
 
 def _identify(
-    row: dict[str, object], target: LiveTarget, locations: Mapping[str, str]
-) -> str | None:
-    """Which of a worker's tasks this row is.
+    rows: list[dict[str, object]], target: LiveTarget, logs: TasksByLog
+) -> list[str | None]:
+    """The task identifier for each of a worker's rows, or `None` for a row that cannot be matched.
 
-    A worker holding one task needs no correlation and gets none, which keeps the default width free of a lookup that can fail. Beyond that the log a task is writing is what names it, since that is the only field the control channel and Steward's own observation both hold.
+    A row is matched by the log it is writing, because the log is the only thing that both the control channel and Steward's own observation name; `TasksByLog` decides when the two names are one log. This matches the worker's own tasks, and also a dynamic task that one of them added to the eval, which the worker reports as a separate row.
+
+    A worker that was given one task may report it before its log is in the observation. If no row matched that task, the first unmatched row is taken to be it, which keeps the default width free of a lookup that can fail. A row that has a log location is preferred: a creator is already running, and so has a log, by the time it adds a dynamic task, while the dynamic task is listed from that moment and has no log until its first sample starts. This keeps the dynamic task's row from being taken for the worker's own task.
     """
-    if (only := target.only) is not None:
-        return only
-    location = _text(row.get("log_location"))
-    identifier = locations.get(location) if location else None
-    return identifier if identifier in target.identifiers else None
+    identifiers: list[str | None] = []
+    for row in rows:
+        location = _text(row.get("log_location"))
+        identifiers.append(logs.task(location) if location else None)
+    if (only := target.only) is not None and only not in identifiers:
+        unmatched = sorted(
+            (n for n, identifier in enumerate(identifiers) if identifier is None),
+            key=lambda n: not _text(rows[n].get("log_location")),
+        )
+        if unmatched:
+            identifiers[unmatched[0]] = only
+    return identifiers
 
 
 async def _get(client: httpx.AsyncClient, path: str) -> object:

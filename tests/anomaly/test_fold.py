@@ -13,9 +13,11 @@ from inspect_steward._anomaly.fold import (
     SAMPLE_CAP,
     Pending,
     TaskHealth,
+    UnwritableLog,
     absorb,
     as_events,
     covered_refs,
+    mark_reach,
     read_anomalies,
 )
 from inspect_steward._anomaly.model import (
@@ -46,8 +48,10 @@ def ev(type: str, ts: str, **fields: Any) -> JournalEvent:
     return JournalEvent.model_validate({"ts": ts, "type": type, **fields})
 
 
-def opened(cls: str = CLASS, *, ts: str = T0, kind: str = "error") -> JournalEvent:
-    return ev(OPENED, ts, **{"class": cls, "kind": kind})
+def opened(
+    cls: str = CLASS, *, ts: str = T0, kind: str = "error", dynamic: bool = False
+) -> JournalEvent:
+    return ev(OPENED, ts, **{"class": cls, "kind": kind, "dynamic": dynamic})
 
 
 def ref(sample_id: str, *, eval_id: str = "ev1", epoch: int = 1) -> str:
@@ -119,13 +123,16 @@ def inst(
     )
 
 
-def batch(*instances: Instance, substrate: bool = False) -> InstanceBatch:
+def batch(
+    *instances: Instance, substrate: bool = False, dynamic: bool = False
+) -> InstanceBatch:
     one = instances[0]
     return InstanceBatch(
         class_key=one.class_key,
         kind=one.kind,
         substrate=substrate,
         instances=instances,
+        dynamic=dynamic,
     )
 
 
@@ -415,7 +422,7 @@ class TestAbsorb:
             )
         ]
 
-        pending = absorb(read_anomalies([]), census, {})
+        pending = absorb(read_anomalies([]), census, {}, unwritable={})
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         assert pending[1].fields["count"] == 3
@@ -428,9 +435,9 @@ class TestAbsorb:
 
     def test_absorbing_the_same_census_twice_journals_nothing(self) -> None:
         census = [batch(inst(sample_id="s1"), inst(sample_id="s2"))]
-        first = absorb(read_anomalies([]), census, {})
+        first = absorb(read_anomalies([]), census, {}, unwritable={})
 
-        second = absorb(folded([], first), census, {})
+        second = absorb(folded([], first), census, {}, unwritable={})
 
         assert second == []
 
@@ -438,7 +445,7 @@ class TestAbsorb:
         census = [batch(*(inst(sample_id=f"s{n}") for n in range(5)))]
         state = read_anomalies([opened(), instance(count=3)])
 
-        pending = absorb(state, census, {})
+        pending = absorb(state, census, {}, unwritable={})
 
         assert [p.type for p in pending] == [INSTANCE]
         assert pending[0].fields["count"] == 2
@@ -448,9 +455,9 @@ class TestAbsorb:
     def test_task_attempts_dedupe_by_ref(self) -> None:
         cls = "task:no-log-exit:ModuleNotFoundError@work/evalset.py:<module>"
         census = [batch(inst(cls, eval_id="w1"), inst(cls, eval_id="w2", task="taskB"))]
-        first = absorb(read_anomalies([]), census, {})
+        first = absorb(read_anomalies([]), census, {}, unwritable={})
 
-        second = absorb(folded([], first), census, {})
+        second = absorb(folded([], first), census, {}, unwritable={})
 
         assert [p.type for p in first] == [OPENED, INSTANCE]
         assert sorted(first[1].fields["refs"]) == ["taskA@w1", "taskB@w2"]
@@ -459,7 +466,7 @@ class TestAbsorb:
     def test_sample_evidence_is_capped_but_counts_are_not(self) -> None:
         census = [batch(*(inst(sample_id=f"s{n:03d}") for n in range(50)))]
 
-        pending = absorb(read_anomalies([]), census, {})
+        pending = absorb(read_anomalies([]), census, {}, unwritable={})
 
         assert pending[1].fields["count"] == 50
         assert len(pending[1].fields["samples"]) == SAMPLE_CAP
@@ -470,9 +477,193 @@ class TestAbsorb:
         cls = "error:NoCredentialsError@aiobotocore/credentials.py:load"
         census = [batch(inst(cls), substrate=True)]
 
-        state = folded([], absorb(read_anomalies([]), census, {}))
+        state = folded([], absorb(read_anomalies([]), census, {}, unwritable={}))
 
         assert state.open[0].substrate is True
+
+
+class TestDynamicClasses:
+    """A class of dynamic tasks' samples says so on its own record, from the census to every generation's window."""
+
+    DYNAMIC = "limit:operator:dynamic"
+
+    def test_dynamic_travels_from_census_to_window(self) -> None:
+        census = [batch(inst(self.DYNAMIC), dynamic=True), batch(inst(CLASS))]
+
+        state = folded([], absorb(read_anomalies([]), census, {}, unwritable={}))
+
+        assert {one.class_key: one.dynamic for one in state.open} == {
+            self.DYNAMIC: True,
+            CLASS: False,
+        }
+
+    def test_the_next_generation_is_dynamic_too(self) -> None:
+        first = absorb(
+            read_anomalies([]),
+            [batch(inst(self.DYNAMIC), dynamic=True)],
+            {},
+            unwritable={},
+        )
+        events = as_events(first, T0) + [ruling(self.DYNAMIC, disposition="score")]
+        census = [
+            batch(
+                inst(self.DYNAMIC),
+                inst(self.DYNAMIC, sample_id="s2", created=T2),
+                dynamic=True,
+            )
+        ]
+
+        state = folded(
+            events, absorb(read_anomalies(events), census, {}, unwritable={})
+        )
+
+        (recurrence,) = state.open
+        assert (recurrence.generation, recurrence.dynamic) == (2, True)
+
+
+class TestUnwritableMarks:
+    """An `exclude` whose samples are in a log nothing can write into is handed back for a fresh decision.
+
+    A dynamic task's log whose worker died stays unfinished for good. The ruling was journalled while the worker was alive; the samples it can never be written for leave its window and open the next generation, with the ruling as precedent.
+    """
+
+    DEAD = "logs/dead.eval"
+    KEY = "error:ValueError@evals/rollouts.py:solve:dynamic"
+    UNWRITABLE = {"dead": UnwritableLog(task="task-1", location=DEAD)}
+
+    def stranded(self, sample_id: str) -> Instance:
+        return replace(
+            inst(self.KEY, eval_id="dead", sample_id=sample_id), location=self.DEAD
+        )
+
+    def excluded(self, *instances: Instance) -> list[JournalEvent]:
+        return [
+            opened(self.KEY, dynamic=True),
+            instance(self.KEY, refs=[one.ref for one in instances]),
+            ruling(self.KEY, disposition="exclude", reason="hit the bug"),
+        ]
+
+    def test_the_stranded_samples_open_the_next_generation(self) -> None:
+        written = inst(self.KEY, eval_id="done", sample_id="s9")
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        events = self.excluded(written, *lost)
+        census = [batch(written, *lost, dynamic=True)]
+
+        pending = absorb(read_anomalies(events), census, {}, unwritable=self.UNWRITABLE)
+
+        (handed_back,) = pending
+        assert handed_back.type == RESOLUTION
+        assert handed_back.fields["outcome"] == Outcome.UNWRITABLE.value
+        assert handed_back.fields["for"] == T1
+        assert sorted(handed_back.fields["refs"]) == sorted(one.ref for one in lost)
+        state = folded(events, pending)
+        (reopened,) = state.open
+        assert (reopened.generation, reopened.state) == (2, AnomalyState.OPEN)
+        assert reopened.refs == {one.ref for one in lost}
+        assert reopened.evidence.count == 2
+        assert reopened.dynamic is True
+        assert [one.disposition for one in reopened.precedent] == [Disposition.EXCLUDE]
+        assert reopened.resolution is not None
+        assert reopened.resolution.outcome is Outcome.UNWRITABLE
+        # the ruling still stands for the sample it can be written for
+        (kept,) = state.settled
+        assert kept.refs == {written.ref}
+        assert kept.evidence.count == 1
+
+    def test_a_ruling_with_nothing_left_to_cover_is_precedent_only(self) -> None:
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        events = self.excluded(*lost)
+        census = [batch(*lost, dynamic=True)]
+
+        state = folded(
+            events,
+            absorb(read_anomalies(events), census, {}, unwritable=self.UNWRITABLE),
+        )
+
+        assert state.settled == ()
+        (reopened,) = state.open
+        assert [one.disposition for one in reopened.precedent] == [Disposition.EXCLUDE]
+
+    def test_handing_back_is_owed_once(self) -> None:
+        lost = [self.stranded("s1")]
+        events = self.excluded(*lost)
+        census = [batch(*lost, dynamic=True)]
+        first = absorb(read_anomalies(events), census, {}, unwritable=self.UNWRITABLE)
+
+        after = folded(events, first)
+        second = absorb(after, census, {}, unwritable=self.UNWRITABLE)
+        # a deciding verb can land the same event a concurrent tend also lands
+        replayed = folded(events, [*first, *first])
+
+        assert second == []
+        assert replayed == after
+
+    def test_a_ruling_is_told_beforehand_which_samples_will_be_handed_back(
+        self,
+    ) -> None:
+        """What a ruling is asked before it is recorded and what the hand-back does afterwards are one question, so they name the same samples. A ruling that could be written for none of its samples is the one that is refused."""
+        written = inst(self.KEY, eval_id="done", sample_id="s9")
+        lost = [self.stranded("s1"), self.stranded("s2")]
+        raised = self.excluded(written, *lost)[:-1]
+        nowhere = self.excluded(*lost)[:-1]
+
+        reach = mark_reach(read_anomalies(raised).open, self.UNWRITABLE)
+        (handed_back,) = absorb(
+            read_anomalies(self.excluded(written, *lost)),
+            [batch(written, *lost, dynamic=True)],
+            {},
+            unwritable=self.UNWRITABLE,
+        )
+
+        assert list(reach.stranded) == handed_back.fields["refs"]
+        assert (reach.nowhere, reach.tasks) == (False, ("task-1",))
+        assert mark_reach(read_anomalies(nowhere).open, self.UNWRITABLE).nowhere
+        assert not mark_reach(read_anomalies(raised).open, {}).nowhere
+
+    def test_each_hand_back_into_a_window_is_counted_once(self) -> None:
+        """One ruling's samples are in two logs that stop being writable on different turns, so they are handed back on two turns, into one window. The window counts both, which is what raises its item a second time, and an event that is folded twice is counted once."""
+        later = "logs/dead-later.eval"
+        samples = [
+            self.stranded("s1"),
+            replace(inst(self.KEY, eval_id="later", sample_id="s2"), location=later),
+        ]
+        events = self.excluded(*samples)
+        census = [batch(*samples, dynamic=True)]
+        both = {
+            **self.UNWRITABLE,
+            "later": UnwritableLog(task="task-2", location=later),
+        }
+
+        first = absorb(read_anomalies(events), census, {}, unwritable=self.UNWRITABLE)
+        second = absorb(folded(events, first), census, {}, unwritable=both)
+
+        def counted(pending: list[Pending]) -> list[tuple[int, int]]:
+            return [
+                (window.evidence.count, window.hand_backs)
+                for window in folded(events, pending).open
+            ]
+
+        assert counted(first) == [(1, 1)]
+        assert counted([*first, *second]) == [(2, 2)]
+        assert counted([*first, *first, *second, *second]) == [(2, 2)]
+
+    def test_a_ruling_that_writes_nothing_keeps_its_samples(self) -> None:
+        """`score` marks no log, so a sample in an abandoned log stays ruled."""
+        lost = [self.stranded("s1")]
+        events = [
+            opened(self.KEY),
+            instance(self.KEY, refs=[one.ref for one in lost]),
+            ruling(self.KEY, disposition="score", reason="the search carried on"),
+        ]
+
+        pending = absorb(
+            read_anomalies(events),
+            [batch(*lost, dynamic=True)],
+            {},
+            unwritable=self.UNWRITABLE,
+        )
+
+        assert pending == []
 
 
 class TestRoutingAfterARuling:
@@ -494,7 +685,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, unwritable={})
 
         assert [p.type for p in pending] == [RESOLUTION]
         assert pending[0].fields["outcome"] == "reran_failed"
@@ -518,7 +709,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, unwritable={})
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -537,7 +728,7 @@ class TestRoutingAfterARuling:
         ]
         census = [batch(inst(sample_id="s2", created=T0))]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, unwritable={})
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -554,7 +745,7 @@ class TestRoutingAfterARuling:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, unwritable={})
 
         assert [p.type for p in pending] == [OPENED, INSTANCE]
         state = folded(events, pending)
@@ -578,7 +769,7 @@ class TestRoutingAfterARuling:
         ]
         census = [batch(inst(cls, eval_id="w2", task="taskA", created=T2))]
 
-        pending = absorb(read_anomalies(events), census, {})
+        pending = absorb(read_anomalies(events), census, {}, unwritable={})
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         assert pending[0].fields["refs"] == ["taskA@w2"]
@@ -615,7 +806,7 @@ class TestRoutingAfterARuling:
             eval_id="ev2",
         )
 
-        pending = absorb(read_anomalies(events), [batch(again)], {})
+        pending = absorb(read_anomalies(events), [batch(again)], {}, unwritable={})
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         state = folded(events, pending)
@@ -634,9 +825,9 @@ class TestRoutingAfterARuling:
                 inst(eval_id="ev2", sample_id="s1", created=T2),
             )
         ]
-        first = absorb(read_anomalies(events), census, {})
+        first = absorb(read_anomalies(events), census, {}, unwritable={})
 
-        second = absorb(folded(events, first), census, {})
+        second = absorb(folded(events, first), census, {}, unwritable={})
 
         assert [p.type for p in first] == [RESOLUTION]
         assert second == []
@@ -653,7 +844,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
 
-        pending = absorb(read_anomalies(events), [], health)
+        pending = absorb(read_anomalies(events), [], health, unwritable={})
 
         assert [p.type for p in pending] == [RESOLUTION]
         assert pending[0].fields["outcome"] == "reran_passed"
@@ -667,7 +858,7 @@ class TestResolutionDetection:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"]), ruling(ts=T2)]
         health = {"taskA": TaskHealth(complete=True, settled=T1)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, unwritable={}) == []
 
     def test_new_instances_hold_the_pass_back(self) -> None:
         events = [
@@ -683,7 +874,7 @@ class TestResolutionDetection:
             )
         ]
 
-        pending = absorb(read_anomalies(events), census, health)
+        pending = absorb(read_anomalies(events), census, health, unwritable={})
 
         # the re-run failed; recovered-looking tasks do not make it a pass
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
@@ -705,10 +896,10 @@ class TestResolutionDetection:
             )
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
-        first = absorb(read_anomalies(events), census, health)
+        first = absorb(read_anomalies(events), census, health, unwritable={})
         after = folded(events, first)
 
-        second = absorb(after, census, health)
+        second = absorb(after, census, health, unwritable={})
 
         assert [p.fields.get("outcome") for p in first] == ["reran_failed"]
         assert second == []
@@ -741,7 +932,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T4)}
 
-        pending = absorb(read_anomalies(events), census, health)
+        pending = absorb(read_anomalies(events), census, health, unwritable={})
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_passed"]
 
@@ -757,7 +948,7 @@ class TestResolutionDetection:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T0)}
 
-        pending = absorb(read_anomalies(events), [], health)
+        pending = absorb(read_anomalies(events), [], health, unwritable={})
 
         assert [p.type for p in pending] == [RESOLUTION]
         state = folded(events, pending)
@@ -771,13 +962,13 @@ class TestResolutionDetection:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"])]
         health = {"taskA": TaskHealth(complete=True, settled=T2)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, unwritable={}) == []
 
     def test_an_incomplete_task_holds_everything_back(self) -> None:
         events = [opened(ts=T0), instance(ts=T0, tasks=["taskA"]), ruling(ts=T1)]
         health = {"taskA": TaskHealth(complete=False)}
 
-        assert absorb(read_anomalies(events), [], health) == []
+        assert absorb(read_anomalies(events), [], health, unwritable={}) == []
 
 
 class TestWarmBoundaries:
@@ -808,7 +999,7 @@ class TestWarmBoundaries:
         )
         census = [batch(inst(sample_id="s1", created=T0), fresh)]
 
-        pending = absorb(read_anomalies(events), census, {}, warm)
+        pending = absorb(read_anomalies(events), census, {}, warm, unwritable={})
 
         assert [p.fields.get("outcome") for p in pending] == ["reran_failed"]
         assert folded(events, pending).open[0].failed_resolutions == 1
@@ -851,8 +1042,20 @@ class TestWarmBoundaries:
             tasks=frozenset({"taskB"}),
         )
 
-        partial = absorb(read_anomalies(events), census, health, self.applied(one))
-        whole = absorb(read_anomalies(events), census, health, self.applied(one, other))
+        partial = absorb(
+            read_anomalies(events),
+            census,
+            health,
+            self.applied(one),
+            unwritable={},
+        )
+        whole = absorb(
+            read_anomalies(events),
+            census,
+            health,
+            self.applied(one, other),
+            unwritable={},
+        )
 
         assert partial == []
         assert [p.fields.get("outcome") for p in whole] == ["reran_passed"]
@@ -880,8 +1083,10 @@ class TestWarmBoundaries:
         ]
         health = {"taskA": TaskHealth(complete=True, settled=T4)}
 
-        held = absorb(read_anomalies(events), [], health)
-        rearmed = absorb(read_anomalies([*events, ruling(ts=T3)]), [], health)
+        held = absorb(read_anomalies(events), [], health, unwritable={})
+        rearmed = absorb(
+            read_anomalies([*events, ruling(ts=T3)]), [], health, unwritable={}
+        )
 
         assert held == []
         assert [p.fields.get("outcome") for p in rearmed] == ["reran_passed"]

@@ -114,14 +114,14 @@ class LogStore(Protocol):
     def withdraw(self, locations: Sequence[str]) -> None:
         """Take these logs back out of the store, so nothing reuses them.
 
-        Called where signoff has just archived a superseded attempt: an earlier signoff may have published it, and what it points at is no longer the result.
+        Called where a log an earlier signoff published is no longer the result: a superseded attempt, which signoff has usually just archived.
 
         **It has to actually remove them from reach, which an earlier version of this got wrong.** That version made the directory implementation a no-op, on the argument that `search` ranks by quality so a superseded copy would be outranked by whatever replaced it. It is not: quality is completed samples before recency, so a revoked four-sample result outranks the two-sample one that supersedes it, and the store goes on handing out the log this project explicitly withdrew. The directory therefore *moves* the file into `withdrawn/`, which is `logs-archive/`'s bargain one level out — reversible, nothing destroyed, and out of `search`'s reach because a store is read flat.
 
         **Returns nothing, because neither implementation can honestly say how many.** Upstream's removal reports its count to its own display and not to its caller. Its success is that it did not raise.
 
         Args:
-            locations: Logs that have left `logs/`, by the location they had there. Matched into the store on the log's own filename, which is what publication put there.
+            locations: Logs that are no longer results, by the location they had in `logs/` when they were published. Matched into the store on the log's own filename, which is what publication put there.
 
         Raises:
             StoreError: The store could not be written.

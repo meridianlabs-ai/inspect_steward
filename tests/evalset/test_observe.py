@@ -13,14 +13,16 @@ alone: a generator's only proof is that a reader agrees with it.
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
+from inspect_steward._evalset.manifest import Manifest
 from inspect_steward._evalset.observe import (
     IncompleteReason,
     ObservedLogs,
+    RunMatch,
     TaskState,
     observe_logs,
     observe_tasks,
@@ -176,6 +178,230 @@ def test_an_orphan_keeps_its_attempts(tmp_path: Path) -> None:
     assert orphan.task is None
     assert orphan.key == "removed"
     assert orphan.current is not None and len(orphan.superseded) == 1
+
+
+FED = SynthTask("rollouts", fed=True)
+"""A fed task, the kind of dynamic task Steward recognises: it is not in the manifest, and its creator sends it its samples."""
+
+
+@pytest.mark.parametrize(
+    ("creator", "creator_run", "fed", "expected", "match", "creators"),
+    [
+        pytest.param(
+            TASK,
+            "run-1",
+            FED,
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+            [TASK.identifier],
+            id="creator_in_the_manifest",
+        ),
+        pytest.param(
+            TASK,
+            "run-1",
+            SynthTask("added"),
+            TaskState.ORPHANED,
+            None,
+            [],
+            id="not_fed",
+        ),
+        pytest.param(
+            TASK,
+            "run-2",
+            FED,
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+            [],
+            id="no_log_with_its_run_id",
+        ),
+        pytest.param(
+            SynthTask("removed"),
+            "run-1",
+            FED,
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+            [SynthTask("removed").identifier],
+            id="creator_not_in_the_manifest",
+        ),
+    ],
+)
+def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
+    tmp_path: Path,
+    creator: SynthTask,
+    creator_run: str,
+    fed: SynthTask,
+    expected: TaskState,
+    match: RunMatch | None,
+    creators: list[str],
+) -> None:
+    """A fed task's log matches no manifest task, so it is matched to its creator's log by the `run_id` they share.
+
+    The observation carries the logs it was matched to and what they say. A creator that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that creator's worker is alive.
+
+    The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
+    """
+    write_log(tmp_path, creator, run_id=creator_run)
+    write_log(tmp_path, fed, run_id="run-1")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+    added = next(task for task in observed.tasks if task.identifier == fed.identifier)
+
+    assert added.state is expected
+    assert added.run_match is match
+    assert [log.identifier for log in added.call_logs] == creators
+    assert added.task is None and added.required_samples is None
+
+
+@pytest.mark.parametrize(
+    ("creator", "creator_run", "state", "match"),
+    [
+        pytest.param(
+            TASK,
+            "run-1",
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+            id="a_manifest_task_s_log_of_its_call_was_read",
+        ),
+        pytest.param(
+            TASK,
+            "run-2",
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+            id="no_log_of_its_call_was_read",
+        ),
+        pytest.param(
+            SynthTask("removed"),
+            "run-1",
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+            id="only_a_dropped_task_s_log_of_its_call_was_read",
+        ),
+    ],
+)
+def test_a_log_that_cannot_be_read_holds_every_fed_log_no_manifest_task_s_log_was_read_for(
+    tmp_path: Path,
+    creator: SynthTask,
+    creator_run: str,
+    state: TaskState,
+    match: RunMatch,
+) -> None:
+    """The log that cannot be read may be the log of a manifest task of the fed log's `eval()` call, and an orphan is archived. So a fed log that nothing read ties to the run is kept, marked as not known to belong to the run, and says which file it is kept for.
+
+    That holds where another log of its call was read and belongs to a dropped task. A worker that runs several tasks writes all their logs in one call, so the dropped task's log does not show that the unreadable one is not the creator's.
+    """
+    broken = write_unreadable(tmp_path)
+    write_log(tmp_path, creator, run_id=creator_run)
+    write_log(tmp_path, FED, run_id="run-1")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+    fed = next(task for task in observed.tasks if task.identifier == FED.identifier)
+
+    assert (fed.state, fed.run_match) == (state, match)
+    assert [Path(location).name for location in fed.waiting_on] == (
+        [broken.name] if match is RunMatch.UNDETERMINED else []
+    )
+
+
+def test_a_fed_log_is_an_orphan_only_once_every_log_reads(tmp_path: Path) -> None:
+    """One failed read never archives a fed log: the tend that cannot read the creator's log keeps the fed log, and the next one counts it again.
+
+    One worker ran the creator and a task that has since been dropped, so a log of the fed log's call is readable and is an orphan's. Read as proof that the fed log is an orphan too, it would send the fed log to the archive on the one tend the creator's log did not read, and only a launch would bring it back.
+    """
+    dropped = SynthTask("removed")
+    creator = write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, dropped, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1")
+    manifest = synth_manifest([TASK])
+    whole = creator.read_bytes()
+
+    creator.write_bytes(whole[:20])
+    failed = observe_tasks(manifest, observe_logs(tmp_path))
+    creator.write_bytes(whole)
+    read = observe_tasks(manifest, observe_logs(tmp_path))
+
+    def states(observed: Any) -> dict[str, tuple[TaskState, RunMatch | None]]:
+        return {
+            task.identifier: (task.state, task.run_match) for task in observed.tasks
+        }
+
+    assert states(failed)[FED.identifier] == (
+        TaskState.DYNAMIC,
+        RunMatch.UNDETERMINED,
+    )
+    assert states(failed)[dropped.identifier] == (TaskState.ORPHANED, None)
+    assert states(read)[FED.identifier] == (TaskState.DYNAMIC, RunMatch.MATCHED)
+
+
+def test_a_dynamic_task_is_named_by_its_task_id_whatever_the_state_of_its_log(
+    tmp_path: Path,
+) -> None:
+    """Two tasks a creator added under one name have different keys, and each keeps its key while its log is kept, is held for an unreadable file, and is on its way to the archive.
+
+    The key carries the start of the task id, which is what Inspect gives each added task afresh and what `inspect ctl` takes as `TASK`. An orphan, which is a task that was in the definition, is still named by its log's task name alone.
+    """
+    first = SynthTask("rollouts", args={"n": 1}, fed=True)
+    second = SynthTask("rollouts", args={"n": 2}, fed=True)
+    dropped = SynthTask("removed")
+    creator = write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, dropped, run_id="run-0")
+    write_log(tmp_path, first, run_id="run-1")
+    write_log(tmp_path, second, status="started", run_id="run-1")
+    whole = creator.read_bytes()
+
+    def keys(manifest: Manifest) -> dict[str, tuple[str, TaskState, RunMatch | None]]:
+        return {
+            task.identifier: (task.key, task.state, task.run_match)
+            for task in observe_tasks(manifest, observe_logs(tmp_path)).tasks
+        }
+
+    named = {
+        task.identifier: f"rollouts (task {task.task_id[:12]})"
+        for task in (first, second)
+    }
+    assert named[first.identifier] != named[second.identifier]
+
+    kept = keys(synth_manifest([TASK]))
+    creator.write_bytes(whole[:20])
+    undetermined = keys(synth_manifest([TASK]))
+    creator.write_bytes(whole)
+    leaving = keys(synth_manifest([dropped]))
+
+    for task in (first, second):
+        assert kept[task.identifier] == (
+            named[task.identifier],
+            TaskState.DYNAMIC,
+            RunMatch.MATCHED,
+        )
+        assert undetermined[task.identifier] == (
+            named[task.identifier],
+            TaskState.DYNAMIC,
+            RunMatch.UNDETERMINED,
+        )
+        assert leaving[task.identifier] == (
+            named[task.identifier],
+            TaskState.ORPHANED,
+            RunMatch.UNMATCHED,
+        )
+    assert kept[dropped.identifier] == ("removed", TaskState.ORPHANED, None)
+
+
+def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(
+    tmp_path: Path,
+) -> None:
+    """A task killed and resumed gets a new `run_id`, and the fed logs of each attempt stay `DYNAMIC` for as long as that attempt's log is in the directory."""
+    write_log(tmp_path, TASK, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, TASK, created=LATER, run_id="run-2")
+    again = SynthTask("rollouts", args={"n": 2}, fed=True)
+    write_log(tmp_path, again, created=LATER, run_id="run-2")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+
+    assert [task.state for task in observed.tasks] == [
+        TaskState.COMPLETE,
+        TaskState.DYNAMIC,
+        TaskState.DYNAMIC,
+    ]
 
 
 def test_an_unreadable_log_costs_one_log(tmp_path: Path) -> None:
@@ -590,6 +816,132 @@ def test_where_no_attempt_answers_the_newest_successful_one_still_does(
 
     assert only.reason is IncompleteReason.RESHAPED
     assert only.current is not None and only.current.created == LATER
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "wanted", "elected", "reason"),
+    [
+        pytest.param(
+            {"selection": {"limit": 3}, "total": 3},
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"limit": 5},
+            LATER,
+            IncompleteReason.ERROR,
+            id="a_raised_limit_whose_attempt_errored",
+        ),
+        pytest.param(
+            {"selection": {"limit": 3}, "total": 3},
+            {"selection": {"limit": 5}, "status": "started"},
+            {"limit": 5},
+            LATER,
+            IncompleteReason.STARTED,
+            id="a_raised_limit_whose_worker_died",
+        ),
+        pytest.param(
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"selection": {"limit": 3}, "total": 3},
+            {"limit": 5},
+            EARLIER,
+            IncompleteReason.ERROR,
+            id="a_slice_returned_to_whose_attempt_never_finished",
+        ),
+        pytest.param(
+            {"selection": {"limit": 5}, "status": "error", "error": "boom"},
+            {"selection": {"limit": 5}, "total": 5, "completed": 5},
+            {"limit": 5},
+            LATER,
+            None,
+            id="a_success_under_the_shape_still_wins_among_those_that_answer",
+        ),
+    ],
+)
+def test_an_attempt_under_the_shape_asked_for_is_elected_over_one_that_is_not(
+    tmp_path: Path,
+    older: dict[str, Any],
+    newer: dict[str, Any],
+    wanted: dict[str, Any],
+    elected: str,
+    reason: IncompleteReason | None,
+) -> None:
+    """Where any attempt was made under the shape the run asks for, the election is among those attempts, whatever their status.
+
+    A success under another slice does not hold what the run is asking for, and the attempt under this slice was resumed from it, so it holds every sample of that success that is still wanted and whatever finished since. Electing the success resumes from it and runs the rest again each time a worker dies.
+    """
+    task = SynthTask("probe", samples=5)
+    write_log(tmp_path, task, created=EARLIER, **older)
+    write_log(tmp_path, task, created=LATER, **newer)
+
+    (only,) = observe_tasks(
+        synth_manifest([task], **wanted), observe_logs(tmp_path)
+    ).tasks
+
+    assert only.current is not None and only.current.created == elected
+    assert only.reason is reason
+
+
+def test_a_task_pointed_at_another_gateway_resumes_the_attempt_made_there(
+    tmp_path: Path,
+) -> None:
+    """A success under the old gateway holds no answer worth keeping, so electing it starts the task from nothing. The attempt made under the new gateway is elected instead and resumed, however it ended."""
+    task = SynthTask("probe", samples=5)
+    write_log(tmp_path, task, model_base_url="https://a.example/v1", created=EARLIER)
+    write_log(
+        tmp_path,
+        task,
+        model_base_url="https://b.example/v1",
+        created=LATER,
+        status="error",
+        error="boom",
+    )
+    manifest = synth_manifest([task]).model_copy(
+        update={"overrides": EvalSetOverrides(model_base_url="https://b.example/v1")}
+    )
+
+    (only,) = observe_tasks(manifest, observe_logs(tmp_path)).tasks
+
+    assert only.reason is IncompleteReason.ERROR
+    assert only.current is not None and only.current.created == LATER
+
+
+Status = Literal["started", "success", "cancelled", "error"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "current"),
+    [
+        pytest.param("started", "success", "success", id="finished_written_last"),
+        pytest.param("success", "started", "success", id="finished_written_first"),
+        pytest.param("started", "error", "error", id="one_that_ended_in_an_error"),
+        pytest.param("error", "started", "error", id="an_error_written_first"),
+        pytest.param("started", "started", "second", id="neither_finished"),
+    ],
+)
+def test_the_most_complete_copy_of_a_fed_log_stands_for_it(
+    tmp_path: Path, first: Status, second: Status, current: Status | Literal["second"]
+) -> None:
+    """Several files under one fed task's identifier are copies of its one log, taken at different moments. The copy that finished is the task's log, and of two that did not, the one written later.
+
+    A fed task is never retried, and all copies have one `created`, so status and write time are what tells them apart. The file names do not: the election is the same whichever copy sorts first.
+    """
+    statuses: tuple[Status, Status] = (first, second)
+    for directory, suffixes in ((tmp_path / "a", "01"), (tmp_path / "b", "10")):
+        copies: list[Path] = []
+        for index, status in enumerate(statuses):
+            written = write_log(directory, FED, status=status, run_id="run-1")
+            copy = written.with_name(
+                f"{written.stem}-{suffixes[index]}{written.suffix}"
+            )
+            written.rename(copy)
+            os.utime(copy, (1_700_000_000 + index, 1_700_000_000 + index))
+            copies.append(copy)
+
+        logs = observe_logs(directory)
+        elected = logs.current(FED.identifier)
+
+        wanted = copies[1] if current == "second" else copies[statuses.index(current)]
+        assert elected is not None
+        assert Path(elected.location).name == wanted.name
+        assert len(logs.superseded(FED.identifier)) == 1
 
 
 def test_a_changed_slice_is_still_reshaped_rather_than_redirected(

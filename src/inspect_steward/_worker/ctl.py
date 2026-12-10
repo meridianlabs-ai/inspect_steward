@@ -84,7 +84,7 @@ class TaskRow(BaseModel):
     status: str
 
     log_location: str | None = None
-    """The log this task is writing, which is how a row correlates to what `observe_logs` will later read."""
+    """The log this task is writing, which is how a row correlates to what `observe_logs` reads. A local log is reported as a bare path, where the observation holds a `file://` URI, so the two are joined by `TasksByLog` and never compared as written."""
 
     model: str | None = None
     solver: str | None = None

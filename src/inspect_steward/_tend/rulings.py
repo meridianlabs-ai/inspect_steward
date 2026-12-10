@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -24,10 +24,17 @@ from inspect_ai.log import (
 )
 
 from .._anomaly.applied import RULING_APPLIED, Applied
-from .._anomaly.fold import Pending, covered_refs, unapplied
+from .._anomaly.fold import (
+    Pending,
+    UnwritableLog,
+    covered_refs,
+    mark_reach,
+    unapplied,
+)
 from .._anomaly.model import (
     ABSORBING,
     SAMPLE_MARKED,
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
@@ -35,15 +42,28 @@ from .._anomaly.model import (
     Ruling,
     composed_effect,
     honest,
+    needs_manifest_task,
 )
-from .._evalset.classify import OPERATOR_LIMIT, task_error_class
-from .._evalset.instances import Instance, InstanceBatch, in_results
-from .._evalset.observe import ObservedTasks, TaskObservation
+from .._evalset.classify import (
+    OPERATOR_LIMIT,
+    dynamic_class,
+    manifest_class,
+    task_error_class,
+)
+from .._evalset.instances import (
+    Instance,
+    InstanceBatch,
+    in_results,
+    ref_sample,
+    ref_uuid,
+)
+from .._evalset.observe import LogAttempt, ObservedTasks, TaskObservation
 from .._marks import MARK_ATTEMPTS, MarkRun, Runs, Target, resolve_runs, spawn_runner
 from .._schedule import InFlight
 from .._worker import LiveFleet, Unavailable, requeue_sample
 from .._workspace import ACTION, RULING, Workspace, append_event, steward_log
 from .items import finding_label
+from .placement import Placer, Sight, placer
 
 ACCEPTANCE_KEY = "steward_accepted"
 """The log-metadata key one acceptance writes. A fixed name rather than one composed from the class, because the reader who wants it months later is grepping for a word, and a key assembled per class would be unfindable."""
@@ -142,12 +162,24 @@ def policy_rulings(
     anomalies: Anomalies,
     preauthorized: Mapping[str, str] | None,
     affected: Mapping[str, frozenset[str]] | None = None,
+    *,
+    unwritable: Mapping[str, UnwritableLog],
 ) -> tuple[list[Pending], list[str]]:
     """The rulings standing pre-authorizations grant this turn, and the grants declined.
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Three grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
+
+    Five grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). An `exclude` or a `zero` that could be written for none of the samples it would cover, because every one of them is in an unfinished log that will never finish (`fold.mark_reach` over the class's open windows): recorded, all of it would be handed back the next turn into a new window, which the pattern would match again. Such a log stays in that state from the first tend after its worker is gone (`detect.Detection.unwritable`), with two exceptions in which the grant goes through on a later tend and is handed back afterwards: a later worker whose spawn instant the in-flight record lost makes a dynamic task's dead log read as being written for as long as that worker runs, and a relaunch puts a settled manifest task back in play. A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+
+    Args:
+        anomalies: The fold, with this turn's census absorbed.
+        preauthorized: Class patterns to dispositions, in file order, or `None` where no authority could be read.
+        affected: Per class, the refs it left in the data (`affected_refs`), for the composed effect.
+        unwritable: By eval id, the logs no mark can ever be written into (`detect.Detection.unwritable`).
+
+    **An `exclude` or a `zero` that can be written for some of its samples is granted**, as an operator's is (`_cli.anomalies.refuse_out_of_reach`). The samples in a log nothing can be written into are handed back by the next tend (`fold.absorb`) into a window of their own, whose item says the ruling was not carried out for them. The pattern matches that window too, and the grant is then declined, because the window holds no other sample. The effect sentence counts the samples the mark can be written for.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -165,11 +197,12 @@ def policy_rulings(
         if anomaly.state not in ABSORBING:
             continue
         key = anomaly.class_key
+        names = (key, manifest_class(key)) if anomaly.dynamic else (key,)
         matched = next(
             (
                 (pattern, action)
                 for pattern, action in preauthorized.items()
-                if fnmatchcase(key, pattern)
+                if any(fnmatchcase(name, pattern) for name in names)
             ),
             None,
         )
@@ -181,6 +214,27 @@ def policy_rulings(
             notes.append(
                 f"preauthorized pattern '{pattern}' grants {decided.value}, "
                 f"which cannot mark {key} (a {anomaly.kind} class) — skipped"
+            )
+            continue
+        if needs_manifest_task(anomaly, decided):
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and the samples of {key} are in a dynamic task "
+                f"({', '.join(anomaly.evidence.tasks)}), for which Steward "
+                f"cannot carry it out (skipped)"
+            )
+            continue
+        reach = (
+            mark_reach(_open_windows(anomalies, key), unwritable)
+            if decided in WRITTEN_MARKS
+            else None
+        )
+        if reach is not None and reach.nowhere:
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and every sample of {key} it would cover is in a log its "
+                f"worker left unfinished ({', '.join(reach.tasks)}), which "
+                f"nothing can be written into (skipped)"
             )
             continue
         if decided is Disposition.RERUN:
@@ -210,11 +264,22 @@ def policy_rulings(
                     "disposition": decided.value,
                     "reason": f"preauthorized in _steward.yaml ('{pattern}')",
                     "by": "policy",
-                    "effect": composed_effect(anomalies, key, decided, affected),
+                    "effect": composed_effect(
+                        anomalies,
+                        key,
+                        decided,
+                        affected,
+                        stranded=reach.stranded if reach is not None else (),
+                    ),
                 },
             )
         )
     return rulings, notes
+
+
+def _open_windows(anomalies: Anomalies, key: str) -> list[Anomaly]:
+    """The windows a ruling on a class made now would close: every one that is not terminal."""
+    return [anomaly for anomaly in anomalies.open if anomaly.class_key == key]
 
 
 def apply_rulings(
@@ -229,6 +294,8 @@ def apply_rulings(
     acted: Acted,
     reused: Mapping[str, frozenset[str]] = {},
     paused: bool = False,
+    *,
+    sight: Sight,
 ) -> None:
     """Carry out every standing ruling's unapplied remainder — re-runs, acceptances, and marks.
 
@@ -238,7 +305,7 @@ def apply_rulings(
 
     An **acceptance** takes ACCEPTED windows and reads from `anomalies.settled` rather than `.open`, because that is where the fold puts them: every accepting disposition settles its window on the spot (`_ruled_state`), so a carrier looking in `.open` would find nothing at all. **The two differ in the grain of their target, and everything else follows from that.** A rerun acts on samples, so its remainder is `unapplied` over the census; an acceptance acts on *logs*, so its remainder is the window's evidence tasks minus the ones this ruling already reached. Same doctrine one level up: nothing stores *fully applied*, a deferral leaves no record, and one failing class costs that class and never the turn — the `_act` posture.
 
-    An **exclusion or zero** is written into the log too, and by a process of its own (`_marks`): the tend computes the remainder — the ruled samples in the results minus the uuids already edited — and starts a detached runner for it, which journals what it wrote. The tend never touches the log for these: recomputing its metrics can import the task's module, and a zero needs a scratch run of the task's scorer. What the tend keeps is the bound — a ruling whose runs keep failing is reported rather than retried forever — and the same liveness rule as the rest: a task with a live or freshly spawned worker waits.
+    An **exclusion or zero** is written into the log too, and by a process of its own (`_marks`): the tend computes the remainder — the ruled samples in the results (`placement.placer`, over `sight`) minus the uuids already edited — and starts a detached runner for it, which journals what it wrote. The tend never touches the log for these: recomputing its metrics can import the task's module, and a zero needs a scratch run of the task's scorer. What the tend keeps is the bound — a ruling whose runs keep failing is reported rather than retried forever — and the same liveness rule as the rest: a task with a live or freshly spawned worker waits.
     """
     census = {batch.class_key: batch for batch in batches}
     lookup = {task.identifier: task for task in observed.tasks}
@@ -312,8 +379,9 @@ def apply_rulings(
         for task in observed.tasks
         if task.current is not None
     }
+    place = placer(batches, current, reused, sight)
     runs = resolve_runs(workspace.marks_runs)
-    for anomaly, ruling, refs, _tasks in marking:
+    for anomaly, ruling, refs, tasks in marking:
         if paused and ruling.disposition is Disposition.ZERO:
             # a zero runs the task's scorer in a scratch fleet, and pausing
             # means no new workers. An exclusion writes a file and proceeds,
@@ -330,12 +398,11 @@ def apply_rulings(
                 anomaly,
                 ruling,
                 frozenset(refs),
-                census.get(anomaly.class_key),
+                tasks,
+                place,
                 applied,
                 running,
                 spawned,
-                current,
-                reused,
                 lookup,
                 runs,
                 acted,
@@ -358,36 +425,49 @@ def _mark(
     anomaly: Anomaly,
     ruling: Ruling,
     refs: frozenset[str],
-    batch: InstanceBatch | None,
+    tasks: Sequence[str],
+    place: Placer,
     applied: Applied,
     running: set[str],
     spawned: set[str],
-    current: Mapping[str, str],
-    reused: Mapping[str, frozenset[str]],
     lookup: dict[str, TaskObservation],
     runs: Runs,
     acted: Acted,
 ) -> None:
     """Start a runner for one marking ruling's remainder, or say why not.
 
-    The remainder is the ruled population **in the results** — `in_results`, the narrowing every report-facing count shares — minus the uuids the journal says are written. Narrowed here rather than in the runner because a sample re-run since the ruling is not in the data the ruling is about, and a runner sent after it would fail to find it every turn until the budget ran out.
+    The remainder is the ruled samples **in the results** minus the uuids the journal says are written. Each sample is placed from the ruling's own refs (`placement.placer`), the placing the counts and the report share, so a sample whose finding is missing from this turn's census is still written: a scan row can go while its sample stays. Narrowed here rather than in the runner because a sample re-run since the ruling is not in the data the ruling is about, and a runner sent after it would fail to find it every turn until the budget ran out.
 
     One run per ruling per turn, and none while one is running. A run that finished without journaling its application is a spent attempt, whatever it said on the way out; past `MARK_ATTEMPTS` of those the ruling is reported as a failure the turn could not carry out, which is the `action_failed` item and the gate's refusal, and stays so until somebody rules afresh.
     """
     key = anomaly.class_key
-    instances = [
-        instance
-        for instance in (batch.instances if batch is not None else ())
-        if instance.ref in refs and in_results(instance, current, reused)
-    ]
     edited = applied.edited_uuids(key, ruling.ts)
-    remaining = [
-        instance
-        for instance in instances
-        if instance.uuid and instance.uuid not in edited
-    ]
+    remaining: list[Target] = []
+    for ref in sorted(refs):
+        uuid = ref_uuid(ref)
+        sample = ref_sample(ref)
+        if not uuid or uuid in edited or sample is None:
+            continue
+        placed = place(anomaly.kind, ref, tasks)
+        if not placed.location:
+            continue
+        # the log to write into is the task's current one, which is where the
+        # sample was placed: a scan row can name the log a retry replaced
+        remaining.append(
+            Target(
+                task=placed.task,
+                location=placed.location,
+                eval_id=_current(lookup, placed.task).eval_id,
+                sample_id=sample[0],
+                epoch=sample[1],
+                uuid=uuid,
+            )
+        )
     if not remaining:
         return
+    # by task and sample, which is the same order on every turn: a ref leads
+    # with its log's eval id, and that is a random value
+    remaining.sort(key=lambda target: (target.task, target.sample_id, target.epoch))
     if (live := runs.running(key, ruling.ts)) is not None:
         steward_log(
             workspace.log,
@@ -407,21 +487,23 @@ def _mark(
 
     targets: list[Target] = []
     deferred: list[dict[str, Any]] = []
-    for instance in remaining:
-        task = instance.task
-        observation = lookup.get(task)
-        if task in running:
-            deferred.append(_deferral(instance, "a worker is running it"))
-        elif task in spawned:
-            deferred.append(_deferral(instance, "a worker was just spawned for it"))
-        elif observation is None or observation.current is None:
-            deferred.append(_deferral(instance, "no current attempt to write into"))
+    for target in remaining:
+        if target.task in running:
+            deferred.append(_deferral(target, "a worker is running it"))
+        elif target.task in spawned:
+            deferred.append(_deferral(target, "a worker was just spawned for it"))
+        elif _current(lookup, target.task).status == "started":
+            # a dynamic task is never in `running`, which holds manifest tasks,
+            # and a runner sent to an unfinished log finishes without writing
+            # and counts as a spent attempt. The wait ends one of three ways:
+            # the log finishes and takes the write; a later attempt replaces
+            # it, and the sample is then out of the results; or the log will
+            # never finish, and the sample is handed back for a fresh decision
+            # (`_anomaly.fold.absorb`). Until then the sample counts as owed
+            # (`MarkCounts`), which is what keeps the run from being signed
+            deferred.append(_deferral(target, "its log is still being written"))
         else:
-            targets.append(
-                Target.of(
-                    instance, observation.current.location, observation.current.eval_id
-                )
-            )
+            targets.append(target)
     if targets:
         attempt = len(runs.of(key, ruling.ts)) + 1
         run = spawn_runner(workspace, key, ruling, targets, attempt=attempt)
@@ -439,6 +521,13 @@ def _mark(
             workspace.log,
             f"deferred writing the {ruling.disposition.value} on {key}: {reasons}",
         )
+
+
+def _current(lookup: Mapping[str, TaskObservation], task: str) -> LogAttempt:
+    """The current log of a task a ruled sample was placed in (`placement.Placed.location`)."""
+    current = lookup[task].current
+    assert current is not None
+    return current
 
 
 def _diagnostic_output(
@@ -905,13 +994,57 @@ def _blinded(observation: TaskObservation | None, unreadable: set[str]) -> bool:
     )
 
 
-def _deferral(target: Instance, why: str) -> dict[str, Any]:
+def _deferral(target: Instance | Target, why: str) -> dict[str, Any]:
     return {
         "task": target.task,
         "id": target.sample_id,
         "epoch": target.epoch,
         "why": why,
     }
+
+
+@dataclass(frozen=True)
+class MarkCounts:
+    """Where the samples one `exclude` or `zero` ruling covers stand, each counted once.
+
+    **Written is a fact the journal records, never the absence of something to do.** A runner journals the uuid of every sample it wrote (`ruling_applied.edited`, `_marks`), under the ruling it wrote for. A sample is written when that record names it, and for no other reason: a sample this turn has no finding for is not thereby written. Counted over the refs the ruling covers (`fold.covered_refs`), which the journal holds, each placed by where its log is (`placement.placer`), so the count does not change when a log or a scan row stops being read.
+
+    A sample with no uuid is in none of the counts: the runner addresses a sample by uuid and can write nothing for one without.
+
+    One decision is a class and the instant of its ruling, as the executor applies it (`_grouped`), and both are fields here: every part of a turn's result is printed by `--json` as it stands, so a record names what it is about in fields of its own and nothing is keyed by a pair.
+    """
+
+    class_key: str
+    """The class the decision is on."""
+
+    ruled_at: str
+    """The instant of the ruling, which tells two decisions on one class apart."""
+
+    written: int = 0
+    """Samples the journal records as written under this ruling, in the results or in a log this turn could not place."""
+
+    unseen: dict[str, int] = field(default_factory=dict[str, int])
+    """Of the written samples, those this turn could not place, counted per reason (`placement.Placed.unknown`), each reason worded to follow the count.
+
+    The write happened and the journal says so, but the turn's totals are read from the logs, and a sample in a log the turn could not look into is in none of them. So the report entry of a decision with any of these says that the totals do not count them (`anomalies_md.written_phrase`), where it would otherwise say *written into the log* over totals that show nothing excluded.
+    """
+
+    waiting: int = 0
+    """Samples in the results this turn, with no write recorded: the runner has not landed yet, or its log cannot take the write yet."""
+
+    hidden: dict[str, int] = field(default_factory=dict[str, int])
+    """Samples with no write recorded that this turn could not place, counted per reason (`placement.Placed.unknown`), each reason worded to follow the count.
+
+    Their log has not been shown to have left the results, so the mark is still owed for them: the sample may be scored and unmarked in a log this turn could not look into.
+    """
+
+    gone: int = 0
+    """Samples positively out of the results, written or not: in a log a later attempt replaced, in a log of a task the run no longer has, in a log in the archive, or in no log of a directory that reads in full. Nothing is owed for them, and the decision is no longer about them."""
+
+    @property
+    def owed(self) -> int:
+        """Samples the ruling still has to be written for."""
+        return self.waiting + sum(self.hidden.values())
 
 
 @dataclass(frozen=True)
@@ -926,21 +1059,21 @@ class Dispositions:
     )
     """Task identifier to bucket counts, over `error:` instances — `rerunning`, `excluded`, `zeroed`, `scored`, `accepted`, `undecided`."""
 
-    excluded: int = 0
-    """Samples ruled excluded, run-wide, over error and limit instances — the "Scores are over n of m" numerator's complement."""
-
-    zeroed: int = 0
-    """Samples ruled zeroed, run-wide."""
-
     outcomes: dict[str, dict[str, int]] = field(
         default_factory=dict[str, dict[str, int]]
     )
     """Task identifier to the samples that did not take the normal course, counted per `OUTCOMES` cell — what `anomalies.md` tabulates per task. Over every sample-marked kind, one cell per sample row."""
 
-    pending: dict[str, int] = field(default_factory=dict[str, int])
-    """Per class, the samples an `exclude` or `zero` ruling covers that are not yet written into their log.
+    marks: tuple[MarkCounts, ...] = ()
+    """Per `exclude` or `zero` decision, where the samples it covers stand, in the order of class and then ruling instant.
 
-    Applied is a state (`_marks`): the journal's mark is the decision, the log's edit is its effect, and until the runner has landed the effect the numbers a reader sees are not the numbers the ruling describes. The gate refuses over this, the caveat says *pending*, and the by-task counts keep following the journal — a decision is a decision whether or not its effect has landed yet. Empty where the fold was given no applied record to subtract.
+    Applied is a state (`_marks`): the journal's mark is the decision, the log's edit is its effect, and until the runner has landed the effect the numbers a reader sees are not the numbers the ruling describes. The caveat says *written* only for a decision with no sample owed, and the by-task counts keep following the journal — a decision is a decision whether or not its effect has landed yet.
+    """
+
+    owed: dict[str, str] = field(default_factory=dict[str, str])
+    """Every sample an `exclude` or a `zero` is still to be written for, by uuid, with why this turn could not place it (`placement.Placed.unknown`), or empty for a sample that is in the results and waiting for the write.
+
+    One entry per sample, over every decision: a sample that two decisions cover is owed once. The signoff gate refuses while this holds any sample, and names the reasons.
     """
 
     affected: dict[str, frozenset[str]] = field(
@@ -950,6 +1083,17 @@ class Dispositions:
 
     **The number a window cannot supply.** `Evidence.count` is what the window absorbed, and a sample that failed, was re-run and failed again is two instances of one row: counting it composes *6 samples excluded from scoring* over three excluded samples, three lines above a denominator line that says three. Computed here because this is the one fold that already holds both the census and the current-attempt map, and read by `composed_effect` so that an operator's ruling and a policy's compose the same sentence from the same number.
     """
+
+    def marked(self, mark: str, tasks: Iterable[str]) -> int:
+        """Samples of these tasks that a ruling excluded (`excluded`) or zeroed (`zeroed`), one per sample row.
+
+        Per task and summed by the caller's choice of tasks, because there is no one population every reader means: the "Scores are over n of m" note counts the run's own tasks, and says the marks in dynamic tasks apart (`_tend.render.marks_note`). Read off `outcomes`, where a marked row is in the cell of its strongest mark, so a row both excluded and zeroed counts once, as excluded.
+
+        Args:
+            mark: One of `MARKS`.
+            tasks: The identifiers of the tasks to count over.
+        """
+        return sum(self.outcomes.get(task, {}).get(mark, 0) for task in tasks)
 
 
 BUCKETS = {
@@ -968,28 +1112,29 @@ def dispositions(
     anomalies: Anomalies,
     current: Mapping[str, str],
     reused: Mapping[str, frozenset[str]] = {},
-    applied: Applied | None = None,
+    *,
+    applied: Applied,
+    sight: Sight,
 ) -> Dispositions:
     """Fold the census against the rulings in force.
 
     Only instances **in the results** are counted (`_evalset.instances.in_results`), so the split agrees with the errored cell beside it: the cell counts the current log's samples, and a superseded attempt's instances — still in the census for the routing's sake — are not part of the results being described.
 
-    **The run-wide totals are per sample row, never per instance**, which is what stops one row being counted twice. A batch is a class, and one sample can be in two of them — a sample that errored and was flagged by a scanner, or one two scanners flagged — so summing over instances would report *4 samples excluded* over three rows and put that number three lines above a denominator that disagrees. `by_task` below is unaffected and stays per instance: it is the *errored* cell's split, and classification gives an errored sample exactly one `error:` class.
+    **`outcomes` is per sample row, never per instance**, which is what stops one row being counted twice in the exclusion and zero counts read off it (`Dispositions.marked`). A batch is a class, and one sample can be in two of them — a sample that errored and was flagged by a scanner, or one two scanners flagged — so summing over instances would report *4 samples excluded* over three rows and put that number three lines above a denominator that disagrees. `by_task` below is unaffected and stays per instance: it is the *errored* cell's split, and classification gives an errored sample exactly one `error:` class.
 
     Args:
         batches: Detection's full census.
         anomalies: The fold, post-policy — the rulings in force.
         current: Task identifier to its current attempt's log location.
         reused: Per resumed task, the sample uuids its current log holds.
-        applied: The applied-rulings fold, for which marks have reached their logs. `None` leaves `pending` empty.
+        applied: The applied-rulings fold, the journal's record of which marks were written.
+        sight: What this turn saw of every log in the directory (`detect.Detection.sight`), which places a ruled sample the census holds no finding for.
 
     Returns:
-        Bucket counts per task over `error:` instances, the run-wide exclusion and zero totals over every sample-shaped kind, the marks not yet written, and the samples each class left in the data.
+        Bucket counts per task over `error:` instances, the per-task outcome cells over every sample-marked kind, where each marking decision's samples stand, the samples still owed a write, and the samples each class left in the data.
     """
     by_task: dict[str, dict[str, int]] = {}
-    marked: dict[str, str] = {}
     outcome_of: dict[str, tuple[str, str]] = {}
-    pending: dict[str, int] = {}
     for batch in batches:
         # the totals are about rows in the results, so every kind a mark can
         # honestly be recorded against counts toward them — an excluded reward
@@ -1005,35 +1150,22 @@ def dispositions(
         # ruling's bucket, while one still awaiting a fresh decision -- or an
         # instance no window has absorbed at all -- reads undecided: nothing
         # ruled has covered it
-        by_ref: dict[str, tuple[str, str | None]] = {}
+        by_ref: dict[str, str] = {}
         for window in anomalies.of_class(batch.class_key):
             covered = (
                 covered_refs(window, window.ruling.ts)
                 if window.ruling is not None
                 else window.refs
             )
-            ruled_at = window.ruling.ts if window.ruling is not None else None
             for ref in covered:
-                by_ref[ref] = (_window_bucket(window), ruled_at)
+                by_ref[ref] = _window_bucket(window)
         for instance in batch.instances:
             if not in_results(instance, current, reused):
                 continue
-            bucket, ruled_at = by_ref.get(instance.ref, ("undecided", None))
+            bucket = by_ref.get(instance.ref, "undecided")
             if batch.kind == "error":
                 counts = by_task.setdefault(instance.task, {})
                 counts[bucket] = counts.get(bucket, 0) + 1
-            if bucket in MARKS:
-                marked[instance.ref] = _stronger(marked.get(instance.ref), bucket)
-                # a mark the log does not yet carry. Only a sample with a uuid
-                # can be written, and only under the ruling that marked it
-                if (
-                    applied is not None
-                    and ruled_at is not None
-                    and instance.uuid
-                    and instance.uuid
-                    not in applied.edited_uuids(batch.class_key, ruled_at)
-                ):
-                    pending[batch.class_key] = pending.get(batch.class_key, 0) + 1
             # one cell per sample row, the strongest outcome any of its
             # instances puts it in -- an errored sample a scan also flagged is
             # one row, and the ruling that moved it is what a reader is owed
@@ -1044,18 +1176,92 @@ def dispositions(
                 or OUTCOMES.index(outcome) < OUTCOMES.index(standing[1])
             ):
                 outcome_of[instance.ref] = (instance.task, outcome)
+    place = placer(batches, current, reused, sight)
+    marks, owed, marked = _mark_counts(anomalies, applied, place)
+    # a mark is on the sample, and the sample can be in the results with no
+    # finding in the census: a scan row that is gone, or one that names a log
+    # a retry replaced and that has since left the directory. Those rows are
+    # counted from where the ruling's own refs place them
+    for ref, (task, bucket) in marked.items():
+        standing = outcome_of.get(ref)
+        if standing is None or OUTCOMES.index(bucket) < OUTCOMES.index(standing[1]):
+            outcome_of[ref] = (task, bucket)
     outcomes: dict[str, dict[str, int]] = {}
     for task, outcome in outcome_of.values():
         cells = outcomes.setdefault(task, {})
         cells[outcome] = cells.get(outcome, 0) + 1
     return Dispositions(
         by_task=by_task,
-        excluded=sum(1 for mark in marked.values() if mark == "excluded"),
-        zeroed=sum(1 for mark in marked.values() if mark == "zeroed"),
-        pending=pending,
+        marks=marks,
+        owed=owed,
         affected=affected_refs(batches, current, reused),
         outcomes=outcomes,
     )
+
+
+def _mark_counts(
+    anomalies: Anomalies, applied: Applied, place: Placer
+) -> tuple[tuple[MarkCounts, ...], dict[str, str], dict[str, tuple[str, str]]]:
+    """Place every sample each marking decision covers: written (and, of those, unseen), waiting, hidden, or gone.
+
+    Walked from the decisions and their refs, each sample placed by where its log is (`placement.placer`), so a ruled sample is counted whether or not this turn's census holds a finding for it.
+
+    The decisions are the ones the executor applies (`_grouped` over the settled windows), so the counts and the runner agree about what one decision covers.
+
+    Returns:
+        The counts per decision, ordered by class and ruling instant; the samples still owed a write, by uuid, each with the reason it could not be placed (`Dispositions.owed`); and per ref of a sample placed in the results, its task and the bucket of the mark on it (`MARKS`).
+    """
+    counts: list[MarkCounts] = []
+    owed: dict[str, str] = {}
+    marked: dict[str, tuple[str, str]] = {}
+    for disposition in MARKING:
+        decisions = _grouped(anomalies.settled, disposition)
+        for (key, ruled_at), (anomaly, _ruling, refs, tasks) in decisions.items():
+            if anomaly.kind not in SAMPLE_MARKED:
+                continue
+            edited = applied.edited_uuids(key, ruled_at)
+            written = waiting = gone = 0
+            unseen: dict[str, int] = {}
+            hidden: dict[str, int] = {}
+            for ref in sorted(refs):
+                if not (uuid := ref_uuid(ref)):
+                    continue
+                placed = place(anomaly.kind, ref, tasks)
+                if placed.gone:
+                    gone += 1
+                    continue
+                if placed.location:
+                    standing = marked.get(ref)
+                    bucket = BUCKETS[disposition]
+                    if standing is None or MARKS.index(bucket) < MARKS.index(
+                        standing[1]
+                    ):
+                        marked[ref] = (placed.task, bucket)
+                if uuid in edited:
+                    written += 1
+                    if not placed.location:
+                        unseen[placed.unknown] = unseen.get(placed.unknown, 0) + 1
+                elif placed.location:
+                    waiting += 1
+                    # a sample one decision placed in the results is waiting,
+                    # whatever reason another decision's ref gave for it
+                    owed[uuid] = ""
+                else:
+                    hidden[placed.unknown] = hidden.get(placed.unknown, 0) + 1
+                    owed.setdefault(uuid, placed.unknown)
+            counts.append(
+                MarkCounts(
+                    class_key=key,
+                    ruled_at=ruled_at,
+                    written=written,
+                    unseen=unseen,
+                    waiting=waiting,
+                    hidden=hidden,
+                    gone=gone,
+                )
+            )
+    counts.sort(key=lambda one: (one.class_key, one.ruled_at))
+    return tuple(counts), owed, marked
 
 
 MARKS = ("excluded", "zeroed")
@@ -1064,7 +1270,9 @@ MARKS = ("excluded", "zeroed")
 OUTCOMES = ("excluded", "zeroed", "approver", "terminated", "scored_early", "errored")
 """The cell one sample row lands in when it did not take the normal course, strongest first.
 
-`anomalies.md` opens on a table of these per task, and a row is counted once. A ruling that moved it out of the scoring population wins over whatever the sample did on its own, and exclusion over zeroing for the reason `_stronger` gives; an operator ending a sample wins over the error inspect recorded to end it. A scan finding contributes only through such a ruling — a flagged sample the ruling kept, or dismissed, changed nothing about the data. Limits the definition set never appear: a sample stopped at its own `time_limit` took the course the eval laid out for it. `approver` is the operator-limit subset a tool-call approval guard ended — always scored, since the guard fires mid-run on work already under way — split out from the manual and bridge kills because it is expected machinery an operator settles wholesale, not case by case.
+`anomalies.md` opens on a table of these per task, and a row is counted once. A ruling that moved it out of the scoring population wins over whatever the sample did on its own; an operator ending a sample wins over the error inspect recorded to end it. A scan finding contributes only through such a ruling — a flagged sample the ruling kept, or dismissed, changed nothing about the data. Limits the definition set never appear: a sample stopped at its own `time_limit` took the course the eval laid out for it. `approver` is the operator-limit subset a tool-call approval guard ended — always scored, since the guard fires mid-run on work already under way — split out from the manual and bridge kills because it is expected machinery an operator settles wholesale, not case by case.
+
+**Exclusion wins over zeroing**, and it is the only answer arithmetic admits: `marks_note` subtracts the exclusions from the denominator, so a row counted as both is a row simultaneously in and out of the population being scored. Once a decision has taken a row out of the scores there is nothing left for a second decision to zero, which makes the precedence a statement about the data rather than a tie-break. Two rulings this far apart are worth an operator's attention, and they get it where it belongs: both classes appear in `anomalies.md` with their own reasons, and the signature names both as exceptions. What is settled here is only what the one denominator line says.
 """
 
 OPERATOR_INTERRUPT = "interrupted by operator"
@@ -1086,21 +1294,11 @@ def _outcome(kind: str, bucket: str, instance: Instance) -> str | None:
         return bucket
     if kind == "error":
         return "terminated" if OPERATOR_INTERRUPT in instance.message else "errored"
-    if kind == "limit" and instance.class_key == OPERATOR_LIMIT:
+    if instance.class_key in (OPERATOR_LIMIT, dynamic_class(OPERATOR_LIMIT)):
         if APPROVER_TERMINATION in instance.message.lower():
             return "approver"
         return "scored_early" if instance.scored else "terminated"
     return None
-
-
-def _stronger(mark: str | None, bucket: str) -> str:
-    """Which of two marks on one sample row is the one the numbers describe.
-
-    **Exclusion wins**, and it is the only answer arithmetic admits: `marks_note` subtracts the exclusions from the denominator, so a row counted as both is a row simultaneously in and out of the population being scored. Once a decision has taken a row out of the scores there is nothing left for a second decision to zero, which makes the precedence a statement about the data rather than a tie-break.
-
-    Two rulings this far apart are worth an operator's attention, and they get it where it belongs: both classes appear in `anomalies.md` with their own reasons, and the signature names both as exceptions. What is settled here is only what the one denominator line says.
-    """
-    return "excluded" if "excluded" in (mark, bucket) else bucket
 
 
 def _window_bucket(window: Anomaly) -> str:
@@ -1116,6 +1314,7 @@ __all__ = [
     "ACCEPTANCE_KEY",
     "BUCKETS",
     "Dispositions",
+    "MarkCounts",
     "OUTCOMES",
     "accepted_tasks",
     "apply_rulings",

@@ -32,7 +32,7 @@ STANDING = "standing"
 UNSIGNED = "unsigned"
 """Not a gate blocker at all, and the odd one out on purpose.
 
-Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and something un-signed it between recording and returning — the only path being a finding that the terminal scan finalize revealed after the gate had passed (`sign._signoff`). It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
+Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and the turn that ran after it met a blocker the gate had not seen (`sign._signoff`), which is named beside this one. Signoff acts between the gate and that turn: it moves superseded attempts to the archive and folds the last of the scan results. It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
 """
 
 
@@ -96,13 +96,18 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
         blockers.append(
             Blocker(
                 kind=ORPHANS,
+                # one item per task a worker was given (`_tend.items._orphans`),
+                # so the count is of tasks: several of them can be one worker's
                 summary=(
-                    f"{len(orphans)} worker{'s' if len(orphans) != 1 else ''} "
-                    f"{'are' if len(orphans) != 1 else 'is'} still running a "
-                    f"task the definition no longer names, so which logs are "
-                    f"superseded is not yet settled"
+                    f"{len(orphans)} task{'s' if len(orphans) != 1 else ''} the "
+                    f"definition no longer names "
+                    f"{'are' if len(orphans) != 1 else 'is'} still running, so "
+                    f"which logs are superseded is not yet settled"
                 ),
-                remedy="wait for them to exit, or stop them",
+                remedy=(
+                    f"wait for {'their workers' if len(orphans) != 1 else 'its worker'} "
+                    f"to exit, or stop {'them' if len(orphans) != 1 else 'it'}"
+                ),
             )
         )
     if open_windows := list(result.anomalies.open):
@@ -162,11 +167,19 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                 ),
             )
         )
-    if unwritten := sum(result.dispositions.pending.values()):
+    if owed := result.dispositions.owed:
         # **a mark is a decision whose effect has not landed.** The journal
         # says excluded; the log still scores the sample; the headline is
         # over the wrong population until the runner writes it. Signing now
-        # would sign numbers the ruling itself says are not the numbers
+        # would sign numbers the ruling itself says are not the numbers.
+        # Counted from the journal's record of what was written, each sample
+        # once, so a ruled sample this turn could not place is owed here and
+        # not passed over
+        unwritten = len(owed)
+        hidden: dict[str, int] = {}
+        for why in owed.values():
+            if why:
+                hidden[why] = hidden.get(why, 0) + 1
         blockers.append(
             Blocker(
                 kind=UNWRITTEN,
@@ -174,11 +187,25 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                     f"{unwritten} ruled sample{'s' if unwritten != 1 else ''} "
                     f"{'are' if unwritten != 1 else 'is'} not yet written into "
                     f"the logs"
+                    + (
+                        ": " + ", ".join(f"{n} {why}" for why, n in hidden.items())
+                        if hidden
+                        else ""
+                    )
                 ),
                 remedy=(
                     "tend again — an exclusion is written within a turn, a zero "
                     "when its side run lands; one that keeps failing is an "
                     "`action_failed` item"
+                    + (
+                        ". A sample in a log that has not finished is written "
+                        "once that log finishes, and needs no write once a "
+                        "later attempt of its task replaces the log. Where a "
+                        "log that cannot be read is the reason, repair that "
+                        "log or move it out of the log directory"
+                        if hidden
+                        else ""
+                    )
                 ),
             )
         )
@@ -229,6 +256,8 @@ def _nothing_to_attest_to(result: "TendResult", remaining: int) -> Blocker | Non
 
     **The gate asked only whether anything was *unfinished*, and nothing is unfinished about nothing.** An empty manifest reports zero missing and zero incomplete, so a capture that enumerated no tasks — a definition edited to nothing, an argument that filtered every task away, a `-T` typo — passed every refusal here and received a signature attesting to an empty set. A task with an empty dataset does the same thing one level down, once its `0/0` log lands `success`: every count is zero and every count agrees.
 
+    **The samples asked about are the run's results** (`ObservedTasks.counted`): those in the current log of each task in the manifest. A dynamic task's log is signed over and is not a result, so samples in one do not make a run whose own tasks produced none into something to attest to.
+
     The readiness *item* already had this guard (`_tend.items._signoff` returns nothing where `summary.tasks` is zero), which is the tell: the invitation knew there was nothing to invite anybody to, and the verb did not require the invitation.
 
     **Refused rather than warned, and it is the one refusal with no remedy naming a decision.** Everywhere else the gate routes an operator to the act that names a hole, because a named hole is signable. There is no naming act for this one: a signature over no results is not a caveated attestation, it is a statement about nothing, and the record's whole value is that it cannot be that.
@@ -250,7 +279,7 @@ def _nothing_to_attest_to(result: "TendResult", remaining: int) -> Blocker | Non
     if (
         not remaining
         and observed is not None
-        and not any(task.observed_samples for task in observed.tasks)
+        and not any(task.observed_samples for task in observed.counted)
     ):
         return Blocker(
             kind=EMPTY,

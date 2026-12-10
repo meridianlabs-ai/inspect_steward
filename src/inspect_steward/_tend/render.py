@@ -36,12 +36,15 @@ from .items import (
 )
 from .progress import (
     LIVE_ONLY,
+    TaskProgress,
     display_keys,
     fleet_totals,
     short_keys,
 )
+from .rulings import Dispositions
 from .table import (
     budget_cell,
+    dynamic_mark,
     pipe_table,
     resources_table,
     score_cell,
@@ -109,7 +112,13 @@ def collect_markdown(result: "TendResult", *, since: int = 0) -> str:
     lines += ["## the run", ""]
     lines += pipe_table(
         ("state", "tasks"),
-        [(state.value, str(summary.states.get(state.value, 0))) for state in TaskState],
+        [
+            (state.value, str(count))
+            for state in TaskState
+            # a run with no dynamic task says nothing about dynamic tasks
+            if (count := summary.states.get(state.value, 0))
+            or state is not TaskState.DYNAMIC
+        ],
     )
     counts = [
         f"{summary.tasks} tasks",
@@ -166,7 +175,7 @@ def status_headline_text(result: "TendResult") -> str:
 def _pulse(result: "TendResult") -> str:
     """The page's opening block: the verdict headline and the fleet total — the run's pulse in two lines at most.
 
-    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent for a single-task run (`fleet_totals`), so a settled or single-task run is just the headline.
+    Joined with a hard line break rather than a blank line so the two read as one tight block at single line-height, not two paragraphs each with its own vertical margin. The fleet total is absent where the task table has one row (`fleet_totals`), so such a run is just the headline.
     """
     block = [status_headline(result)]
     if (fleet := fleet_totals(result.progress)) is not None:
@@ -401,6 +410,8 @@ def _progress(result: "TendResult") -> list[str]:
     """The agent's task table, as markdown.
 
     The operator's columns (`_tasks`) plus the two the agent works from: errored, split by ruling, and scanned. Every column is present or absent for the whole table rather than per row, so a settled campaign renders four columns instead of eight.
+
+    A dynamic task's row is marked as on the operator's page (`dynamic_mark`), with the mark outside the backticks: the key inside them is what the agent types back to a verb. Where a row is marked, the totals line follows the table. The line is the operator page's (`fleet_totals`), and it is what says that the marked rows are not in the run's figures, how many samples they hold, and how many of them are counted nowhere until every log reads.
     """
     rows = result.progress.rows
     if not rows:
@@ -439,7 +450,7 @@ def _progress(result: "TendResult") -> list[str]:
     body: list[tuple[str, ...]] = []
     for row, key in zip(rows, short.keys, strict=True):
         cells = [
-            f"`{key}`",
+            f"{dynamic_mark(row)}`{key}`",
             f"{row.completed}/{row.total}",
             f"{round(row.fraction * 100)}%",
         ]
@@ -465,6 +476,9 @@ def _progress(result: "TendResult") -> list[str]:
     # exactly three sections: a fourth `##` would read as a fourth thing to
     # attend to
     lines = ["### tasks", "", *pipe_table(tuple(header), body)]
+    totals = fleet_totals(result.progress)
+    if totals is not None and any(dynamic_mark(row) for row in rows):
+        lines += ["", totals]
 
     notes: list[str] = []
     if short.model is not None:
@@ -521,18 +535,33 @@ def marks_note(result: "TendResult") -> str | None:
     Shared with `anomalies.md`, which opens on the same sentence: a reader quoting the numbers and a reader glancing at them must be given the same denominator, and two computations of it are two chances to differ.
 
     The qualification beside the number, never a recomputed number: headline scores still come off the log verbatim, and this line says what population they describe.
+
+    **One sentence for the run's own tasks, and a second for its dynamic tasks where a mark is in force there.** The samples and the marks in each sentence are counted over the same rows (`Progress.counted`, `Progress.dynamic`), so a dynamic task's samples are never in the run's denominator and a mark on one is never subtracted from it. The second sentence is over the dynamic tasks whose logs are known to belong to the run, which are the ones a ruling can have marked: a log kept only because another is unreadable has no classed samples, so it adds nothing to either number.
     """
-    excluded = result.dispositions.excluded
-    zeroed = result.dispositions.zeroed
+    progress = result.progress
+    sentences = [
+        _scored_over("Scores are", progress.counted, result.dispositions),
+        _scored_over(
+            "Scores of dynamic tasks are", progress.dynamic, result.dispositions
+        ),
+    ]
+    return " ".join(sentence for sentence in sentences if sentence) or None
+
+
+def _scored_over(
+    subject: str, rows: list[TaskProgress], dispositions: Dispositions
+) -> str | None:
+    """`{subject} over n of m samples (k excluded, j zeroed).` for these rows, or `None` where none of their samples is marked."""
+    tasks = [row.identifier for row in rows]
+    excluded = dispositions.marked("excluded", tasks)
+    zeroed = dispositions.marked("zeroed", tasks)
     if not excluded and not zeroed:
         return None
-    total = sum(row.total for row in result.progress.rows)
+    total = sum(row.total for row in rows)
     parts = [
         f"{n} {name}" for n, name in ((excluded, "excluded"), (zeroed, "zeroed")) if n
     ]
-    return (
-        f"Scores are over {total - excluded} of {total} samples ({', '.join(parts)})."
-    )
+    return f"{subject} over {total - excluded} of {total} samples ({', '.join(parts)})."
 
 
 def coverage_note(result: "TendResult") -> str | None:
@@ -636,7 +665,8 @@ def _anomalies(result: "TendResult") -> list[str]:
         command = answer_command(
             anomalies, [window.class_key for window in windows], named
         )
-        lines.append(f"- {proposal_summary(proposal, windows, named)} — `{command}`")
+        summary = proposal_summary(proposal, windows, named, result.unwritable)
+        lines.append(f"- {summary} — `{command}`")
     # one line each here against the five fields there — two lengths of one
     # list, so the glance and the quotation cannot disagree about which windows
     # left a mark or what their effect sentence says

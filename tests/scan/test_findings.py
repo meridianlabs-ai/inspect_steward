@@ -326,6 +326,32 @@ def test_a_row_naming_a_log_the_run_no_longer_owns_is_dropped(
     assert findings.instances == []
 
 
+@pytest.mark.parametrize(
+    ("beside", "unplaced"),
+    [
+        # the log has left the directory: a retry may have carried its samples
+        # into a current log, so the transcript is kept for coverage to place
+        pytest.param([], {"u7"}, id="a_log_that_is_not_in_the_directory"),
+        # an orphan's or a dynamic task's log, still in the directory: its
+        # samples are in no log of the run's tasks
+        pytest.param(["gone_cybench_bbb.eval"], set[str](), id="a_log_beside_the_run"),
+    ],
+)
+def test_a_row_naming_a_log_that_is_not_the_run_s_is_filed_under_no_task(
+    tmp_path: Path, beside: list[str], unplaced: set[str]
+) -> None:
+    found = scan_findings(
+        scan_dir_with(tmp_path, [row(uuid="u7", uri="/logs/gone_cybench_bbb.eval")]),
+        scanners=SCANNERS,
+        attempts=attempts(),
+        beside=beside,
+    )
+
+    assert found.instances == []
+    assert found.answered == {"scoring_integrity": {}, "quiet": {}}
+    assert found.unplaced == {"scoring_integrity": unplaced, "quiet": set()}
+
+
 def test_the_join_survives_the_two_spellings_of_one_path(tmp_path: Path) -> None:
     # the worker records `absolute_file_path(...)` from inside the eval while
     # observation gets its location from the listing, and on a machine whose
@@ -398,6 +424,41 @@ class TestWhatEveryScannerAnsweredFor:
 
         assert found.recorded == {"cybench@openai/gpt-5": set()}
         assert len(found.unreadable) == 1
+        # and it is named apart from a scanner with no file, because what it
+        # answered for is unknown rather than nothing
+        assert found.unread == {"quiet"}
+
+    def test_a_scanner_that_produced_no_file_is_not_unread(
+        self, tmp_path: Path
+    ) -> None:
+        found = scan_findings(
+            scan_dir_with(tmp_path, [row(uuid="u1")]),
+            scanners=SCANNERS,
+            attempts=attempts(),
+        )
+
+        assert found.unread == set()
+        assert found.unreadable == []
+
+    def test_a_store_that_will_not_say_whether_a_file_is_there_costs_that_scanner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # asking whether the file exists is a read of the store like any other.
+        # It is reported for each scanner rather than raised out of the read,
+        # so a caller never has to guess which exceptions are the store's
+        from upath import UPath
+
+        scan_dir = scan_dir_with(tmp_path, [row(uuid="u1")])
+
+        def refuses(self: UPath, **kwargs: Any) -> bool:
+            raise PermissionError("expired credentials")
+
+        monkeypatch.setattr(type(UPath(scan_dir)), "exists", refuses)
+        found = scan_findings(scan_dir, scanners=SCANNERS, attempts=attempts())
+
+        assert found.unread == set(SCANNERS)
+        assert all("expired credentials" in one.reason for one in found.unreadable)
+        assert found.recorded == {}
 
     def test_an_errored_row_still_counts_as_recorded(self, tmp_path: Path) -> None:
         # coverage is recorded rows against landed samples, and a scanner that

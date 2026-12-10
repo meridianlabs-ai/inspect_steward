@@ -21,22 +21,32 @@ They cannot drift, because they are the same code path with one flag. That is wo
 import hashlib
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .._anomaly.applied import read_applied
-from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
-from .._anomaly.model import Anomalies
-from .._evalset.archive import archive_log
+from .._anomaly.applied import Applied, read_applied
+from .._anomaly.fold import (
+    Pending,
+    UnwritableLog,
+    absorb,
+    as_events,
+    read_anomalies,
+)
+from .._anomaly.model import Anomalies, Outcome
+from .._evalset.archive import archive_dir, archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
+    ClassedCache,
     read_classed_cache,
     sample_uuids,
+    uuid_reader,
     write_classed_cache,
 )
+from .._evalset.logkey import TasksByLog
 from .._evalset.manifest import (
     Manifest,
     ManifestScan,
@@ -48,6 +58,7 @@ from .._evalset.manifest import (
 from .._evalset.observe import (
     ObservedLogs,
     ObservedTasks,
+    TaskObservation,
     TaskState,
     UnreadableLog,
     observe_logs,
@@ -66,6 +77,7 @@ from .._scan import (
     scan_findings,
     sync_scan,
 )
+from .._scan.findings import log_key
 from .._schedule import (
     Action,
     ArchiveLog,
@@ -149,6 +161,7 @@ from .items import (
     Item,
     Supervision,
     Verdict,
+    settled_by_decision,
     signed_off,
     tend_items,
     unfinished,
@@ -285,6 +298,9 @@ class TendResult:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+
+    archived_from: list[str] = field(default_factory=list[str])
+    """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
 
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
@@ -424,6 +440,14 @@ class TendResult:
 
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
+
+    unwritable: dict[str, UnwritableLog] = field(
+        default_factory=dict[str, UnwritableLog]
+    )
+    """By eval id, every unfinished log that will never finish (`detect.Detection.unwritable`).
+
+    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it. A sample is in one when its ref names the log's eval id, which is how `steward rule` and `steward propose` find the samples an `exclude` or a `zero` could not be carried out for (`_anomaly.fold.mark_reach`), and how a tend finds the ruled samples to hand back.
+    """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
     """Which stuck pending tool calls the agent may cancel, normalized — `True` for any, a tuple of function names, `None` for none (a withdrawn grant, or a degraded turn whose file could not be read). What routes a `stuck` item's owner at rung 1."""
@@ -1220,7 +1244,16 @@ def _turn(
         cache=classed,
         findings=found.instances,
         memory_before=history.memory[-1] if history.memory else None,
+        settled=settled_by_decision(decision.summary, history.acknowledged),
+        archived=_archived_evals(log_dir),
+        uuids=sample_uuids,
     )
+    # one set, two readers: the uuids a task's current log actually holds are
+    # both what coverage counts its scanned samples by and the narrowing every
+    # scan-shaped report needs -- and computing it twice is how the two come to
+    # disagree. Asked of the reader that places a ruled scan finding, so that
+    # is a third reader with the same answer
+    reused, unverified = reused_samples(observed, found, detection.sight.uuids)
     if detection.unreadable or found.unreadable:
         # summaries damage joins the header damage on the item surface; the
         # summary's count was taken by reconcile before this read and stays a
@@ -1235,18 +1268,22 @@ def _turn(
                 *found.unreadable,
             ],
         )
-    # one read, two readers: the uuid set a resumed task's current log actually
-    # holds is both coverage's denominator and the narrowing every scan-shaped
-    # report needs -- and computing it twice is how the two come to disagree
-    reused, unverified = reused_samples(observed, found)
     scanned = coverage(
         observed,
-        found.recorded,
+        found.answered,
+        unplaced=found.unplaced,
         reused=reused,
         unverified=unverified,
+        unread=found.unread,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
-    pending = absorb(anomalies, detection.batches, task_health(observed), applied)
+    pending = absorb(
+        anomalies,
+        detection.batches,
+        task_health(observed),
+        applied,
+        unwritable=detection.unwritable,
+    )
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
     # standing pre-authorizations are part of the turn's decision, so they are
@@ -1258,7 +1295,9 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    policy, declined = policy_rulings(anomalies, settings.preauthorized, affected)
+    policy, declined = policy_rulings(
+        anomalies, settings.preauthorized, affected, unwritable=detection.unwritable
+    )
     if policy:
         anomalies = read_anomalies(
             [
@@ -1268,7 +1307,9 @@ def _turn(
             ]
         )
     progress = Progress(
-        rows=task_progress(observed, fleet, scanned.by_task),
+        rows=task_progress(
+            observed, fleet, scanned.by_task, detection.abandoned_samples
+        ),
         # the pids come from the in-flight record rather than from the fleet,
         # because they answer a different question: a worker too busy to serve
         # its socket, and one that has not bound one yet, are both costing the
@@ -1290,7 +1331,7 @@ def _turn(
         if progress.live is not None
         else None
     )
-    answered = _signals(observed, fleet)
+    answered = _signals(observed, fleet, inflight)
     plan = plan_tuning(
         answered,
         ramp=resolve_samples_ramp(manifest, settings.pool),
@@ -1301,8 +1342,9 @@ def _turn(
         last_conn_step=history.last_conn_step,
         cpu=progress.live.usage.seconds if progress.live is not None else {},
         now=now,
-        absent=inflight.running_identifiers - {task.identifier for task in answered},
+        absent=_absent(inflight, fleet, answered),
         memory=memory,
+        dynamic=_dynamic_running(fleet, inflight),
     )
     if history.paused is not None:
         # a paused run makes no changes to itself, and a retune is a change --
@@ -1311,16 +1353,35 @@ def _turn(
         # baseline from before it
         plan = replace(plan, moves=[], proposals=[], lines=[])
 
-    # the dispositions fold once, for the table, the gate and the caveats: the
-    # marks not yet written are read off the applied fold, and the caveat that
-    # says *pending* must count the same samples the gate refuses over
-    folded = dispositions(
-        detection.batches,
-        anomalies,
-        _current_locations(observed),
-        reused,
-        applied=applied,
-    )
+    def reported(
+        anomalies: Anomalies, applied: Applied
+    ) -> tuple[Dispositions, list[Caveat]]:
+        """The dispositions and the caveats over one state of the journal.
+
+        Folded together, for the table, the gate and the report: the marks not yet written are read off the applied fold, and the caveat that says *not yet written* must count the same samples the gate refuses over. Every re-read of the journal later in the turn folds both again, so the two never describe different states.
+        """
+        folded = dispositions(
+            detection.batches,
+            anomalies,
+            _current_locations(observed),
+            reused,
+            applied=applied,
+            sight=detection.sight,
+        )
+        listed = caveats(
+            anomalies,
+            history.acknowledged,
+            detection.batches,
+            display_keys(progress),
+            _current_locations(observed),
+            _cleared(observed),
+            reused,
+            marks=folded.marks,
+            sight=detection.sight,
+        )
+        return folded, listed
+
+    folded, listed = reported(anomalies, applied)
 
     result = TendResult(
         summary=decision.summary,
@@ -1363,22 +1424,14 @@ def _turn(
         anomalies=anomalies,
         anomaly_pending=pending,
         dispositions=folded,
+        unwritable=detection.unwritable,
         stuck_cancel=_cancel_authority(settings.stuck_cancel),
         stuck_action=settings.stuck_action,
         retried=history.retried,
         observed=observed,
         acknowledged=dict(history.acknowledged),
         current_logs=_current_locations(observed),
-        caveats=caveats(
-            anomalies,
-            history.acknowledged,
-            detection.batches,
-            display_keys(progress),
-            _current_locations(observed),
-            _cleared(observed),
-            reused,
-            folded.pending,
-        ),
+        caveats=listed,
         signature=history.signature,
         launched=history.launched,
     )
@@ -1403,6 +1456,19 @@ def _turn(
     # executing turn, which is what keeps `reconcile` pure and `status` silent
     for warning in decision.warnings:
         steward_log(workspace.log, warning)
+    # a worker's row that names a log this turn did not observe. Said once per
+    # turn it happens rather than raised: a log opened after the directory was
+    # listed lands here for one turn and is not a fault, and a row that keeps
+    # landing here is a worker writing where the observation is not looking --
+    # which the operational log is the place to find
+    for row in fleet.unplaced:
+        if row.log_location:
+            steward_log(
+                workspace.log,
+                f"worker pid {row.pid} reports task {row.task} writing "
+                f"{row.log_location}, which is not a log this turn read from "
+                f"{log_dir}; its live figures were left out",
+            )
 
     acted = _act(workspace, manifest, log_dir, decision.actions, observed)
 
@@ -1415,6 +1481,15 @@ def _turn(
     # whatever did not land rather than double-counting what did
     for entry in pending:
         append_event(workspace.journal, entry.type, **entry.fields)
+        if entry.fields.get("outcome") == Outcome.UNWRITABLE.value:
+            steward_log(
+                workspace.log,
+                f"handed back for a fresh decision on {entry.fields['class']}: "
+                f"{entry.fields['detail']}",
+            )
+            # part of what happened to this run, which the history this turn
+            # writes reports (`history._describe`), so the journal is read again
+            acted.journalled = True
 
     # the standing pre-authorizations the shared path computed become ordinary
     # rulings now, before the applier reads the fold, so a pattern's ruling
@@ -1434,16 +1509,9 @@ def _turn(
         # `utc_now()` here would make `ruling_applied.for` name a ruling the
         # journal does not contain, and the next turn would apply it again
         anomalies = read_anomalies(read_journal(workspace.journal).events)
+        folded, listed = reported(anomalies, applied)
         result = replace(
-            result,
-            anomalies=anomalies,
-            dispositions=dispositions(
-                detection.batches,
-                anomalies,
-                _current_locations(observed),
-                reused,
-                applied=applied,
-            ),
+            result, anomalies=anomalies, dispositions=folded, caveats=listed
         )
 
     # the executor: warm requeues and landed invalidations, applied against the
@@ -1466,6 +1534,7 @@ def _turn(
         acted=acted,
         reused=reused,
         paused=history.paused is not None,
+        sight=detection.sight,
     )
     retuned = _retune(workspace, plan, acted)
 
@@ -1483,22 +1552,15 @@ def _turn(
         history = replace(history, events=_reread(workspace, history.events))
         # and the marks with it: a runner's application lands between turns,
         # but a signoff's own tend must see what this turn's re-read holds
-        result = replace(
-            result,
-            dispositions=dispositions(
-                detection.batches,
-                anomalies,
-                _current_locations(observed),
-                reused,
-                applied=read_applied(history.events),
-            ),
-        )
+        folded, listed = reported(anomalies, read_applied(history.events))
+        result = replace(result, dispositions=folded, caveats=listed)
     result = _projected(
         replace(
             result,
             spawned=acted.spawned,
             reaped=acted.reaped,
             archived=acted.archived,
+            archived_from=acted.archived_from,
             failures=acted.failures,
         ),
         observed,
@@ -1576,18 +1638,52 @@ def _turn(
     return result
 
 
-def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
+def _signals(
+    observed: ObservedTasks, fleet: LiveFleet, inflight: InFlight
+) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
-    Only the rows a worker answered for, because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out.
+    **The tasks a running worker was given, and of those the ones it reports running.** The loop steers the setpoints Steward chose, for work Steward handed out, and the one record of what was handed out is the worker record (`InFlight.running_identifiers`): a worker's tasks are fixed when it is spawned, and are read back from the process itself where the record was lost. So that record is the test, and no property of a log or of a task's state is. It puts on the tuned side every task of the manifest that is running, and a task that a relaunch dropped from the manifest while its worker runs on: its setpoint is still one Steward chose, and its samples hold sandboxes until the worker stops.
+
+    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). A worker also reports a row for each task that one of its tasks added to the eval, and no worker was given one of those. That holds for a task fed through a handle and for one added with a dataset of its own, which no log marks, and it holds in every state the log is in: kept with the run, held because its creator was dropped, or about to be archived as an orphan. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes.
+
+    Only while the worker reports the task running (`LiveTask.running`), because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out. A task its worker has finished and still lists is not running: its limiter is still registered with nothing under it, and a setpoint nothing runs under holds no sandbox, so it leaves the sum when the task ends and not when the worker exits (scheduling.md §3.7).
     """
+    given = inflight.running_identifiers
     rows: list[TaskSignals] = []
     for task in observed.tasks:
+        if task.identifier not in given:
+            continue
         live = fleet.tasks.get(task.identifier)
-        if live is None or live.unavailable is not None or not live.task_id:
+        if live is None or not live.running or not live.task_id:
             continue
         rows.append(signals(task.key, live))
     return rows
+
+
+def _absent(
+    inflight: InFlight, fleet: LiveFleet, answered: list[TaskSignals]
+) -> set[str]:
+    """The running tasks with no window this turn that still hold their last setpoint: a worker was given the task and did not report it.
+
+    A task its worker reports as finished is not one of them. It has no window because it has nothing left to run, so it is charged nothing.
+    """
+    read = {task.identifier for task in answered}
+    finished = {task.identifier for task in fleet.tasks.values() if task.finished}
+    return inflight.running_identifiers - read - finished
+
+
+def _dynamic_running(fleet: LiveFleet, inflight: InFlight) -> int:
+    """How many dynamic tasks a worker reports running, which the tuning block reports as left out.
+
+    The rows `_signals` leaves out for not being a task any running worker was given, so the count and the omission are two sides of one test: a row is tuned or it is counted here. Only while its worker says the task is running: a dynamic task its creator has finished with stays listed by its worker until the `eval()` call ends, and is not counted. A row is named by the log it writes (`_worker.live`), so a dynamic task is counted from the tend that first observes its log, and one added with a dataset of its own is not counted on a tend that finds its log already archived.
+    """
+    given = inflight.running_identifiers
+    return sum(
+        1
+        for task in fleet.tasks.values()
+        if task.running and task.identifier not in given
+    )
 
 
 def _retune(workspace: Workspace, plan: TuningPlan, acted: "_Acted") -> list[Move]:
@@ -1736,6 +1832,7 @@ class _Acted:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+    archived_from: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
 
     journalled: bool = False
@@ -1829,6 +1926,7 @@ def _carry_out(
                     archived=destination,
                 )
                 acted.archived.append(destination)
+                acted.archived_from.append(action.location)
                 acted.journalled = True
     except Exception as ex:
         _failed(workspace, acted, _describe(action), ex)
@@ -2474,14 +2572,16 @@ def _live(
 
     **Only the ones that are running, and only when some are.** The in-flight record already answers *is anything alive* for free, so a finished campaign — the common shape late on — pays nothing at all for the live columns. A worker that has not yet bound its control socket has no entry here either; it is in the window before its `eval_set()` boundary, where there is genuinely nothing to ask.
 
-    The observation comes along because a packed worker reports a row per task and names each one only by the log it is writing. That mapping is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary; without it every row of a packed worker is unnameable, and each of its tasks reads `finished` while it is still running.
+    The observation comes along because a worker reports a row per task, a dynamic task's included, and names each one only by the log it is writing. Which task each observed log belongs to is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary (`TasksByLog`); without it no row of a packed worker can be named, and each of its tasks reads `unmatched` with no live figures while it is still running.
     """
     targets = [
         LiveTarget(identifiers=worker.identifiers, pid=worker.pid, socket=worker.socket)
         for worker in inflight.running
         if worker.socket is not None
     ]
-    return read_fleet(targets, _locations(logs), known=known, stuck_after=stuck_after)
+    return read_fleet(
+        targets, TasksByLog.observed(logs), known=known, stuck_after=stuck_after
+    )
 
 
 def _fold_due(
@@ -2590,7 +2690,10 @@ def _findings(
     try:
         return (
             scan_findings(
-                scan_dir, scanners=scanners, attempts=scan_attempts(observed, logs)
+                scan_dir,
+                scanners=scanners,
+                attempts=scan_attempts(observed, logs),
+                beside=logs_beside_run(observed),
             ),
             folded_at,
         )
@@ -2619,6 +2722,24 @@ def _findings(
         )
 
 
+def _archived_evals(log_dir: str) -> Callable[[], frozenset[str]]:
+    """A reader of the eval id of every log in the run's archive, for placing a ruled sample (`placement.Sight.archived`).
+
+    The archive is not read on an ordinary turn. The reader is called only for a ruled sample whose log is not in the log directory while a file there cannot be read, where the archive is what says the sample's log is not that file. It reads the headers once however often it is called. A run with no archive has nothing in it, and a file in the archive whose header will not read names no log.
+    """
+
+    @cache
+    def read() -> frozenset[str]:
+        archived = observe_logs(archive_dir(log_dir))
+        return frozenset(
+            attempt.eval_id
+            for attempts in archived.attempts.values()
+            for attempt in attempts
+        )
+
+    return read
+
+
 def _current_locations(observed: ObservedTasks) -> dict[str, str]:
     """Task identifier to its current attempt's location, for the dispositions fold."""
     return {
@@ -2628,32 +2749,144 @@ def _current_locations(observed: ObservedTasks) -> dict[str, str]:
     }
 
 
+def logs_beside_run(observed: ObservedTasks) -> frozenset[str]:
+    """The logs in the directory that are not a log of one of the run's tasks, keyed the way a scan row names them (`_scan.findings.log_key`).
+
+    Every log of a task that is not counted: an orphan's and a dynamic task's. The complement of `_tend.detect.scan_attempts` among the logs that read, and what `scan_findings` is told so that it can tell a row about one of these (dropped) from a row naming a log that has left the directory (`ScanFindings.unplaced`). A log that would not read is in neither set, because nothing says which task it is a log of.
+    """
+    return frozenset(
+        log_key(attempt.location)
+        for task in observed.tasks
+        if not task.counted
+        for attempt in task.attempts
+    )
+
+
 def reused_samples(
-    observed: ObservedTasks, found: ScanFindings
+    observed: ObservedTasks,
+    found: ScanFindings,
+    uuids: Callable[[str], frozenset[str] | None],
 ) -> tuple[dict[str, frozenset[str]], frozenset[str]]:
-    """Per resumed task with scan rows, the sample uuids its current log actually holds — and the ones that would not read.
+    """Per task whose scan rows may name another log than its current one, the sample uuids its current log actually holds — and the ones that would not give them up.
 
-    **The one read this turn pays that no other part of it needs**, and it is gated twice so it stays a handful of logs rather than a directory. A task with **no superseded attempt** is skipped: its rows and its log name the same file, so the location test is already exact and a summaries read would buy nothing. A task with **no scan rows** is skipped for the same reason from the other side — nothing scan-shaped exists to be stranded, and its coverage is zero however it is computed.
+    A scan row is about a sample, and the sample's uuid is the only identity that survives a retry: the new log carries the samples that already succeeded under their original uuids, and their rows still name the file the scanner read them from. So whether such a row is about a sample in the results is answered by the uuids the task's current log holds.
 
-    What is left is the shape the hazard actually lives in: a task that was retried, whose new log carries the samples that already succeeded under their original uuids, whose scan rows still name the file the scanner read them from. Both readers of this take it — coverage's numerator and `in_results`' narrowing — because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
+    **Asked only where a row naming another log could change the answer** (`_rows_elsewhere`). For every other task each row names the current log, and the count of rows is already exact.
 
-    **A log that would not read is returned separately, because the two readers owe it opposite answers.** For the narrowing, absent is right: fall back to the location test, which loses nothing that was already found. For coverage it is the one thing that must not be treated as absent — absent means *this task was never resumed, so counting the rows is exact*, and here the rows are the union across attempts and counting them can report a run as fully scanned over samples it replaced.
+    **And the asking reads no settled log.** The uuids of a settled log are kept by the one summaries read that classifies it (`_evalset.instances.uuid_reader`), and a current log that has results is a settled one, so every task coverage counts is answered from what is already in hand. A log is read here only where classification has not covered it: a log still being written, whose task coverage does not count yet and whose uuids are for the narrowing of a finding on a sample its retry carried over; or a settled log whose summaries would not read when it was classified, which the turn reports as an unreadable log in its own right.
+
+    Both readers of this take it — coverage's numerator and `in_results`' narrowing — because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
+
+    **A log that would not read is returned separately, because the two readers owe it opposite answers.** For the narrowing, absent is right: fall back to the location test, which loses nothing that was already found. For coverage it is the one thing that must not be treated as absent — absent means *every row names the current log, so counting the rows is exact*, and here the rows are the union across attempts and counting them can report a run as fully scanned over samples it replaced.
+
+    Args:
+        observed: The log directory read against the manifest.
+        found: What the scan directory holds.
+        uuids: Reads the sample uuids a log holds, by its location, or `None` where they are not known and will not read.
 
     Returns:
-        The uuid sets that read, and the identifiers of the resumed tasks whose current log did not.
+        The uuid sets that are known, and the identifiers of the tasks that needed one and whose current log did not read.
     """
     reused: dict[str, frozenset[str]] = {}
     unverified: set[str] = set()
-    for task in observed.tasks:
-        if task.current is None or not task.superseded:
+    for task in observed.counted:
+        if task.current is None or not _rows_elsewhere(task, found):
             continue
-        if task.identifier not in found.recorded:
-            continue
-        if (uuids := sample_uuids(task.current.location)) is not None:
-            reused[task.identifier] = uuids
+        if (held := uuids(task.current.location)) is not None:
+            reused[task.identifier] = held
         else:
             unverified.add(task.identifier)
     return reused, frozenset(unverified)
+
+
+def _rows_elsewhere(task: TaskObservation, found: ScanFindings) -> bool:
+    """Whether a scan row that does not name this task's current log may be about a sample in it.
+
+    Two cases, and a task in neither has every one of its rows under its current log.
+
+    **An earlier attempt is in the directory and the task has rows.** The rows are filed under the task whichever of its logs they name (`ScanFindings.answered`), so they are the union across attempts: some may be about samples the current log replaced, and some about samples it reused.
+
+    **A scanner has rows naming a log that is not in the directory, and falls short of this task's samples on the rows filed under it.** A signoff archives a superseded attempt, and the rows of the samples a retry reused from it then name a log nothing in the directory accounts for (`ScanFindings.unplaced`). Any task that scanner has not fully answered for may be the one those rows are about, and the uuids its current log holds say whether it is. A task the scanner already covers in full is not asked, and neither is any task while no scanner has such rows, which is every tend of a run that has archived nothing it scanned.
+    """
+    assert task.current is not None
+    if task.superseded and task.identifier in found.recorded:
+        return True
+    landed = task.current.total_samples
+    return any(
+        found.unplaced[scanner] and len(answered.get(task.identifier, ())) < landed
+        for scanner, answered in found.answered.items()
+    )
+
+
+def scan_coverage(
+    observed: ObservedTasks,
+    scan_dir: str,
+    scanners: tuple[str, ...],
+    classed: ClassedCache,
+) -> tuple[Coverage, list[UnreadableLog]]:
+    """The run's scan coverage, read from the scan directory as it stands now — and every file that read could not open.
+
+    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows and prunes the rows of samples that are in no log left in the directory, so the turn's own figure, taken before it, can be out of date. The count goes through the same `reused_samples` and `coverage` as a turn's, so the signature and the turn count the same samples: those in the current log of each counted task.
+
+    **The sample uuids come from what the turn before it kept, not from the logs.** That turn classified every settled log and wrote the uuids of each into the classification cache, so a task's uuids are looked up there and no log is read (`_evalset.instances.uuid_reader`). A current log the cache has no entry for is read once, and only where a row naming another log could change its task's count (`reused_samples`): that is a log whose summaries would not read for that turn either, or a cache that was not written.
+
+    **The files that would not read are returned with the count, never dropped from it.** A scanner whose file would not read has no count (`Coverage.unread`), and a task whose current log would not give up its uuids has none either (`Coverage.unverified`). A caller about to record the coverage has to decide what an unread file means before it writes anything down: a turn raises an item over one and the gate refuses on it, and this read has no turn after it to do that.
+
+    Args:
+        observed: The observation the turn before the finalize read. Signoff's curation has moved superseded attempts out of the directory since, and the count does not depend on that: the current log of each counted task is never moved, and a row naming a log that has left is counted by the uuid of its sample, the same way whether this observation still lists that log or not.
+        scan_dir: The run's scan directory.
+        scanners: The scanner names this run records under.
+        classed: The classification cache as that turn left it (`_evalset.instances.read_classed_cache`).
+
+    Returns:
+        The coverage of the run's results by the rows the scan directory holds, and one entry for each file that would not read: a scanner's results, or the current log of a task whose coverage could not be checked without it.
+    """
+    found = scan_findings(
+        scan_dir,
+        scanners=scanners,
+        attempts={
+            log_key(attempt.location): attempt
+            for task in observed.counted
+            for attempt in task.attempts
+        },
+        beside=logs_beside_run(observed),
+    )
+    current = {
+        task.identifier: task.current
+        for task in observed.counted
+        if task.current is not None
+    }
+    kept = {
+        attempt.location: uuids
+        for attempt in current.values()
+        if (uuids := classed.uuids(attempt)) is not None
+    }
+    reused, unverified = reused_samples(
+        observed, found, uuid_reader(kept, sample_uuids)
+    )
+    covered = coverage(
+        observed,
+        found.answered,
+        unplaced=found.unplaced,
+        reused=reused,
+        unverified=unverified,
+        unread=found.unread,
+        scanning=True,
+    )
+    return (
+        covered,
+        [
+            *found.unreadable,
+            *(
+                UnreadableLog(
+                    location=current[identifier].location,
+                    reason="its sample summaries could not be read",
+                    what="a task's current log",
+                )
+                for identifier in covered.unverified
+            ),
+        ],
+    )
 
 
 def _cleared(observed: ObservedTasks) -> set[str]:
@@ -2705,18 +2938,6 @@ def _cancel_authority(
     if isinstance(stuck_cancel, list):
         return tuple(stuck_cancel)
     return None
-
-
-def _locations(logs: ObservedLogs) -> dict[str, str]:
-    """Log location to task identifier, for naming a packed worker's rows.
-
-    Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none.
-    """
-    return {
-        attempt.location: identifier
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-    }
 
 
 def _definition(workspace: Workspace, manifest: Manifest) -> Path:

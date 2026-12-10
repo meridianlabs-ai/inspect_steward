@@ -42,7 +42,7 @@ from inspect_steward._schedule import (
     resolve_samples_ramp,
 )
 
-from .._logs import SynthTask, synth_manifest, write_log
+from .._logs import SynthTask, synth_manifest, write_log, write_running_eval
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -1188,6 +1188,78 @@ def test_an_orphan_with_a_live_worker_is_left_entirely_alone(tmp_path: Path) -> 
     assert result.summary.archiving == 0
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A fed task, the kind of dynamic task Steward recognises, whose creator is a manifest task."""
+
+
+def test_a_dynamic_task_s_log_is_neither_archived_nor_run(tmp_path: Path) -> None:
+    """A fed log stays in the log directory beside its creator's log, and no worker is launched for it.
+
+    This holds whatever state the fed log ended in. Only its creator can send it samples, so an errored or unfinished fed log is not work for a worker.
+    """
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="boom", run_id="run-1")
+
+    result = reconcile(
+        manifest, InFlight(), observe_tasks(manifest, observe_logs(tmp_path)), pool=POOL
+    )
+
+    assert result.actions == []
+    assert result.summary.tasks == 1
+    assert result.summary.orphans == []
+    assert result.summary.states["dynamic"] == 1
+
+
+def test_a_dynamic_task_s_log_is_an_orphan_once_its_creator_leaves_the_manifest(
+    tmp_path: Path,
+) -> None:
+    """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log."""
+    removed = SynthTask("removed")
+    manifest = synth_manifest([TASK])
+    write_log(tmp_path, removed, run_id="run-1")
+    write_log(tmp_path, FED, run_id="run-1")
+
+    observed = observe_tasks(manifest, observe_logs(tmp_path))
+    result = reconcile(manifest, InFlight(), observed, pool=POOL)
+
+    assert {action.identifier for action in archives(result)} == {
+        removed.identifier,
+        FED.identifier,
+    }
+
+
+def test_a_dynamic_task_s_log_is_left_alone_while_its_dropped_creator_is_running(
+    tmp_path: Path,
+) -> None:
+    """A fed log is not archived before its creator's log is.
+
+    A launch that drops the creator asks its worker to stop, does not wait for it to exit, and tends straight away. In that tend the worker is alive and is still writing both logs. No worker is ever given a fed task, so the fed log is held through the worker its creator was given.
+    """
+    removed = SynthTask("removed")
+    manifest = synth_manifest([TASK])
+    write_running_eval(tmp_path, removed, run_id="run-1")
+    write_running_eval(tmp_path, FED, run_id="run-1")
+    observed = observe_tasks(manifest, observe_logs(tmp_path))
+
+    running = reconcile(
+        manifest, InFlight(running=[live(removed.identifier)]), observed, pool=POOL
+    )
+    exited = reconcile(manifest, InFlight(), observed, pool=POOL)
+
+    assert archives(running) == []
+    # one thing is still running, the task a worker was given; the fed log is
+    # held with it and is not a second thing running
+    assert running.summary.orphans_running == [removed.identifier]
+    assert running.summary.held_dynamic == {removed.identifier: [FED.identifier]}
+    assert {action.identifier for action in archives(exited)} == {
+        removed.identifier,
+        FED.identifier,
+    }
+    assert exited.summary.orphans_running == []
+    assert exited.summary.held_dynamic == {}
+
+
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:
     # reaping frees a slot the spawn may want, and archiving clears the
     # directory before anything new lands in it
@@ -1250,6 +1322,7 @@ def test_the_summary_counts_what_a_status_line_needs(tmp_path: Path) -> None:
         "complete": 1,
         "incomplete": 2,
         "missing": 1,
+        "dynamic": 0,
         "orphaned": 1,
     }
     assert result.summary.reasons["short"] == 1

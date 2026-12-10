@@ -75,6 +75,10 @@ steward ramp resume
 
 Note that `max_sandboxes` is a machine-wide budget that bounds the fleet-wide sum of sample setpoints, where workers start at a share of the budget instead of at 50. The budget is your definition's `max_sandboxes` if it sets one, otherwise what the sandbox provider reports (e.g. Docker's 2 * available CPUs). Elastic providers such as k8s have no limit.
 
+A dynamic task (a task that another task adds to the running eval, see [Log Directory](workflow.qmd#log-directory)) is not part of this: Steward tunes only the tasks it gave to a worker, so it does not retune a dynamic task's `max_samples` and does not count it against the budget, including while a task that was dropped from the definition is still running the dynamic tasks it added. This holds for a task added with a dataset of its own as well as for one fed through a handle. It starts at its own `max_samples` if it sets one, otherwise at the level its worker started with, and its sandboxes are bounded by its worker's own sandbox limit. With several workers, the sandboxes of dynamic tasks are therefore bounded per worker and not across the machine. While the ramp is on and the run is not paused, the tuning block says how many dynamic tasks are running (`3 dynamic tasks running — not tuned`); each has its own row in the task table in every run. A task added with a dataset of its own is the exception: Steward does not keep its log, so it has a row, and is counted, only at a tend that finds its log in the log directory.
+
+A task counts toward the budget while it is running. A worker that runs several tasks keeps listing the ones it has finished until it exits, and a finished task's `max_samples` is no longer counted.
+
 ## Worker Processes
 
 Steward runs each task in its own worker process. This provides two things:

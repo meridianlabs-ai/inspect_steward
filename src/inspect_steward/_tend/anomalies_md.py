@@ -12,11 +12,20 @@ The journal answers *was this run conducted properly*. A different reader asks a
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .._anomaly.model import SAMPLE_SHAPED, Anomalies, Anomaly, Disposition, Ruling
-from .._evalset.instances import InstanceBatch, in_results
+from .._anomaly.model import (
+    SAMPLE_SHAPED,
+    Anomalies,
+    Anomaly,
+    Disposition,
+    Ruling,
+    standing_effect,
+)
+from .._evalset.instances import InstanceBatch, ref_sample
 from .._workspace.journal import Ack
 from .items import STALLED, UNREADABLE, anomaly_name
+from .placement import Placer, Sight, placer
 from .progress import Progress, short_keys
+from .rulings import MarkCounts
 from .table import clip, plain_table
 
 HEADER = "<!-- Written by `steward tend`. Regenerated every turn; edits are lost. -->"
@@ -88,12 +97,18 @@ class Caveat:
     """`id:epoch` per member sample, or the attempts for a window with no sample population."""
 
     unnamed: int = 0
-    """Members the entry did not name — past `SAMPLES_NAMED`, or gone from the census."""
+    """Members the entry did not name — past `SAMPLES_NAMED`, or beyond the capped list of a window that recorded no refs."""
 
     kind: str = ""
 
     written: bool | None = None
-    """For an exclusion or a zero, whether every sample it covers carries it in the log; `None` for a decision that writes nothing."""
+    """For an exclusion or a zero, whether the journal records it as written for every sample it covers (`rulings.MarkCounts`); `None` for a decision that writes nothing."""
+
+    unseen: str = ""
+    """For a written exclusion or zero, the samples it was written for that this turn could not place, as counts with the reason for each (`2 in a log whose samples would not read (NAME)`); empty where every one was placed.
+
+    The turn's totals count a mark only on a sample it found in the results, so they do not count these, and the entry says so.
+    """
 
 
 def caveats(
@@ -104,23 +119,26 @@ def caveats(
     current: Mapping[str, str] = {},
     cleared: Collection[str] = (),
     reused: Mapping[str, frozenset[str]] = {},
-    pending: Mapping[str, int] = {},
+    *,
+    marks: Sequence[MarkCounts],
+    sight: Sight | None = None,
 ) -> list[Caveat]:
     """Every caveat the record carries, from both ways in.
 
     Accepted windows grouped by `(class, ruling instant)` — **the same key the executor applies on**: a class-scoped ruling closing two generations is one decision with one reason, so their refs, tasks and members are **merged**; two generations under two different rulings are two decisions, and merging *those* would file one operator's reasoning under another's.
 
-    **The counts are what reached the data, not what the window absorbed**, and the difference is the whole point of the document. Three samples that failed, were re-run, and failed again put six instances in one window — six failures over three samples, of which only the current attempt's three are in the results. Counting the window would print *6 samples excluded* three lines under a denominator line saying three, which is a footnote contradicting itself. So membership is narrowed to the current attempt exactly as `dispositions` narrows the errored cell, and the extra failures are reported as what they are.
+    **The counts are what reached the data, not what the window absorbed**, and the difference is the whole point of the document. Three samples that failed, were re-run, and failed again put six instances in one window — six failures over three samples, of which only the current attempt's three are in the results. Counting the window would print *6 samples excluded* three lines under a denominator line saying three, which is a footnote contradicting itself. So each sample a decision covers is placed by where its log is (`placement.placer`), the placing the mark writer and the signoff gate share, and the entry counts the samples that have not left the results.
 
     Args:
         anomalies: The fold — `accepted()` is the filter.
         acks: Acknowledgments, by item id. Those whose kind is in `MARKED` become caveats.
-        batches: The turn's census, joined against each window's refs for membership. Absent for a caller that has none, where the window's capped evidence stands in unnarrowed.
+        batches: The turn's census, which places a sample it holds in a current log.
         keys: Task identifier to the display key an operator reads. An identifier carries a content hash of the whole task, which is the right thing to key state on and the wrong thing to print in a sentence somebody quotes.
-        current: Task identifier to its current attempt's log location — the narrowing. Empty for a caller that has none, which then reports the window's own population.
+        current: Task identifier to its current attempt's log location.
         cleared: The subjects whose condition demonstrably no longer holds — a log that now reads, a task that has since completed. An acknowledgment names a condition rather than an instant, so one whose condition has cleared is not a caveat: a replaced upload reads, and a stalled task that later finished is in the numbers. Stated as what *cleared* rather than what stands, because a subject nothing here recognises must keep its caveat — dropping a footnote nobody asked to drop is the worse of the two mistakes.
         reused: Per resumed task, the sample uuids its current log holds — what keeps a scan finding on a reused sample in the entry that covers it.
-        pending: Per class, the marked samples not yet written into their log (`Dispositions.pending`) — what makes an exclusion's entry say *pending* until the runner lands it.
+        marks: Per `exclude` or `zero` decision, where the samples it covers stand (`Dispositions.marks`). An entry says *written* only where this records a write and nothing owed; a decision absent from it has no recorded write, and its entry says so.
+        sight: What the turn saw of every log in the directory (`detect.Detection.sight`), which places a sample the census holds no finding for. `None` for a caller that read no directory: nothing is placed, and each entry reports its window's own population.
 
     Returns:
         The caveats, oldest decision first.
@@ -135,10 +153,12 @@ def caveats(
             grouped[key] = _Group(anomaly=anomaly, ruling=ruling)
         else:
             group.absorb(anomaly)
+    place = placer(batches, current, reused, sight) if sight is not None else None
+    counted = {(counts.class_key, counts.ruled_at): counts for counts in marks}
     listed = [
         caveat
-        for group in grouped.values()
-        if (caveat := _caveat(group, batches, keys, current, reused, pending))
+        for decision, group in grouped.items()
+        if (caveat := _caveat(group, keys, current, counted.get(decision), place))
         is not None
     ]
     listed.sort(key=lambda caveat: (caveat.when, caveat.subject))
@@ -185,36 +205,57 @@ class _Group:
 
 def _caveat(
     group: _Group,
-    batches: Sequence[InstanceBatch],
     keys: Mapping[str, str],
     current: Mapping[str, str],
-    reused: Mapping[str, frozenset[str]] = {},
-    pending: Mapping[str, int] = {},
+    counts: MarkCounts | None,
+    place: Placer | None,
 ) -> Caveat | None:
     """One decision, as the entry an operator quotes — or nothing, where it left no mark after all.
 
-    **A decision that no longer touches the data is not a caveat**, which is the document's own filter applied to a case the state machine cannot see. A class accepted on one attempt, relaunched, and come home clean has an `accepted` window forever — that is what the fold records — but nothing of it is in the results, and a footnote saying *3 samples excluded* over samples that are not excluded is worse than no footnote. The decision itself is not lost: it is in the journal, and in *what happened*, which is where an acknowledgment with no mark ends up for the same reason.
+    **A decision that no longer touches the data is not a caveat**, which is the document's own filter applied to a case the state machine cannot see. A class accepted on one attempt, relaunched, and come home clean has an `accepted` window forever — that is what the fold records — but nothing of it is in the results, and a footnote saying *3 samples excluded* over samples that are not excluded is worse than no footnote. So an entry is dropped once every sample it covers has left the results, whatever the disposition. The decision itself is not lost: it is in the journal, and in *what happened*, which is where an acknowledgment with no mark ends up for the same reason.
     """
-    members, unnamed, affected = _members(group, batches, current, keys, reused)
+    members, unnamed, affected, holding = _members(group, current, keys, place)
     if affected == 0:
         return None
+    # the tasks the decision's samples are in now, where they were placed, in
+    # the window's own order: the window's list goes on naming a task whose
+    # samples were handed back or re-run
+    tasks = (
+        [
+            *(task for task in group.tasks if task in holding),
+            *sorted(holding.difference(group.tasks)),
+        ]
+        if holding is not None
+        else group.tasks
+    )
     return Caveat(
         subject=group.anomaly.class_key,
         what=_what(group, affected),
-        scope=_scope(group, affected, keys),
+        scope=_scope(group.anomaly.kind, tasks, affected, keys),
         why=group.ruling.reason,
         who=group.ruling.by,
         when=group.ruling.ts,
-        effect=group.anomaly.effect or f"accepted — {group.ruling.reason}",
+        # counted over what the decision covers now, so the sentence cannot
+        # disagree with the scope line above it after a hand-back or a re-run
+        effect=(
+            standing_effect(group.ruling, affected)
+            if group.ruling.effect
+            else f"accepted — {group.ruling.reason}"
+        ),
         decision=group.ruling.disposition.value,
-        where=_where([keys.get(task, task) for task in group.tasks]),
+        where=_where([keys.get(task, task) for task in tasks]),
         members=members,
         unnamed=unnamed,
         kind=group.anomaly.kind,
         written=(
-            pending.get(group.anomaly.class_key, 0) == 0
+            counts is not None and counts.written > 0 and counts.owed == 0
             if group.ruling.disposition in WRITTEN
             else None
+        ),
+        unseen=(
+            ", ".join(f"{count} {why}" for why, count in counts.unseen.items())
+            if counts is not None and group.ruling.disposition in WRITTEN
+            else ""
         ),
     )
 
@@ -224,12 +265,17 @@ WRITTEN = (Disposition.EXCLUDE, Disposition.ZERO)
 
 
 def written_phrase(caveat: Caveat) -> str:
-    """The clause that says whether a written decision has reached the log — empty for one that writes nothing."""
+    """The clause that says whether a written decision has reached the log — empty for one that writes nothing.
+
+    A decision that is written says so, and says which of its samples the totals do not count: those in a log the turn could not look into (`Caveat.unseen`). The sentence is otherwise printed beside totals that show nothing excluded, with no word on why the two differ.
+    """
     if caveat.written is None:
         return ""
-    return (
-        ", written into the log" if caveat.written else ", not yet written into the log"
-    )
+    if not caveat.written:
+        return ", not yet written into the log"
+    if caveat.unseen:
+        return f", written into the log; not counted in the totals: {caveat.unseen}"
+    return ", written into the log"
 
 
 def _what(group: _Group, affected: int) -> str:
@@ -275,14 +321,15 @@ def _what(group: _Group, affected: int) -> str:
     return line
 
 
-def _scope(group: _Group, affected: int, keys: Mapping[str, str] = {}) -> str:
+def _scope(
+    kind: str, tasks: Sequence[str], affected: int, keys: Mapping[str, str]
+) -> str:
     """How many, and where — in the names an operator reads rather than the ones state is keyed on.
 
     A task identifier carries a content hash of the whole task, which is exactly right for keying state and unreadable in a sentence somebody quotes into a write-up.
     """
-    tasks = [keys.get(task, task) for task in group.tasks]
-    unit = "sample" if group.anomaly.kind in SAMPLE_SHAPED else "attempt"
-    where = _where([f"`{task}`" for task in tasks])
+    unit = "sample" if kind in SAMPLE_SHAPED else "attempt"
+    where = _where([f"`{keys.get(task, task)}`" for task in tasks])
     return f"{affected} {unit}{'' if affected == 1 else 's'}{where}"
 
 
@@ -297,69 +344,57 @@ def _where(tasks: Sequence[str]) -> str:
 
 def _members(
     group: _Group,
-    batches: Sequence[InstanceBatch],
     current: Mapping[str, str],
     keys: Mapping[str, str],
-    reused: Mapping[str, frozenset[str]] = {},
-) -> tuple[tuple[str, ...], int, int]:
+    place: Placer | None,
+) -> tuple[tuple[str, ...], int, int, frozenset[str] | None]:
     """The samples this decision left in the data, named — and how many there are.
 
-    **From the census joined against the decision's refs**, never by taking a ref apart. A ref is composed in one place (`_evalset.instances`) and parsing it back here would make this a second reader of a format one writer owns — and a sample id is free dataset text, so the parse is guessable rather than certain.
-
-    **Narrowed to each task's current attempt**, which is what makes the count a statement about the results rather than about the window. A sample that failed, was re-run, and failed again contributes two refs and one row to the data; counting both would name three samples and claim six. Same predicate as `dispositions`, so the entry and the denominator line beneath the table cannot disagree.
+    **From where each sample the decision covers is** (`placement.placer`), which is the placing the mark writer and the signoff gate use, so the entry, the gate and the writer cannot disagree about which samples a decision still covers. A sample counts while it has not positively left the results: one in a current log, and one this turn could not place, which may be in a log nobody could read. A sample that failed, was re-run, and failed again contributes two refs and one row to the data; the superseded attempt's ref is out of the results and is not counted.
 
     **Identity is the task and the sample, never the sample alone.** A class key is an exception type and a raising frame, which says nothing about which task raised it — the scope line has always been able to read *across 4 tasks* — so two tasks that each lost `s0:1` are two rows. Keying the set on the sample id collapsed them into one, undercounting every class that spans tasks; where the group does span tasks, each member is qualified with the task a reader can find it in.
 
     A window whose kind has no sample population names its attempts instead, **narrowed the same way**: an accepted task failure whose attempt a relaunch superseded is not in the results, and an entry going on reporting it would put a hole in the footnotes that the data does not have. The attempt rather than the task is what is asked about, because a `score:zero` task is `COMPLETE` — its caveat is about which attempt the numbers came from, not about whether the task finished.
 
-    Where the census has nothing to say about the class — a curation moved the log, a departed worker's record aged out, or the caller has no census at all — the decision's own capped evidence stands in **unnarrowed**, and the entry is honest that the list is partial rather than pretending it is whole.
+    Where there is nothing to place the samples by — the caller read no directory, or the window recorded no refs — the decision's own capped evidence stands in **unnarrowed**, and the entry is honest that the list is partial rather than pretending it is whole.
 
     Returns:
-        The names, how many are not named, and how many samples the decision left in the data.
+        The names, how many are not named, how many samples the decision left in the data, and the tasks those samples are in — `None` where nothing was placed and the window's own list stands.
     """
     if group.anomaly.kind not in SAMPLE_SHAPED:
         if group.logs and current:
             live = tuple(log for log in group.logs if log in set(current.values()))
-            return live, 0, len(live)
-        return tuple(group.logs or group.tasks), 0, group.absorbed
-    census = [
-        instance
-        for batch in batches
-        if batch.class_key == group.anomaly.class_key
-        for instance in batch.instances
-    ]
-    if census:
-        members = {
-            (instance.task, f"{instance.sample_id}:{instance.epoch}")
-            for instance in census
-            if instance.ref in group.refs
-            and instance.sample_id
-            # a caller with no map narrows nothing, which is the honest answer
-            # for one that cannot tell a superseded attempt from a current one
-            and (not current or in_results(instance, current, reused))
-        }
-        # **an empty answer here is an answer**, and treating it as *the census
-        # is unavailable* resurrected the dead: a class accepted on one attempt,
-        # relaunched, and come home clean would go on reporting the failures of
-        # a superseded log as samples excluded from the data -- and the
-        # signature would name it as an exception it no longer has
+            return live, 0, len(live), None
+        return tuple(group.logs or group.tasks), 0, group.absorbed, None
+    if place is not None and group.refs:
+        members: set[tuple[str, str]] = set()
+        for ref in group.refs:
+            placed = place(group.anomaly.kind, ref, group.tasks)
+            sample = ref_sample(ref)
+            if placed.gone or sample is None or not sample[0]:
+                continue
+            members.add((placed.task, f"{sample[0]}:{sample[1]}"))
         spans = len({task for task, _ in members}) > 1
         listed = sorted(
-            f"{keys.get(task, task)}/{sample}" if spans else sample
+            f"{keys.get(task, task)}/{sample}" if spans and task else sample
             for task, sample in members
         )
         affected = len(listed)
+        # a sample in no log that could be read has no task to name, and the
+        # window's own list stands where none of the samples has one
+        holding = frozenset(task for task, _ in members if task) or None
     else:
-        # nothing was scanned for this class at all; the journal's capped list
-        # is what is left, and its count is the window's rather than the data's
+        # nothing places these samples; the journal's capped list is what is
+        # left, and its count is the window's rather than the data's
         listed = sorted(dict.fromkeys(group.samples))
         affected = group.absorbed
+        holding = None
     # **counted off what is affected rather than off the list**, which is the
     # only formula that stays true on the fallback: there the list is the
     # journal's capped evidence and the count is the window's, so the remainder
-    # is what the census can no longer name rather than what the cap dropped
+    # is what the cap dropped
     names = tuple(listed[:SAMPLES_NAMED])
-    return names, max(0, affected - len(names)), affected
+    return names, max(0, affected - len(names)), affected, holding
 
 
 def _from_ack(ack: Ack) -> Caveat:
