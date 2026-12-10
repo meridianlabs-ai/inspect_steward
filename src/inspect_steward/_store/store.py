@@ -6,7 +6,7 @@ A store is an index of completed logs keyed on inspect_ai's `task_identifier`, h
 
 **The marker is checked here rather than through flow's own `store_exists`, and the small duplication is the point.** Deciding *which* implementation to use must not require the implementation: a workspace with no `inspect_flow` installed still has to be able to tell a table from a directory, or the common case pays for the uncommon one. So a missing `[flow]` extra can only ever be reported against a store somebody deliberately built with flow, which is the wrinkle execution.md §5.6 otherwise has to keep explaining.
 
-**Reads unify and writes do not.** Publishing to a table appends a pointer; publishing to a directory copies the log. Both are *publication*, and a caller reporting what it did has to say which — so `Published` carries the act and not only the count. Withdrawal splits the same way and reaches the same place: a table drops the row, a directory *moves* the file into `withdrawn/`, which is `logs-archive/`'s idiom one level out — nothing is destroyed, and nothing that was superseded stays reusable. Both report, log by log, what the store was seen to do (`Withdrawn`), because the caller keeps a record of what it still has in each store and that record may only say what happened.
+**Reads unify and writes do not.** Publishing to a table appends a pointer; publishing to a directory copies the log. Both are *publication*, and a caller reporting what it did has to say which — so `Published` carries the act and not only the count. Withdrawal splits the same way and reaches the same place: a table drops the row, a directory *moves* the file into `withdrawn/`, which is `logs-archive/`'s idiom one level out — nothing is destroyed, and nothing that was superseded stays reusable.
 
 **Every method normalizes its failures to `StoreError`, including the ones nothing here raised.** This is the rare place a bare `except Exception` is the correct instrument rather than a shrug: the operations underneath run on fsspec backends that raise their own hierarchies — `botocore.exceptions.NoCredentialsError` for an S3 store on a machine with no credentials configured, which is an ordinary Tuesday rather than an exotic failure — and none of them are `OSError`. Every caller of this module has promised to degrade a store failure to a warning, and it makes those promises at two of the worst possible moments: after a launch has committed its manifest, and after a signoff has recorded its signature. A leaked provider exception at either point is a traceback where a sentence belonged.
 """
@@ -71,26 +71,6 @@ class Published:
     """
 
 
-@dataclass(frozen=True)
-class Withdrawn:
-    """What a withdrawal found and did, log by log.
-
-    **Every log handed over is in exactly one of the three**, by the location it was handed over under. The caller records the first two and goes on owing the third, so each has to be something the store was seen to do or to hold, and never an inference from nothing having been raised.
-    """
-
-    removed: tuple[str, ...] = ()
-    """Logs this call took out of the store: a file it moved into `withdrawn/`, a row that was in the table before the call and is not after it."""
-
-    absent: tuple[str, ...] = ()
-    """Logs the store does not hold, seen by looking in a store that is there: no file of that name at a directory's root, no row for that path in a table.
-
-    Nothing is left to withdraw for these, and a caller that went on owing them would later take out whatever another project had since put there under the same name. A store that could not be found, or a directory holding nothing at all, is not evidence of this (`LogStore.withdraw`).
-    """
-
-    failed: tuple[tuple[str, str], ...] = ()
-    """Logs the store still holds after the call, each with why. Still owed."""
-
-
 class LogStore(Protocol):
     """An index of completed logs, keyed on `task_identifier`."""
 
@@ -131,23 +111,20 @@ class LogStore(Protocol):
         """
         ...
 
-    def withdraw(self, locations: Sequence[str]) -> Withdrawn:
+    def withdraw(self, locations: Sequence[str]) -> None:
         """Take these logs back out of the store, so nothing reuses them.
 
         Called where a log an earlier signoff published is no longer the result: a superseded attempt, which signoff has usually just archived.
 
         **It has to actually remove them from reach, which an earlier version of this got wrong.** That version made the directory implementation a no-op, on the argument that `search` ranks by quality so a superseded copy would be outranked by whatever replaced it. It is not: quality is completed samples before recency, so a revoked four-sample result outranks the two-sample one that supersedes it, and the store goes on handing out the log this project explicitly withdrew. The directory therefore *moves* the file into `withdrawn/`, which is `logs-archive/`'s bargain one level out — reversible, nothing destroyed, and out of `search`'s reach because a store is read flat.
 
-        **It reports what it saw for each log rather than succeeding by not raising.** A store that is not where it was — a mount that is not mounted, a directory that was moved — holds none of these logs either, and reading that as *already gone* would end a withdrawal that never happened. So *absent* is only ever said of a store that is demonstrably there, and a log one implementation moved before another failed is reported as moved.
+        **Returns nothing, because neither implementation can honestly say how many.** Upstream's removal reports its count to its own display and not to its caller. Its success is that it did not raise.
 
         Args:
             locations: Logs that are no longer results, by the location they had in `logs/` when they were published. Matched into the store on the log's own filename, which is what publication put there.
 
-        Returns:
-            Which of the logs were taken out, which the store did not hold, and which it still holds.
-
         Raises:
-            StoreError: The store could not be found or opened, so nothing is known about any of the logs and nothing was done.
+            StoreError: The store could not be written.
         """
         ...
 
@@ -231,7 +208,6 @@ __all__ = [
     "LogStore",
     "Published",
     "StoreError",
-    "Withdrawn",
     "default_location",
     "open_store",
     "store_location",

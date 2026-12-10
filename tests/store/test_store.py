@@ -6,16 +6,13 @@ The dispatch is the whole of the `[flow]` question: a Delta table is read throug
 from pathlib import Path
 
 import pytest
-from inspect_ai._util.file import FileSystem
 from inspect_steward._store import (
     FLOW_STORE_MARKER,
     DirectoryStore,
     FlowTableStore,
     StoreError,
-    Withdrawn,
     copy,
     default_location,
-    directory,
     open_store,
     store_location,
 )
@@ -217,93 +214,14 @@ class TestADirectoryOfLogs:
             for one in store.search({ADDITION.identifier})[ADDITION.identifier]
         ] == [replacement.name]
 
-    def test_a_withdrawal_says_which_logs_it_moved(self, tmp_path: Path) -> None:
-        source = tmp_path / "logs"
-        landed = write_log(source, ADDITION)
+    def test_withdrawing_a_log_that_was_never_published_does_nothing(
+        self, tmp_path: Path
+    ) -> None:
         store = DirectoryStore(str(tmp_path / "store"))
-        store.publish([str(landed)])
 
-        outcome = store.withdraw([str(landed)])
+        store.withdraw([str(tmp_path / "logs" / "never-here.eval")])
 
-        assert outcome == Withdrawn(removed=(str(landed),))
-
-    def test_a_log_a_store_that_is_there_does_not_hold_is_absent(
-        self, tmp_path: Path
-    ) -> None:
-        # the store holds another log, so it is the store, and what it does
-        # not hold is not there to withdraw
-        source = tmp_path / "logs"
-        location = tmp_path / "store"
-        store = DirectoryStore(str(location))
-        store.publish([str(write_log(source, ECHO))])
-        never = str(source / "never-here.eval")
-
-        outcome = store.withdraw([never])
-
-        assert outcome == Withdrawn(absent=(never,))
-        assert not (location / "withdrawn").exists()
-
-    def test_a_log_an_interrupted_withdrawal_already_moved_is_absent(
-        self, tmp_path: Path
-    ) -> None:
-        # the move happened and nobody recorded it. The second call finds
-        # `withdrawn/` and nothing at the root, and moves nothing again
-        source = tmp_path / "logs"
-        landed = write_log(source, ADDITION)
-        location = tmp_path / "store"
-        store = DirectoryStore(str(location))
-        store.publish([str(landed)])
-        store.withdraw([str(landed)])
-
-        outcome = store.withdraw([str(landed)])
-
-        assert outcome == Withdrawn(absent=(str(landed),))
-        assert len(list((location / "withdrawn").iterdir())) == 1
-
-    @pytest.mark.parametrize("state", ["missing", "empty", "file"])
-    def test_a_store_that_is_not_there_is_refused_rather_than_read_as_empty(
-        self, tmp_path: Path, state: str
-    ) -> None:
-        # a store whose mount is not mounted is a missing directory or an
-        # empty one, and neither says anything about what the store holds
-        location = tmp_path / "store"
-        if state == "empty":
-            location.mkdir()
-        elif state == "file":
-            location.write_text("not a directory", encoding="utf-8")
-
-        with pytest.raises(StoreError, match="not a directory with anything in it"):
-            DirectoryStore(str(location)).withdraw([str(tmp_path / "a.eval")])
-
-        assert state == "file" or not (location / "withdrawn").exists()
-
-    def test_a_move_that_fails_is_one_log_s_failure(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # the logs that moved are reported as moved, so a caller records
-        # exactly those and goes on owing the one that did not
-        source = tmp_path / "logs"
-        first = write_log(source, ADDITION)
-        second = write_log(source, ECHO)
-        location = tmp_path / "store"
-        store = DirectoryStore(str(location))
-        store.publish([str(first), str(second)])
-        real = directory._free  # pyright: ignore[reportPrivateUsage]
-
-        def refuses_one(fs: FileSystem, destination: str, name: str) -> str:
-            if name == second.name:
-                raise PermissionError("the store said no")
-            return real(fs, destination, name)
-
-        monkeypatch.setattr(directory, "_free", refuses_one)
-        outcome = store.withdraw([str(first), str(second)])
-
-        assert outcome.removed == (str(first),)
-        assert outcome.absent == ()
-        assert [location for location, _ in outcome.failed] == [str(second)]
-        assert "the store said no" in outcome.failed[0][1]
-        assert (location / "withdrawn" / first.name).exists()
-        assert (location / second.name).exists()
+        assert not (tmp_path / "store" / "withdrawn").exists()
 
     def test_withdrawing_twice_leaves_nothing_searchable(self, tmp_path: Path) -> None:
         # **publish, withdraw, publish, withdraw** — what a re-signoff over a
@@ -504,50 +422,11 @@ class TestAFlowTable:
         store = FlowTableStore(location)
         store.publish([str(landed)])
 
-        outcome = store.withdraw([str(landed)])
+        store.withdraw([str(landed)])
 
-        assert outcome == Withdrawn(removed=(str(landed),))
         assert store.search({ADDITION.identifier}) == {}
         # a pointer removed and the log left exactly where it was
         assert landed.exists()
-
-    def test_a_log_the_table_has_no_row_for_is_absent(self, tmp_path: Path) -> None:
-        # read off the table itself: one row was there and is gone, and the
-        # other path never had one
-        location = self.table(tmp_path)
-        landed = write_log(tmp_path / "logs", ADDITION)
-        never = str(tmp_path / "logs" / "never-here.eval")
-        store = FlowTableStore(location)
-        store.publish([str(landed)])
-
-        first = store.withdraw([str(landed), never])
-        second = store.withdraw([str(landed)])
-
-        assert first == Withdrawn(removed=(str(landed),), absent=(never,))
-        assert second == Withdrawn(absent=(str(landed),))
-
-    def test_a_row_the_removal_left_behind_is_not_reported_as_removed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # upstream's removal returns nothing, so what it did is read from the
-        # table afterwards and never taken from its not having raised
-        deltalake = pytest.importorskip("inspect_flow._store.deltalake")
-        location = self.table(tmp_path)
-        landed = write_log(tmp_path / "logs", ADDITION)
-        store = FlowTableStore(location)
-        store.publish([str(landed)])
-
-        def removes_nothing(self: object, *args: object, **kwargs: object) -> None:
-            return None
-
-        monkeypatch.setattr(
-            deltalake.DeltaLakeStore, "remove_log_prefix", removes_nothing
-        )
-        outcome = store.withdraw([str(landed)])
-
-        assert outcome.removed == ()
-        assert [location for location, _ in outcome.failed] == [str(landed)]
-        assert set(store.search({ADDITION.identifier})) == {ADDITION.identifier}
 
     def test_a_log_that_will_not_read_is_stepped_over(self, tmp_path: Path) -> None:
         # by the time signoff publishes, the gate has refused over every

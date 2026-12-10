@@ -149,8 +149,6 @@ Reading from a store happens automatically once you configure one, at launch and
 steward signoff --by "norah" --publish
 ```
 
-A log you published can stop being a result, for example when a later launch runs its task again. A signoff that signs takes such logs back out of the store, with or without `--publish`, so that the store stops handing other projects a result you have replaced. If the store cannot be reached, the signoff warns and the withdrawal stays owed; run `steward signoff` again once the store is back.
-
 ## Options
 
 Steward's options go in `_steward.yaml` at the root of the workspace, or in the environment as `STEWARD_<OPTION>` in an `.env` file within the workspace or a parent directory.
