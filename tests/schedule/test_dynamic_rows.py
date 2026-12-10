@@ -14,7 +14,7 @@ from inspect_steward._cli.main import steward
 from inspect_steward._evalset.observe import RunMatch, TaskState
 from inspect_steward._tend import Progress, TendResult, status
 from inspect_steward._tend.progress import TaskProgress, display_keys, fleet_totals
-from inspect_steward._tend.render import collect_markdown, marks_note
+from inspect_steward._tend.render import collect_markdown, marks_note, status_markdown
 from inspect_steward._tend.table import progress_table
 from inspect_steward._workspace import RULING, Workspace, append_event, create_workspace
 
@@ -384,3 +384,54 @@ def test_two_dynamic_tasks_with_one_name_are_told_apart_wherever_they_are_named(
     assert f"nothing is proposed for {a}" in said[0].output
     assert "'rollouts' names 2 tasks" in said[1].output
     assert a in said[1].output and b in said[1].output
+
+
+def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
+    tmp_path: Path,
+) -> None:
+    """The terminal table, `status.md`, the `steward status` page and `steward collect` each mark a dynamic task's row `↳`, and each carries the totals line that says its samples are not the run's.
+
+    One dynamic task belongs to the run and one is kept only while a file cannot be read, so the line has both of its dynamic clauses. On the agent's page the mark is outside the backticks, where the key inside them is what a verb takes.
+    """
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
+    finished_rollouts(workspace, run_id="run-1", created=EARLY)
+    write_log(workspace.logs, SynthTask("strays", samples=5, fed=True), run_id="run-9")
+    write_unreadable(workspace.logs, name="stray", created="2026-08-01T00:00:00+00:00")
+
+    result = turn(workspace)
+
+    totals = (
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored · "
+        "1 dynamic task not counted until every log reads"
+    )
+    terminal = progress_table(result.progress)
+    assert [line.split()[0] for line in terminal[:3]] == ["✓", "↳", "↳"]
+    assert terminal[-1] == f"  mockllm/model · {totals}"
+    for page in (workspace.status.read_text(), status_markdown(result, header=False)):
+        assert "| `search` " in page
+        assert "| `↳ rollouts` " in page and "| `↳ strays` " in page
+        assert totals in page
+    collect = collect_markdown(result)
+    assert "| `search` " in collect
+    assert "| ↳ `rollouts` " in collect and "| ↳ `strays` " in collect
+    assert collect.count(totals) == 1
+
+
+def test_a_run_with_no_dynamic_task_has_no_mark_and_no_totals_line_in_collect(
+    tmp_path: Path,
+) -> None:
+    """The agent's page of a run with no dynamic task reads as it always has: no row is marked, and the totals line stays on the operator's page."""
+    create_workspace(tmp_path, git=False)
+    other = SynthTask("probe", samples=2)
+    workspace, _ = prepared(tmp_path, [CREATOR, other])
+    write_log(workspace.logs, CREATOR)
+    write_log(workspace.logs, other)
+
+    result = turn(workspace)
+
+    assert "4/4 samples · 100%" in workspace.status.read_text()
+    collect = collect_markdown(result)
+    assert "↳" not in collect
+    assert "samples ·" not in collect
