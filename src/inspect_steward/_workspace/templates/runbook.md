@@ -267,7 +267,7 @@ A smoke that fails twice is a stop. Notify it explicitly: nothing posts before t
 | disposition | it says | honest for |
 |---|---|---|
 | `rerun` | run these samples again | anything but `scanerror:`, and not samples of a dynamic task |
-| `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:`, and not samples in a dynamic task's log that never finished |
+| `exclude` | drop these samples from scoring: written into the log as unscored, with the reason | `error:`, `limit:`, `scan:`, and not samples in a log that will never finish: a dynamic task's log whose worker died, or the unfinished log of a task that was settled as it stands |
 | `zero` | score these samples as the task's scorer scores an empty attempt: Steward runs the scorer for them | `error:`, `limit:`, `scan:`, and not samples of a dynamic task |
 | `score` | score these samples as recorded | `error:`, `limit:`, `scan:` |
 | `accept` | the data stands, with a caveat the report carries (`--effect`) | anything but `error:` |
