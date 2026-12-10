@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.observe import RunMatch, TaskState
 from inspect_steward._tend import Progress, TendResult, status
+from inspect_steward._tend.items import KEPT_DYNAMIC, UNREADABLE
 from inspect_steward._tend.progress import TaskProgress, display_keys, fleet_totals
 from inspect_steward._tend.render import collect_markdown, marks_note, status_markdown
 from inspect_steward._tend.table import progress_table
@@ -223,7 +224,7 @@ def test_a_row_built_by_hand_is_in_one_population_at_most(
 def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_s_log(
     tmp_path: Path,
 ) -> None:
-    """A tend that cannot read a log archives no dynamic task's log on what the other logs say, and says on the unreadable file's item what is waiting.
+    """A tend that cannot read a log archives no dynamic task's log on what the other logs say, and an item says what is waiting on the unreadable file.
 
     One worker ran the creator, which the definition still names, and a task that was dropped since. On the tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's. Taken as proof, it would send the dynamic task's log to the archive, where only a launch brings it back, and its samples would be missing from every figure until then.
     """
@@ -240,19 +241,104 @@ def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_
     creator.write_bytes(whole)
     read = turn(workspace)
 
-    (unreadable,) = [item for item in failed.items if item.kind == "unreadable"]
+    (waiting,) = [item for item in failed.items if item.kind == KEPT_DYNAMIC]
     assert row(failed, fed).run_match is RunMatch.UNDETERMINED
     # the dropped task's own log is an orphan whatever else reads
     assert failed.summary.archiving == 1
-    assert (
-        "while it cannot be read, the log of 1 dynamic task stays in the log "
-        "directory and is counted nowhere"
-    ) in unreadable.summary
+    assert waiting.summary.startswith(
+        "the log of 1 dynamic task stays in the log directory and is counted "
+        f"nowhere while {creator.name} cannot be read, because that file may be "
+        "the log of a task it ran with"
+    )
     assert [Path(location).name for location in read.archived] == [left.name]
     assert row(read, fed).run_match is RunMatch.MATCHED
     assert fleet_totals(read.progress) == (
         "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     )
+
+
+@pytest.mark.parametrize(
+    ("dynamic", "acknowledged", "said"),
+    [
+        pytest.param(0, None, [UNREADABLE], id="no_log_is_kept"),
+        pytest.param(2, None, [KEPT_DYNAMIC, UNREADABLE], id="file_not_acknowledged"),
+        pytest.param(2, "before", [KEPT_DYNAMIC], id="file_acknowledged_before"),
+        pytest.param(2, "while", [KEPT_DYNAMIC], id="file_acknowledged_while_kept"),
+    ],
+)
+def test_the_logs_kept_for_an_unreadable_file_are_said_whatever_was_acknowledged_of_the_file(
+    dynamic: int,
+    acknowledged: str | None,
+    said: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """That a file does not read and that dynamic task logs are kept for it are two items, so an acknowledgment of the file neither hides the kept logs nor records them.
+
+    A stray file in the directory never reads. A relaunch then drops the creator, whose log is archived as an orphan's, and its dynamic tasks' logs are kept for the stray file. The file's item says only that the file did not read, in every case, and the kept logs' item is open until it is acknowledged itself.
+    """
+    create_workspace(tmp_path, git=False)
+    plain = SynthTask("addition", samples=2)
+    workspace, _ = prepared(tmp_path, [plain, CREATOR])
+    monkeypatch.chdir(workspace.root)
+    write_log(workspace.logs, plain)
+    write_log(workspace.logs, CREATOR, run_id="run-1")
+    for call in range(dynamic):
+        write_log(
+            workspace.logs,
+            SynthTask("rollouts", args={"call": call}, samples=3, fed=True),
+            run_id="run-1",
+        )
+    stray = write_unreadable(workspace.logs, name="stray", created=EARLY)
+    plainly = f"{stray.name} could not be read as a log (ValueError: "
+
+    def acknowledge(kind: str) -> str:
+        done = CliRunner().invoke(
+            steward,
+            ["ack", f"{kind}:{stray.name}", "--by", "operator", "--reason", "r"],
+        )
+        assert done.exit_code == 0, done.output
+        return done.output
+
+    def about_the_file(result: TendResult) -> list[str]:
+        return [
+            item.kind
+            for item in result.items
+            if item.kind in (KEPT_DYNAMIC, UNREADABLE)
+        ]
+
+    before = turn(workspace)
+    recorded = acknowledge(UNREADABLE) if acknowledged == "before" else ""
+    prepared(tmp_path, [plain])
+    kept = turn(workspace)
+    if acknowledged == "while":
+        recorded = acknowledge(UNREADABLE)
+    after = turn(workspace)
+
+    assert about_the_file(before) == [UNREADABLE]
+    assert [
+        item.summary.startswith(plainly) and "dynamic" not in item.summary
+        for result in (before, kept, after)
+        for item in result.items
+        if item.kind == UNREADABLE
+    ] == [True] * (3 if acknowledged is None else 1 if acknowledged == "before" else 2)
+    assert "dynamic" not in recorded
+    assert about_the_file(after) == said
+    if dynamic:
+        (waiting,) = [item for item in after.items if item.kind == KEPT_DYNAMIC]
+        assert waiting.id in kept.appeared
+        assert waiting.summary == (
+            "the logs of 2 dynamic tasks stay in the log directory and are counted "
+            f"nowhere while {stray.name} cannot be read, because that file may be "
+            "the log of a task they ran with; once every log reads or the "
+            "unreadable ones are moved out, a tend counts them with the run or "
+            "archives them as a dropped task's, and a signoff that goes ahead "
+            "without the unreadable ones archives them"
+        )
+        acknowledge(KEPT_DYNAMIC)
+        assert about_the_file(turn(workspace)) == [
+            kind for kind in said if kind != KEPT_DYNAMIC
+        ]
 
 
 @pytest.mark.parametrize(
