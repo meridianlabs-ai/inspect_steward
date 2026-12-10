@@ -131,7 +131,7 @@ def rendered(
             batches or [],
             {},
             current or {},
-            marks={},
+            marks=(),
             sight=sight,
         )
     )
@@ -170,7 +170,7 @@ def test_a_resolved_window_is_not_a_caveat() -> None:
         window(state=AnomalyState.RESOLVED, disposition=Disposition.RERUN), ruling=None
     )
 
-    assert caveats(Anomalies(settled=(resolved,)), {}, marks={}) == []
+    assert caveats(Anomalies(settled=(resolved,)), {}, marks=()) == []
     assert "No caveats" in rendered(Anomalies(settled=(resolved,)))
 
 
@@ -252,8 +252,8 @@ def test_two_generations_under_one_ruling_are_one_entry_and_two_are_two() -> Non
         settled=(window(), replace(window(ts="2026-08-31T09:00:00Z"), generation=2))
     )
 
-    assert len(caveats(shared, {}, marks={})) == 1
-    assert len(caveats(separate, {}, marks={})) == 2
+    assert len(caveats(shared, {}, marks=())) == 1
+    assert len(caveats(separate, {}, marks=())) == 2
 
 
 def test_a_merged_entry_carries_every_generation_the_decision_covered() -> None:
@@ -279,7 +279,7 @@ def test_a_merged_entry_carries_every_generation_the_decision_covered() -> None:
         {},
         census(instance("s0"), instance("s1"), elsewhere),
         current=LIVE,
-        marks={},
+        marks=(),
         sight=Sight(),
     )
 
@@ -321,7 +321,7 @@ def test_one_sample_id_in_two_tasks_is_two_samples() -> None:
             )
         ],
         current=LIVE,
-        marks={},
+        marks=(),
         sight=Sight(),
     )
 
@@ -351,7 +351,7 @@ def test_a_decision_the_relaunch_left_behind_is_no_longer_a_caveat() -> None:
         {},
         census(*superseded),
         current={"probe@openai/gpt-4o": "logs/second.eval"},
-        marks={},
+        marks=(),
         sight=Sight(),
     )
 
@@ -382,10 +382,10 @@ def test_an_accepted_task_failure_a_relaunch_replaced_is_not_a_caveat() -> None:
     settled = Anomalies(settled=(failed,))
 
     assert caveats(
-        settled, {}, current={"probe@openai/gpt-4o": "logs/a.eval"}, marks={}
+        settled, {}, current={"probe@openai/gpt-4o": "logs/a.eval"}, marks=()
     )
     assert (
-        caveats(settled, {}, current={"probe@openai/gpt-4o": "logs/b.eval"}, marks={})
+        caveats(settled, {}, current={"probe@openai/gpt-4o": "logs/b.eval"}, marks=())
         == []
     )
 
@@ -401,13 +401,13 @@ def test_an_acknowledgment_whose_condition_cleared_is_not_a_caveat() -> None:
     """
     disposed = {"unreadable:x": ack(UNREADABLE)}
 
-    assert caveats(Anomalies(), disposed, marks={}) != []
+    assert caveats(Anomalies(), disposed, marks=()) != []
     assert (
-        caveats(Anomalies(), disposed, cleared={"probe@openai/gpt-4o"}, marks={}) == []
+        caveats(Anomalies(), disposed, cleared={"probe@openai/gpt-4o"}, marks=()) == []
     )
     # and a subject this cannot place keeps its caveat: losing a footnote
     # nobody asked to lose is the worse of the two mistakes
-    assert caveats(Anomalies(), disposed, cleared={"something else"}, marks={}) != []
+    assert caveats(Anomalies(), disposed, cleared={"something else"}, marks=()) != []
 
 
 def test_the_effect_counts_this_ruling_and_not_the_whole_class() -> None:
@@ -457,7 +457,7 @@ def test_the_counts_are_what_reached_the_data_not_what_the_window_absorbed() -> 
         {},
         census(*old, *new),
         current={"probe@openai/gpt-4o": "logs/second.eval"},
-        marks={},
+        marks=(),
         sight=Sight(),
     )
 
@@ -498,7 +498,7 @@ def test_an_accepted_scan_failure_says_the_scan_failed_and_not_the_sample() -> N
         [batch],
         {},
         {"probe@openai/gpt-4o": "logs/a.eval"},
-        marks={},
+        marks=(),
         sight=Sight(),
     )
 
@@ -525,7 +525,7 @@ def test_an_acknowledged_propagation_failure_does_not() -> None:
     caveat saying otherwise would be a caveat list growing by accident — which
     is a caveat list nobody trusts.
     """
-    assert caveats(Anomalies(), {"sync_failed:x": ack(SYNC_FAILED)}, marks={}) == []
+    assert caveats(Anomalies(), {"sync_failed:x": ack(SYNC_FAILED)}, marks=()) == []
 
 
 def test_an_acknowledged_unreadable_log_moves_the_denominator() -> None:
@@ -542,7 +542,7 @@ def test_the_status_line_and_the_entry_describe_the_same_caveat() -> None:
     part that must not differ.
     """
     accepted = Anomalies(settled=(window(),))
-    (caveat,) = caveats(accepted, {}, marks={})
+    (caveat,) = caveats(accepted, {}, marks=())
 
     line = caveat_line(caveat)
     document = rendered(accepted)
@@ -775,22 +775,26 @@ def test_an_acknowledged_stall_survives_into_the_file(tmp_path: Path) -> None:
     [
         # no record of this decision at all is no record of a write
         (None, ", not yet written into the log"),
-        (MarkCounts(written=2), ", written into the log"),
-        (MarkCounts(written=1, waiting=1), ", not yet written into the log"),
+        ({"written": 2}, ", written into the log"),
+        ({"written": 1, "waiting": 1}, ", not yet written into the log"),
         (
-            MarkCounts(written=1, hidden={"in a log that has not finished (a)": 1}),
+            {"written": 1, "hidden": {"in a log that has not finished (a)": 1}},
             ", not yet written into the log",
         ),
     ],
 )
 def test_an_exclusion_reads_as_written_only_on_a_record_of_the_write(
-    counts: MarkCounts | None, phrase: str
+    counts: dict[str, Any] | None, phrase: str
 ) -> None:
     """The entry says written only where every sample still owed a mark has a recorded write."""
     decision = Anomalies(settled=(window(disposition=Disposition.EXCLUDE),))
 
     (entry,) = caveats(
-        decision, {}, marks={} if counts is None else {(CLASS, RULED_AT): counts}
+        decision,
+        {},
+        marks=()
+        if counts is None
+        else (MarkCounts(class_key=CLASS, ruled_at=RULED_AT, **counts),),
     )
 
     assert written_phrase(entry) == phrase

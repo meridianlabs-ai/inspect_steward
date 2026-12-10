@@ -15,7 +15,7 @@ Orphaned tasks are skipped whole — their logs are leaving, not failing — and
 
 **A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
 
-**No mark can be written into an unfinished log that will never finish** (`Detection.unwritable`). Steward never rewrites an unfinished log, so an `exclude` or a `zero` is refused for a sample in one, and one ruled while the log was still being written is handed back for a fresh decision (`_anomaly.fold.absorb`). Two kinds of log are in that state: an abandoned log, and the unfinished log of a manifest task that an operator has settled as it stands (`_unwritable`).
+**No mark can be written into an unfinished log that will never finish** (`Detection.unwritable`). Steward never rewrites an unfinished log, so an `exclude` or a `zero` is never carried out for a sample in one: the sample is handed back for a fresh decision (`_anomaly.fold.absorb`), and a ruling that would cover no other sample is refused (`_anomaly.fold.mark_reach`). Two kinds of log are in that state: an abandoned log, and the unfinished log of a manifest task that an operator has settled as it stands (`_unwritable`).
 
 **The census holds findings, and `Sight` holds where every log is.** A ruling is about samples, and a ruled sample can have no finding in the census while it is still in the results: its log is unfinished, would not read, or its scan row is missing. Whatever acts on a ruling or reports one places each ruled sample by where its log is (`_tend.placement`), so detection returns what it saw of every log in the directory (`Detection.sight`) and no reader infers anything from an instance being absent.
 """
@@ -25,7 +25,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .._anomaly.fold import TaskHealth, UnwritableLog
-from .._anomaly.model import Anomalies
 from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
@@ -44,7 +43,6 @@ from .._evalset.instances import (
     InstanceBatch,
     SampleCounts,
     classed_instances,
-    ref_eval,
     sample_uuids,
 )
 from .._evalset.observe import (
@@ -89,33 +87,6 @@ class Detection:
 
     sight: Sight
     """What this turn saw of every log in the directory (`placement.Sight`), which places a ruled sample the census does not hold."""
-
-    def stranded(self, anomalies: Anomalies) -> dict[str, dict[str, str]]:
-        """Per class, the samples in a log no mark can be written into: each one's ref, to the task whose log it is.
-
-        By ref and not by class, because what refuses an `exclude` or a `zero` is a sample the ruling would cover being in a log nothing can be written into (`_anomaly.fold.unwritable_tasks`). A class key outlives its windows, and a sample that an earlier window of the class already settled must not refuse a mark for a later window that does not hold it.
-
-        A sample's ref names the log it was read from (`_evalset.instances.ref_eval`), which is what places it here. So the samples are the census's and those of every window the journal holds: the unfinished log of a manifest task is not read, and its samples are in the census only on the turns its worker reported errors.
-
-        Args:
-            anomalies: The fold of the journal, whose windows hold the refs of the samples already absorbed.
-        """
-        refs: dict[str, set[str]] = {}
-        for batch in self.batches:
-            refs.setdefault(batch.class_key, set()).update(
-                instance.ref for instance in batch.instances
-            )
-        for anomaly in (*anomalies.open, *anomalies.settled):
-            refs.setdefault(anomaly.class_key, set()).update(
-                anomaly.refs, anomaly.failed_refs
-            )
-        stranded: dict[str, dict[str, str]] = {}
-        for class_key, listed in refs.items():
-            for ref in sorted(listed):
-                log = self.unwritable.get(ref_eval(ref))
-                if log is not None:
-                    stranded.setdefault(class_key, {})[ref] = log.task
-        return stranded
 
 
 def detect(

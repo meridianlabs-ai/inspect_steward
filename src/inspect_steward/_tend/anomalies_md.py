@@ -104,6 +104,12 @@ class Caveat:
     written: bool | None = None
     """For an exclusion or a zero, whether the journal records it as written for every sample it covers (`rulings.MarkCounts`); `None` for a decision that writes nothing."""
 
+    unseen: str = ""
+    """For a written exclusion or zero, the samples it was written for that this turn could not place, as counts with the reason for each (`2 in a log whose samples would not read (NAME)`); empty where every one was placed.
+
+    The turn's totals count a mark only on a sample it found in the results, so they do not count these, and the entry says so.
+    """
+
 
 def caveats(
     anomalies: Anomalies,
@@ -114,7 +120,7 @@ def caveats(
     cleared: Collection[str] = (),
     reused: Mapping[str, frozenset[str]] = {},
     *,
-    marks: Mapping[tuple[str, str], MarkCounts],
+    marks: Sequence[MarkCounts],
     sight: Sight | None = None,
 ) -> list[Caveat]:
     """Every caveat the record carries, from both ways in.
@@ -148,10 +154,12 @@ def caveats(
         else:
             group.absorb(anomaly)
     place = placer(batches, current, reused, sight) if sight is not None else None
+    counted = {(counts.class_key, counts.ruled_at): counts for counts in marks}
     listed = [
         caveat
-        for group in grouped.values()
-        if (caveat := _caveat(group, keys, current, marks, place)) is not None
+        for decision, group in grouped.items()
+        if (caveat := _caveat(group, keys, current, counted.get(decision), place))
+        is not None
     ]
     listed.sort(key=lambda caveat: (caveat.when, caveat.subject))
     listed.extend(
@@ -199,7 +207,7 @@ def _caveat(
     group: _Group,
     keys: Mapping[str, str],
     current: Mapping[str, str],
-    marks: Mapping[tuple[str, str], MarkCounts],
+    counts: MarkCounts | None,
     place: Placer | None,
 ) -> Caveat | None:
     """One decision, as the entry an operator quotes — or nothing, where it left no mark after all.
@@ -209,7 +217,6 @@ def _caveat(
     members, unnamed, affected, holding = _members(group, current, keys, place)
     if affected == 0:
         return None
-    counts = marks.get((group.anomaly.class_key, group.ruling.ts))
     # the tasks the decision's samples are in now, where they were placed, in
     # the window's own order: the window's list goes on naming a task whose
     # samples were handed back or re-run
@@ -245,6 +252,11 @@ def _caveat(
             if group.ruling.disposition in WRITTEN
             else None
         ),
+        unseen=(
+            ", ".join(f"{count} {why}" for why, count in counts.unseen.items())
+            if counts is not None and group.ruling.disposition in WRITTEN
+            else ""
+        ),
     )
 
 
@@ -253,12 +265,17 @@ WRITTEN = (Disposition.EXCLUDE, Disposition.ZERO)
 
 
 def written_phrase(caveat: Caveat) -> str:
-    """The clause that says whether a written decision has reached the log — empty for one that writes nothing."""
+    """The clause that says whether a written decision has reached the log — empty for one that writes nothing.
+
+    A decision that is written says so, and says which of its samples the totals do not count: those in a log the turn could not look into (`Caveat.unseen`). The sentence is otherwise printed beside totals that show nothing excluded, with no word on why the two differ.
+    """
     if caveat.written is None:
         return ""
-    return (
-        ", written into the log" if caveat.written else ", not yet written into the log"
-    )
+    if not caveat.written:
+        return ", not yet written into the log"
+    if caveat.unseen:
+        return f", written into the log; not counted in the totals: {caveat.unseen}"
+    return ", written into the log"
 
 
 def _what(group: _Group, affected: int) -> str:

@@ -16,6 +16,7 @@ from inspect_steward._anomaly.applied import (
     Applied,
     read_applied,
 )
+from inspect_steward._anomaly.fold import UnwritableLog
 from inspect_steward._anomaly.model import (
     Anomalies,
     Anomaly,
@@ -528,7 +529,7 @@ def absorbing(**kwargs: Any) -> Anomalies:
 
 def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
     pending, notes = policy_rulings(
-        absorbing(), {"error:*Timeout*": "rerun"}, stranded={}
+        absorbing(), {"error:*Timeout*": "rerun"}, unwritable={}
     )
 
     (entry,) = pending
@@ -542,7 +543,7 @@ def test_a_matching_pattern_becomes_an_ordinary_ruling_by_policy() -> None:
 
 def test_the_first_pattern_wins_in_file_order() -> None:
     pending, _ = policy_rulings(
-        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, stranded={}
+        absorbing(), {"error:*": "exclude", "error:*Timeout*": "rerun"}, unwritable={}
     )
 
     (entry,) = pending
@@ -553,7 +554,7 @@ def test_the_first_pattern_wins_in_file_order() -> None:
 
 def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
     pending, notes = policy_rulings(
-        absorbing(substrate=True), {"error:*": "rerun"}, stranded={}
+        absorbing(substrate=True), {"error:*": "rerun"}, unwritable={}
     )
 
     assert pending == []
@@ -579,7 +580,7 @@ def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
     pending, notes = policy_rulings(
         absorbing(tasks=("rollouts",), dynamic=dynamic),
         {"error:*": action},
-        stranded={},
+        unwritable={},
     )
 
     assert [entry.fields["disposition"] for entry in pending] == [action] * granted
@@ -606,35 +607,55 @@ def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
     one = replace(window(state=AnomalyState.OPEN, kind="limit"), class_key=key)
     anomalies = Anomalies(open=(replace(one, dynamic=dynamic),))
 
-    pending, _ = policy_rulings(anomalies, {pattern: "score"}, stranded={})
+    pending, _ = policy_rulings(anomalies, {pattern: "score"}, unwritable={})
 
     assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
+STUCK = "dead:s1:1:u-s1"
+"""A sample in a log its worker left unfinished."""
+
+FINISHED = "done:s2:1:u-s2"
+"""A sample of the same class in a log that finished."""
+
+
 @pytest.mark.parametrize(
-    ("action", "covered", "granted"),
+    ("action", "refs", "granted", "effect"),
     [
-        ("exclude", True, False),
-        ("zero", True, False),
-        ("score", True, True),
-        # the class's sample in the abandoned log is one an earlier window
+        # every sample the mark would cover is in the unfinished log
+        ("exclude", {STUCK}, False, ""),
+        ("zero", {STUCK}, False, ""),
+        # a ruling that writes nothing into a log is carried out wherever the
+        # samples are
+        ("score", {STUCK}, True, "1 sample scored as recorded"),
+        # the mark is granted for the sample it can be written for, and its
+        # effect counts that one
+        ("exclude", {STUCK, FINISHED}, True, "1 sample excluded from scoring"),
+        ("zero", {STUCK, FINISHED}, True, "1 sample scored zero"),
+        # the class's sample in the unfinished log is one an earlier window
         # settled, and a ruling on the open window does not cover it
-        ("exclude", False, True),
-        ("zero", False, True),
+        ("exclude", {FINISHED}, True, "1 sample excluded from scoring"),
+        ("zero", {FINISHED}, True, "1 sample scored zero"),
     ],
 )
-def test_a_standing_mark_is_declined_for_samples_it_would_cover_in_an_abandoned_log(
-    action: str, covered: bool, granted: bool
+def test_a_standing_mark_is_granted_for_the_samples_it_can_be_written_for(
+    action: str, refs: set[str], granted: bool, effect: str
 ) -> None:
-    """Nothing can be written into a log its worker left unfinished. Recorded, the mark would be handed back into a new window that the pattern matches again. What declines it is a sample the open window holds, never the class having had one."""
-    stuck = inst("s1").ref
-    anomalies = absorbing(refs=frozenset({stuck if covered else inst("s2").ref}))
-
-    pending, notes = policy_rulings(
-        anomalies, {"error:*": action}, stranded={CLASS: {stuck: "rollouts"}}
+    """Nothing can be written into a log its worker left unfinished. A mark is granted while it can be written for one sample of the open window, and the others are handed back. It is declined once it can be written for none: recorded, all of it would be handed back into a new window that the pattern matches again. What decides is the samples the open window holds, never the class having had one in such a log."""
+    held = replace(
+        window(state=AnomalyState.OPEN, refs=frozenset(refs)),
+        evidence=Evidence(count=len(refs), tasks=(IDENT,)),
     )
 
-    assert [entry.fields["disposition"] for entry in pending] == [action] * granted
+    pending, notes = policy_rulings(
+        Anomalies(open=(held,)),
+        {"error:*": action},
+        unwritable={"dead": UnwritableLog(task="rollouts", location="logs/dead.eval")},
+    )
+
+    assert [
+        (entry.fields["disposition"], entry.fields["effect"]) for entry in pending
+    ] == [(action, effect)] * granted
     assert ["rollouts" in note for note in notes] == [True] * (not granted)
 
 
@@ -648,7 +669,7 @@ def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
         ),
     )
 
-    pending, notes = policy_rulings(history, {"error:*": "rerun"}, stranded={})
+    pending, notes = policy_rulings(history, {"error:*": "rerun"}, unwritable={})
 
     assert pending == []
     (note,) = notes
@@ -666,14 +687,14 @@ def test_a_pending_authorized_rerun_makes_the_pattern_wait_silently() -> None:
         )
     )
 
-    pending, notes = policy_rulings(both, {"error:*": "rerun"}, stranded={})
+    pending, notes = policy_rulings(both, {"error:*": "rerun"}, unwritable={})
 
     assert (pending, notes) == ([], [])
 
 
 def test_a_grant_the_kind_cannot_honestly_carry_is_declined() -> None:
     pending, notes = policy_rulings(
-        absorbing(kind="task"), {"error:*": "exclude"}, stranded={}
+        absorbing(kind="task"), {"error:*": "exclude"}, unwritable={}
     )
 
     assert pending == []
@@ -977,6 +998,11 @@ def test_two_rulings_that_disagree_about_one_sample_settle_on_the_exclusion() ->
     assert (fold.marked("excluded", [IDENT]), fold.marked("zeroed", [IDENT])) == (1, 0)
 
 
+def counted(class_key: str = CLASS, **counts: Any) -> MarkCounts:
+    """Where the samples of the one `exclude` these tests make stand."""
+    return MarkCounts(class_key=class_key, ruled_at=RULED_AT, **counts)
+
+
 UNREAD = "in a log that has not finished (a.eval)"
 BLIND = "in no log that could be read, while x.eval cannot be read"
 UNREADABLE_SAMPLES = "in a log whose samples would not read (b.eval)"
@@ -992,17 +1018,17 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
     ("in_census", "current", "edited", "sight", "expected"),
     [
         pytest.param(
-            True, "logs/a.eval", False, Sight(), MarkCounts(waiting=1), id="read"
+            True, "logs/a.eval", False, Sight(), counted(waiting=1), id="read"
         ),
         pytest.param(
-            True, "logs/a.eval", True, Sight(), MarkCounts(written=1), id="written"
+            True, "logs/a.eval", True, Sight(), counted(written=1), id="written"
         ),
         pytest.param(
             True,
             "logs/b.eval",
             False,
             Sight(logs={"e1": SUPERSEDED}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="replaced",
         ),
         pytest.param(
@@ -1010,7 +1036,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             True,
             Sight(logs={"e1": SUPERSEDED}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="written, then replaced",
         ),
         pytest.param(
@@ -1018,7 +1044,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(hidden={UNREAD: 1}),
+            counted(hidden={UNREAD: 1}),
             id="its log was not read",
         ),
         pytest.param(
@@ -1026,7 +1052,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             True,
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(written=1),
+            counted(written=1, unseen={UNREAD: 1}),
             id="written, and its log was not read",
         ),
         pytest.param(
@@ -1034,7 +1060,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(logs={"e1": CURRENT}),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log was read whole without it",
         ),
         pytest.param(
@@ -1042,7 +1068,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(blind=("x.eval",)),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(hidden={BLIND: 1}),
             id="no log read holds it and one cannot be read",
         ),
         pytest.param(
@@ -1050,7 +1076,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e0"})),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(hidden={BLIND: 1}),
             id="one cannot be read and the archive holds other logs only",
         ),
         pytest.param(
@@ -1058,7 +1084,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             False,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e1"})),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log is in the archive while one cannot be read",
         ),
         pytest.param(
@@ -1066,7 +1092,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             True,
             Sight(blind=("x.eval",), archived=lambda: frozenset({"e1"})),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="written, and its log is in the archive while one cannot be read",
         ),
         pytest.param(
@@ -1074,7 +1100,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/b.eval",
             False,
             Sight(logs={"e1": SUPERSEDED}, blind=("x.eval",)),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log is a superseded one while one cannot be read",
         ),
         pytest.param(
@@ -1082,7 +1108,7 @@ SUPERSEDED = Seen(task=IDENT, location="logs/a.eval", results=False)
             "logs/a.eval",
             False,
             Sight(),
-            MarkCounts(gone=1),
+            counted(gone=1),
             id="its log left a directory that reads",
         ),
     ],
@@ -1119,7 +1145,7 @@ def test_a_ruled_sample_is_written_only_where_the_journal_records_the_write(
         sight=sight,
     )
 
-    assert fold.marks == {(CLASS, RULED_AT): expected}
+    assert fold.marks == (expected,)
     assert fold.owed == (
         {sample.uuid: next(iter(expected.hidden), "")} if expected.owed else {}
     )
@@ -1136,13 +1162,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
     [
         pytest.param(
             Sight(logs={"e1": CURRENT}),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row is gone and it names the current log",
         ),
         pytest.param(
             Sight(logs={"e1": replace(CURRENT, unread=UNREAD)}),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row is gone and it names the current log, unfinished",
         ),
@@ -1151,7 +1177,7 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 logs={"e1": SUPERSEDED, "e2": RETRY},
                 uuids=lambda location: frozenset({"u-s1"}),
             ),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="a retry carried it into the current log",
         ),
@@ -1160,19 +1186,19 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 logs={"e1": SUPERSEDED, "e2": RETRY},
                 uuids=lambda location: frozenset({"u-other"}),
             ),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="a retry ran it again",
         ),
         pytest.param(
             Sight(logs={"e1": SUPERSEDED, "e2": RETRY}, uuids=lambda location: None),
-            MarkCounts(hidden={UNREADABLE_SAMPLES: 1}),
+            counted(class_key=TASK_SCAN, hidden={UNREADABLE_SAMPLES: 1}),
             0,
             id="the current log's samples would not read",
         ),
         pytest.param(
             Sight(logs={"e2": RETRY}, uuids=lambda location: frozenset({"u-s1"})),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="its row names an archived log and the current log holds it",
         ),
@@ -1182,13 +1208,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 blind=("x.eval",),
                 uuids=lambda location: frozenset({"u-s1"}),
             ),
-            MarkCounts(waiting=1),
+            counted(class_key=TASK_SCAN, waiting=1),
             1,
             id="the current log holds it while a file cannot be read",
         ),
         pytest.param(
             Sight(logs={"e2": RETRY}, uuids=lambda location: frozenset()),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="its row names a log that left and no current log holds it",
         ),
@@ -1198,13 +1224,13 @@ RETRY = Seen(task=IDENT, location="logs/b.eval", results=True)
                 blind=("x.eval",),
                 uuids=lambda location: frozenset(),
             ),
-            MarkCounts(hidden={BLIND: 1}),
+            counted(class_key=TASK_SCAN, hidden={BLIND: 1}),
             0,
             id="no current log holds it and a file cannot be read",
         ),
         pytest.param(
             Sight(),
-            MarkCounts(gone=1),
+            counted(class_key=TASK_SCAN, gone=1),
             0,
             id="its task has no log in a directory that reads",
         ),
@@ -1224,7 +1250,7 @@ def test_a_ruled_scan_finding_is_placed_by_its_sample_and_not_by_its_row(
 
     fold = dispositions([], ruled, current, applied=Applied(), sight=sight)
 
-    assert fold.marks == {(TASK_SCAN, RULED_AT): expected}
+    assert fold.marks == (expected,)
     assert fold.marked("excluded", [IDENT]) == excluded
 
 
@@ -1244,7 +1270,7 @@ def test_a_sample_two_decisions_cover_is_owed_once() -> None:
         sight=Sight(),
     )
 
-    assert [counts.owed for counts in fold.marks.values()] == [1, 1]
+    assert [counts.owed for counts in fold.marks] == [1, 1]
     assert fold.owed == {both.uuid: ""}
 
 

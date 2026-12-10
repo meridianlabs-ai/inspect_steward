@@ -653,7 +653,8 @@ def _anomalies(result: "TendResult") -> list[str]:
         command = answer_command(
             anomalies, [window.class_key for window in windows], named
         )
-        lines.append(f"- {proposal_summary(proposal, windows, named)} — `{command}`")
+        summary = proposal_summary(proposal, windows, named, result.unwritable)
+        lines.append(f"- {summary} — `{command}`")
     # one line each here against the five fields there — two lengths of one
     # list, so the glance and the quotation cannot disagree about which windows
     # left a mark or what their effect sentence says

@@ -22,7 +22,9 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from .._anomaly.fold import MarkReach, UnwritableLog, mark_reach
 from .._anomaly.model import (
+    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
@@ -287,6 +289,7 @@ def tend_items(
                 if task.state is TaskState.COMPLETE
             ),
             named=display_keys(result.progress),
+            unwritable=result.unwritable,
         ),
         *_signoff(result),
     ]
@@ -1349,6 +1352,7 @@ def _anomalies(
     *,
     landed: frozenset[str],
     named: Mapping[str, str] = MappingProxyType({}),
+    unwritable: Mapping[str, UnwritableLog] = MappingProxyType({}),
 ) -> list[Item]:
     """Every open window's item, with owner following state.
 
@@ -1387,7 +1391,7 @@ def _anomalies(
         # written for joined a window the question covers, and the proposal's
         # item is the one that stands for that window
         backs = [back for window in windows if (back := _handed_back(window))]
-        edge = _back_edge(backs)
+        edge = _back_edge(sum(window.hand_backs for window in windows))
         items.append(
             Item(
                 id=":".join(
@@ -1399,7 +1403,7 @@ def _anomalies(
                 subject=identifier,
                 summary="; ".join(
                     [
-                        proposal_summary(proposal, windows, named),
+                        proposal_summary(proposal, windows, named, unwritable),
                         *(back.detail for back in backs),
                     ]
                 ),
@@ -1441,12 +1445,33 @@ PLAIN = {
 """Each disposition as what it does to the samples, for a sentence an operator reads. The verb names are what `steward rule` takes and what the agent answers with; they are not what the operator is told."""
 
 
+def never_finished(reach: MarkReach, named: Mapping[str, str]) -> str:
+    """The logs that hold the samples a mark cannot be written for, as an operator reads them: `a log that never finished (TASK)`."""
+    return f"a log that never finished ({', '.join(display_tasks(reach.tasks, named))})"
+
+
+def display_tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> list[str]:
+    """Tasks by the display key an operator reads, each said once: two dynamic tasks can have one display key."""
+    return list(dict.fromkeys(named.get(task, task) for task in identifiers))
+
+
 def proposal_summary(
-    proposal: Proposal, windows: list[Anomaly], named: Mapping[str, str]
+    proposal: Proposal,
+    windows: list[Anomaly],
+    named: Mapping[str, str],
+    unwritable: Mapping[str, UnwritableLog],
 ) -> str:
     """One sentence for a proposal, in the eval's words.
 
     `5 samples in cybench@openai/gpt-5 (scoring artifact): the agent proposes to drop them from scoring — the grader could not find its own tests`. The task by its display key, the finding by its label in words, the disposition by its effect, and the agent's reason verbatim — which is the whole of what the operator needs to answer, and nothing they have to look up.
+
+    **Where the proposed mark cannot be written for some of the samples, the sentence says so.** An `exclude` or a `zero` is carried out for the samples whose log can take the write, and the others need an answer of their own (`_anomaly.fold.mark_reach`). An operator who is asked whether to drop five samples from scoring is told when saying yes drops three. Asked afresh each time the sentence is composed, so it also covers a proposal made before the samples' log was left unfinished.
+
+    Args:
+        proposal: The proposal.
+        windows: The open windows it covers.
+        named: Task identifier to the display key an operator reads.
+        unwritable: By eval id, the logs no mark can ever be written into (`TendResult.unwritable`).
     """
     count = sum(window.evidence.count for window in windows)
     tasks = sorted(
@@ -1465,6 +1490,32 @@ def proposal_summary(
     return (
         f"{count} sample{'' if count == 1 else 's'}{where} ({', '.join(labels)}): "
         f"{who} proposes {PLAIN[proposal.action]}{reason}"
+        f"{_beyond_reach(proposal, windows, named, unwritable)}"
+    )
+
+
+def _beyond_reach(
+    proposal: Proposal,
+    windows: list[Anomaly],
+    named: Mapping[str, str],
+    unwritable: Mapping[str, UnwritableLog],
+) -> str:
+    """The clause for the samples a proposed `exclude` or `zero` could not be written for, or empty where it reaches them all or writes nothing.
+
+    Worded to hold however the proposal is answered: said yes to, the mark is recorded for a class it can be written for in part and those samples come back, and it is refused for a class it can be written for nowhere. Either way these samples need another answer.
+    """
+    if proposal.action not in WRITTEN_MARKS:
+        return ""
+    reach = mark_reach(windows, unwritable)
+    count = len(reach.stranded)
+    if not count:
+        return ""
+    one = count == 1
+    return (
+        f"; {count} of them {'is' if one else 'are'} in "
+        f"{never_finished(reach, named)}, which nothing can be written into, so "
+        f"this cannot be done for {'it' if one else 'them'} and "
+        f"{'it needs' if one else 'they need'} another answer"
     )
 
 
@@ -1520,14 +1571,14 @@ def _handed_back(anomaly: Anomaly) -> Resolution | None:
     return resolution
 
 
-def _back_edge(backs: Sequence[Resolution]) -> str:
+def _back_edge(hand_backs: int) -> str:
     """The id segment for the hand-backs an item stands for, or empty where there are none.
 
     Handed-back samples join the class's open window where it has one, whose item is already on the list, or is the proposal's. The item's sentence changes then, and this segment changes its id with it, so the appeared-diff notifies once per hand-back: a decision that was made and not carried out is news, however long the window has been open.
+
+    The segment is the number of hand-backs the item's windows have received (`Anomaly.hand_backs`), which the fold counts the same whether the hand-back's event is in the journal yet or not. So the id a `status` shows, the id the tend that hands back records, and the id every later tend records are one id, and a hand-back is announced once.
     """
-    if not backs:
-        return ""
-    return f"back{_digest8(','.join(sorted(back.ts for back in backs)))}"
+    return f"back{hand_backs}" if hand_backs else ""
 
 
 def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
@@ -1605,16 +1656,15 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
 
 
 def _anomaly_id(anomaly: Anomaly) -> str:
-    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<digest8>]` — readable, then unique, then the edges."""
+    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<n>]` — readable, then unique, then the edges."""
     name = anomaly_name(anomaly.class_key)
     generation = f"g{anomaly.generation}"
     parts = [ANOMALY, name, _digest8(anomaly.class_key), generation]
     bucket = _bucket(anomaly.evidence.count)
     if bucket:
         parts.append(bucket)
-    back = _handed_back(anomaly)
-    if back is not None:
-        parts.append(_back_edge([back]))
+    if edge := _back_edge(anomaly.hand_backs):
+        parts.append(edge)
     return ":".join(parts)
 
 

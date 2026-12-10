@@ -265,7 +265,10 @@ def _claim_line(claim: Held) -> str:
 
 
 def turn_json(result: TendResult) -> str:
-    """A turn as JSON, for an agent rather than an operator."""
+    """A turn as JSON, for an agent rather than an operator.
+
+    The result is printed as it stands: every field of it, and of every record in it, is output. So each is declared with a type JSON can write. A dict is keyed by text or by a number, because JSON refuses any other key, and a record that is about two things names both in fields of its own. A value that is not a JSON type (a path, an enum member) is printed through `str`.
+    """
     return json.dumps(dataclasses.asdict(result), indent=2, default=str)
 
 

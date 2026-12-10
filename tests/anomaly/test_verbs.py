@@ -1171,10 +1171,11 @@ class TestDynamicTaskLogs:
         assert self.rule(key, "score")[0] == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == ["score"]
 
-    def test_a_mark_is_taken_for_a_later_window_of_a_class_with_an_abandoned_sample(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("earlier", ["settled by a score", "still open"])
+    def test_a_later_failure_in_a_finished_log_can_be_excluded(
+        self, earlier: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """What refuses an `exclude` is a sample the ruling would cover. The abandoned log stays in the directory for good, and the sample in it was settled by an earlier ruling, so a later failure of the same class in a finished log can be excluded."""
+        """The abandoned log stays in the directory for good, and a later failure of the same class in a finished log can be excluded whatever became of the sample in it. Settled by an earlier ruling, that sample is not covered again. Still open, it is in the window the `exclude` closes: the `exclude` is recorded for the later failure and says the earlier sample is not covered, and once that sample is all the class has open, an `exclude` is refused."""
         create_workspace(tmp_path, git=False)
         other = SynthTask("survey", samples=2)
         later = SynthTask("rollouts", args={"n": 2}, samples=2, fed=True)
@@ -1207,7 +1208,10 @@ class TestDynamicTaskLogs:
         write_log(workspace.logs, self.CREATOR, run_id="run-2", created=resumed)
         monkeypatch.chdir(workspace.root)
         key = "error:ValueError@evals/rollouts.py:solve:dynamic"
-        assert self.rule(key, "score")[0] == 0
+        if earlier == "settled by a score":
+            assert self.rule(key, "score")[0] == 0
+        else:
+            turn(workspace)
         # the same failure, in a rollout of another task that finished
         write_log(workspace.logs, other, run_id="run-9", created=resumed)
         write_log(
@@ -1219,12 +1223,22 @@ class TestDynamicTaskLogs:
         )
 
         code, output = self.rule(key, "exclude")
+        again, why = self.rule(key, "exclude")
 
         assert code == 0, output
-        assert [entry["disposition"] for entry in rulings(workspace)] == [
-            "score",
-            "exclude",
+        left_out = "not covered: 1 sample is in a log that never finished (rollouts)"
+        assert (left_out in output) == (earlier == "still open")
+        assert [
+            (entry["disposition"], entry["effect"]) for entry in rulings(workspace)
+        ] == [
+            *([("score", "1 sample scored as recorded")] * (earlier != "still open")),
+            ("exclude", "1 sample excluded from scoring"),
         ]
+        if earlier == "still open":
+            assert again != 0
+            assert "every sample it would cover is in a log that never finished" in why
+        else:
+            assert "already settled" in why
 
     @pytest.mark.parametrize("verb", ["rule", "propose", "investigate"])
     def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(

@@ -6,7 +6,7 @@ Two halves, one discipline. `read_anomalies` replays the journal into `Anomalies
 
 **Routing after a ruling.** A `rerun` ruling closes its window; what fails afterwards is not more of the same anomaly. A new instance in a *newer* attempt is either the authorized re-run failing again — same sample-in-task, or same task, as the ruled population — which lands as a `reran_failed` resolution on the ruled window, or a genuinely new failure, which opens the next generation carrying the ruling as precedent. A **warm** requeue re-runs in-attempt and never moves the attempt instant, so its outcomes route by the applied-rulings fold instead (`applied.py`): a failure whose target was warm-requeued is `reran_failed` whatever its attempt says, and a warm pass is witnessed by the application record plus an empty `unapplied` remainder. And a `reran_failed` is sticky: the window stays `RULED` and cannot pass mechanically while the census holds instances newer than the ruling or the failure postdates the ruling in force, so only a fresh ruling — a new instant — re-arms the pass.
 
-**A mark that can never be written is handed back.** An `exclude` or a `zero` settles its window on the spot, and its effect lands later, when a runner writes it into the log. Steward does not rewrite an unfinished log, and some unfinished logs never finish and are never replaced (`_tend.detect.Detection.unwritable`): a dynamic task's log whose worker died, and the log of a manifest task that an operator settled as it stands. A mark ruled while such a log was still being written can never land. The ruled samples in it leave the settled window and join the class's absorbing window, opened as the next generation where there is none, with the ruling as precedent (an `unwritable` resolution): the decision is owed again, and until it is made the signoff gate sees an open window and not an exclusion nobody wrote.
+**A mark that can never be written is handed back.** An `exclude` or a `zero` settles its window on the spot, and its effect lands later, when a runner writes it into the log. Steward does not rewrite an unfinished log, and some unfinished logs never finish and are never replaced (`_tend.detect.Detection.unwritable`): a dynamic task's log whose worker died, and the log of a manifest task that an operator settled as it stands. A mark can never land for a sample in such a log, whether it was ruled while the log was still being written or after the log was left for good. The ruled samples in it leave the settled window and join the class's absorbing window, opened as the next generation where there is none, with the ruling as precedent (an `unwritable` resolution): the decision is owed again, and until it is made the signoff gate sees an open window and not an exclusion nobody wrote. A ruling is asked the same question before it is recorded (`mark_reach`): one that could be written for none of the samples it would cover is refused, and one that could be written for some of them is recorded, carried out for those and handed back for the rest. So the samples a ruling keeps are the same whichever came first, the ruling or the end of the log.
 
 **Tasks heal mechanically; samples never do.** An un-ruled `task:` window resolves itself (`reran_passed`) once every involved task is `COMPLETE` again and the class has gone quiet — Steward already respawns workers without asking, and a transient death that its own retry absorbed must not gate signoff. Sample, limit, and score windows never auto-resolve: their residue is in the data, and the four-answer question stands until an operator rules (workflow.md §12).
 """
@@ -79,6 +79,9 @@ class _Window:
     failed_refs: dict[str, str] = field(default_factory=dict[str, str])
     handed_back: bool = False
     """Whether samples left this window because its ruling could not be written for them (`_handed_back`)."""
+
+    hand_backs: int = 0
+    """How many hand-backs put samples into this window (`_handed_back`)."""
 
 
 def read_anomalies(events: list[JournalEvent]) -> Anomalies:
@@ -370,7 +373,7 @@ def _handed_back(
 ) -> None:
     """Move the samples a mark can never be written for out of the ruled windows and into the absorbing one.
 
-    The event names the ruling (`for`) and the refs. Every window standing under that ruling gives up the refs it holds, and they join the class's absorbing window, opened here as the next generation if there is none. Decided by what the windows hold, so a replayed event moves nothing: a deciding verb can land the same event a concurrent tend also lands.
+    The event names the ruling (`for`) and the refs. Every window standing under that ruling gives up the refs it holds, and they join the class's absorbing window, opened here as the next generation if there is none. Decided by what the windows hold, so a replayed event moves nothing and is not counted as a hand-back: a deciding verb can land the same event a concurrent tend also lands.
     """
     ruled_at = event.payload.get("for")
     listed = event.payload.get("refs")
@@ -396,6 +399,7 @@ def _handed_back(
     window = _current(windows, class_key) or _open_window(event, windows, class_key)
     window.refs |= moved
     window.count += len(moved)
+    window.hand_backs += 1
     window.resolution = Resolution(
         outcome=Outcome.UNWRITABLE,
         detail=_text(event.payload.get("detail")),
@@ -535,6 +539,7 @@ def _anomaly(window: _Window, precedent: tuple[Ruling, ...]) -> Anomaly:
         resolution=window.resolution,
         precedent=precedent,
         failed_resolutions=window.failed,
+        hand_backs=window.hand_backs,
         refs=frozenset(window.refs),
         failed_refs=dict(window.failed_refs),
     )
@@ -638,26 +643,59 @@ def covered_refs(anomaly: Anomaly, ruling_ts: str) -> frozenset[str]:
     )
 
 
-def unwritable_tasks(
-    windows: Iterable[Anomaly], stranded: Mapping[str, str]
-) -> tuple[str, ...]:
-    """The tasks whose unfinished log, which will never finish, holds samples that a ruling made now on these windows would cover.
+@dataclass(frozen=True)
+class MarkReach:
+    """Which of the samples an `exclude` or a `zero` made now would cover it could ever be written for.
 
-    What refuses an `exclude` or a `zero`: neither can be written into an unfinished log that will never finish, so a ruling that covered such a sample would be handed straight back (`_unwritable`). Asked of the windows a ruling would close and never of the class key: a class outlives its windows, and such a log stays in the directory, so a sample an earlier window settled would otherwise refuse the mark for every later window of the class.
+    A ruling closes every window of its class that is not terminal, so it covers every sample those windows hold. Each sample is asked the question the hand-back asks of a ruled one (`_unwritable`): is its log one no mark can be written into. So a ruling that is accepted here and the hand-back that follows it agree, sample for sample, and the samples a ruling keeps do not depend on whether it was made before or after their neighbours' log stopped being writable.
+    """
+
+    covered: frozenset[str]
+    """The ref of every sample the ruling would cover."""
+
+    stranded: dict[str, UnwritableLog]
+    """Of those, each one that is in a log no mark can be written into, ref to that log. The ruling is not carried out for these: the next tend hands them back."""
+
+    @property
+    def nowhere(self) -> bool:
+        """Whether the ruling could be written for none of the samples it would cover, which is what refuses it: recorded, all of it would be handed straight back."""
+        return bool(self.stranded) and len(self.stranded) == len(self.covered)
+
+    @property
+    def tasks(self) -> tuple[str, ...]:
+        """The tasks whose log holds the stranded samples, each once, in the order of the samples' refs."""
+        return tuple(dict.fromkeys(log.task for log in self.stranded.values()))
+
+
+def mark_reach(
+    windows: Iterable[Anomaly], unwritable: Mapping[str, UnwritableLog]
+) -> MarkReach:
+    """Split the samples a ruling made now on these windows would cover by whether an `exclude` or a `zero` could be written for them.
+
+    Asked of the windows a ruling would close and never of the class key: a class outlives its windows, and a log no mark can be written into stays in the directory, so a sample an earlier window settled says nothing about a later window that does not hold it.
 
     Args:
         windows: The windows a ruling would close: the class's windows that are not terminal.
-        stranded: The class's samples in a log no mark can be written into, ref to task (`_tend.detect.Detection.stranded`).
-
-    Returns:
-        The tasks, each once, in the order `stranded` holds their samples. Empty where the ruling would cover no sample in such a log.
+        unwritable: By eval id, the logs no mark can ever be written into (`_tend.detect.Detection.unwritable`).
     """
     covered = frozenset[str]().union(
         *(anomaly.refs | anomaly.failed_refs.keys() for anomaly in windows)
     )
-    return tuple(
-        dict.fromkeys(task for ref, task in stranded.items() if ref in covered)
-    )
+    return MarkReach(covered=covered, stranded=_stranded(covered, unwritable))
+
+
+def _stranded(
+    refs: Iterable[str], unwritable: Mapping[str, UnwritableLog]
+) -> dict[str, UnwritableLog]:
+    """The samples among these that are in a log no mark can be written into, ref to that log, in the order of the refs.
+
+    A ref names the log its sample was read from (`ref_eval`), and that log is unwritable or it is not, whether or not its samples were read this turn: the unfinished log of a manifest task is not read once its worker is gone.
+    """
+    return {
+        ref: unwritable[ref_eval(ref)]
+        for ref in sorted(refs)
+        if ref_eval(ref) in unwritable
+    }
 
 
 def unapplied(
@@ -774,7 +812,7 @@ def _unwritable(
 
     Grouped by `(class, ruling instant)`, the key the executor applies a ruling on: a ruling that closed two generations is one decision, and the fold takes the refs out of every window standing under it.
 
-    Decided from the refs the journal holds and not from the census. A ref names the log its sample was read from (`ref_eval`), and that log is unwritable or it is not, whether or not its samples were read this turn: the unfinished log of a manifest task is not read once its worker is gone.
+    Decided from the refs the journal holds and not from the census (`_stranded`), which is the question a ruling is asked before it is recorded (`mark_reach`).
     """
     if not unwritable:
         return []
@@ -783,11 +821,7 @@ def _unwritable(
         ruling = anomaly.ruling
         if ruling is None or ruling.disposition not in WRITTEN_MARKS:
             continue
-        held = {
-            ref: unwritable[ref_eval(ref)]
-            for ref in sorted(covered_refs(anomaly, ruling.ts))
-            if ref_eval(ref) in unwritable
-        }
+        held = _stranded(covered_refs(anomaly, ruling.ts), unwritable)
         if held:
             stranded.setdefault((anomaly.class_key, ruling.ts), (anomaly, {}))[
                 1
@@ -953,13 +987,14 @@ def _passed(
 __all__ = [
     "LOG_CAP",
     "SAMPLE_CAP",
+    "MarkReach",
     "Pending",
     "TaskHealth",
     "UnwritableLog",
     "absorb",
     "as_events",
     "covered_refs",
+    "mark_reach",
     "read_anomalies",
     "unapplied",
-    "unwritable_tasks",
 ]
