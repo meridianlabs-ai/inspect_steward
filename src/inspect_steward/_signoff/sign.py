@@ -239,14 +239,16 @@ def _signoff(
     _journal_curated(workspace, curated)
 
     # **the terminal half of the scan bracket, here and only here.** Every tend
-    # folds with `complete=False`, which cleans nothing while a sibling worker
-    # might still be recording; this is the one moment the run is quiescent
-    # and single-writer, so it is the only moment cleaning the buffer and
-    # marking the scan complete is honest. It deletes no row and reads no log
-    # (`_scan.summary`): the rows of a log curation has just archived stay, as
-    # do those of the logs kept beside the results (a dynamic task's, and a
-    # superseded attempt kept with one), which is why the coverage below is
-    # counted over the run's results and never over every row
+    # folds with `complete=False`, which deliberately prunes nothing and cleans
+    # nothing while a sibling worker might still be recording; this is the one
+    # moment the run is quiescent and single-writer, so it is the only moment
+    # the prune is honest. It runs *after* curation because the prune keeps a
+    # row for as long as its sample is in any log in the directory: the logs
+    # curation moved are gone, so the rows that go are those of samples no
+    # log left behind still holds. The logs that stay beside the results (a
+    # dynamic task's, and a superseded attempt kept with one) keep their rows,
+    # which is why the coverage below is counted over the run's results and
+    # never over every row (`_scan.summary`, execution.md §4.3)
     #
     # **and it refuses rather than warns**, on `FAILED`'s reasoning and not on
     # `curate`'s: a move that did not happen leaves a tidy-up undone, while a
@@ -889,7 +891,7 @@ def _finalize_scan(
 
     **The *incompleteness* the finalize reports is deliberately not read here**, and the reason is that its two halves already have better homes than a second predicate over a summary file. A scanner that **errored** is a `scanerror:` window, refused by `OPEN_WINDOW` until it is ruled — read off the compacted rows both this verb and the tend share, so the gate and the census cannot come to disagree. A transcript nothing **reached** is a coverage shortfall (`_tend.coverage`), reported on the table and in the note under it and deliberately **not** refused: what would close it is scout's resume over the scan directory, which Steward has no verb for, so a blocker over a scanner added at a re-launch would wedge the run permanently — the same trap the acknowledgeable `scan_incomplete` item was retired for. The operator signing is told the number and decides.
 
-    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows are kept whatever becomes of their log — the samples of a dynamic task, of a superseded attempt, and of every log in `logs-archive/` are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names.
+    **Coverage is counted again after the finalize, by the turn's own count** (`_tend.turn.scan_coverage`). The turn's figure was taken before the finalize folded the last buffered rows, so it can be behind. The finalize's own summary is no substitute: it counts every transcript with a row in the scan directory, and rows stay for as long as their sample is in any log in the directory — the samples of a dynamic task, and of a superseded attempt kept with one, are there and are not the run's results. So the count is the one a turn makes: of the sample uuids in the current log of each counted task, how many each scanner answered for, whichever log a row names. Curation has just moved superseded attempts out of the directory, and an earlier signoff may have moved others; a sample a retry reused from one of them is counted all the same, because the count is keyed on the sample and not on the log its row names.
 
     **A scanner's file that will not read back is a refusal too, unless the gate has already judged that hole.** How many samples that scanner reviewed is then unknown, and the signature must not record a number for it. The turn the gate judged lists every file it could not read (`ObservedTasks.unreadable`), and the gate passed only because each was acknowledged by name; such a file is signed over, and the signature says its results could not be read (`_uncovered_exception`). A file that read for that turn and will not read now is a hole nobody has seen, so nothing is signed. The count is ahead of the `SIGNOFF` event, so stopping unmakes nothing: curation and the finalize are idempotent, and the count does not depend on the logs curation moved, so the signoff run again either counts what this one could not or meets the file at the gate, by name.
 

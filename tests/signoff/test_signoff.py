@@ -1075,7 +1075,7 @@ def acknowledge(workspace: Workspace, name: str) -> None:
 def test_signing_folds_the_last_rows_and_marks_the_scan_complete(
     tmp_path: Path,
 ) -> None:
-    """The one moment the terminal fold is honest: nothing is running, and this process is the only writer.
+    """The one moment the prune is honest: nothing is running, and this process is the only writer.
 
     Every tend folds with `complete=False` — deliberately, since a sibling worker might still be recording — so the flag is the observable difference between the two halves of the bracket.
     """
@@ -1449,120 +1449,6 @@ class TestWhatTheFinalScanStepMeets:
         assert "run `steward signoff` again" in refused.blockers[0].remedy
         assert signed.signature is not None
         assert signed.signature.exceptions == self.COVERED
-
-    @pytest.mark.parametrize("acknowledged", [False, True])
-    def test_a_log_that_will_not_read_in_a_launched_run(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acknowledged: bool
-    ) -> None:
-        """A launch lays down the built-in scanner's scan directory, so every launched run meets the final scan step.
-
-        The step reads no log, so a file in `logs/` that will not read is the gate's question alone: refused until it is named, and signed over once it is. The file stays where it is and is not published.
-        """
-        from ..launch._fake import fake_capture
-        from ..timer._fake import fake_cron
-        from .test_publish import configured, served
-
-        task = SynthTask("addition", samples=4)
-        create_workspace(tmp_path, git=False)
-        workspace, _ = prepared(tmp_path, [task])
-        monkeypatch.chdir(workspace.root)
-        fake_cron(monkeypatch)
-        fake_capture(monkeypatch, synth_manifest([task]))
-        good = write_log(workspace.logs, task, format="eval")
-        broken = workspace.logs / "broken.eval"
-        broken.write_bytes(b"not a log")
-        store = tmp_path / "store"
-        configured(workspace, store)
-        launched = run("launch", "--no-timer")
-        assert launched.exit_code == 0, launched.output
-        assert "scanning online with scoring_integrity" in launched.output
-        turn(workspace)
-        if acknowledged:
-            acked = run(
-                "ack",
-                "unreadable:broken.eval",
-                "--by",
-                "operator",
-                "--reason",
-                "a stray file; the numbers are over the rest",
-            )
-            assert acked.exit_code == 0, acked.output
-
-        result = sign(workspace, publish=True)
-
-        assert broken.exists()
-        if not acknowledged:
-            assert kinds(result) == [UNREAD]
-            assert not store.exists()
-            return
-        assert result.signature is not None
-        # the acknowledged file is named in the signature, beside the coverage
-        # of the one log that is a result
-        assert len(result.signature.exceptions) == 2
-        assert any(one.endswith("broken.eval") for one in result.signature.exceptions)
-        assert self.NOTHING_REVIEWED in result.signature.exceptions
-        assert served(store) == [good.name]
-
-    def test_a_scanned_log_a_signoff_archived_and_a_launch_restored_is_still_scanned(
-        self, tmp_path: Path
-    ) -> None:
-        """The scan rows of a log stay when the log is archived, so they are there when it comes back.
-
-        A log that returns from the archive is complete, and nothing scans a complete log again: rows deleted while it was away would leave it counted as never scanned for good.
-        """
-        from inspect_steward._evalset.manifest import read_manifest
-        from inspect_steward._scan import sync_scan
-
-        from ..anomaly.test_scan_items import MATERIAL, SCAN_ID, record
-
-        def reshape(limit: int) -> None:
-            manifest = read_manifest(workspace.manifest)
-            options = {**manifest.options, "limit": limit}
-            write_manifest(
-                manifest.model_copy(update={"options": options}), workspace.manifest
-            )
-
-        def landed(name: str, created: str, limit: int) -> Path:
-            samples = [SynthSample(f"{name}{n}") for n in range(4)]
-            log = write_log(
-                workspace.logs,
-                TASK,
-                created=created,
-                samples=samples,
-                selection={"limit": limit},
-            )
-            for sample in samples:
-                record(workspace, str(log), uuid=sample.uuid, value=False, label=None)
-            sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
-            return log
-
-        create_workspace(tmp_path, git=False)
-        workspace, manifest = prepared(tmp_path, [TASK], limit=2)
-        write_manifest(
-            manifest.model_copy(update={"scan": MATERIAL, "eval_set_id": SCAN_ID}),
-            workspace.manifest,
-        )
-        initialize_scan(MATERIAL, log_dir=str(workspace.logs), scan_id=SCAN_ID)
-        first = landed("a", "2026-01-01T00:00:00+00:00", 2)
-        one = sign(workspace)
-
-        # a relaunch over another slice, whose signoff archives the first log
-        reshape(3)
-        landed("b", "2026-02-01T00:00:00+00:00", 3)
-        two = sign(workspace)
-        assert two.curated is not None and len(two.curated.moved) == 1
-        assert not first.exists()
-
-        # the slice goes back, and the first log is restored from the archive
-        reshape(2)
-        shutil.move(archive_dir(str(workspace.logs)) + "/" + first.name, first)
-        restored = turn(workspace).coverage
-        three = sign(workspace)
-
-        assert (restored.scanned, restored.landed) == (4, 4)
-        for result in (one, two, three):
-            assert result.signature is not None
-            assert result.signature.exceptions == self.COVERED
 
 
 def test_a_run_that_scans_nothing_finalizes_nothing(tmp_path: Path) -> None:

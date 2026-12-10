@@ -7,7 +7,6 @@ Offline: a recorder writing a buffer file is a local parquet write, and no model
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from inspect_ai._util._async import run_coroutine
@@ -20,15 +19,12 @@ from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import Instance
 from inspect_steward._evalset.manifest import ManifestScan
 from inspect_steward._scan import (
-    finalize_scan,
     initialize_scan,
     scan_dir_location,
     scan_findings,
     sync_scan,
 )
 from inspect_steward._scan.findings import log_key
-from inspect_steward._scan.summary import read_columns
-from upath import UPath
 
 from .test_findings import attempts
 
@@ -159,89 +155,6 @@ def test_a_scanner_that_said_no_folds_and_flags_nothing(log_dir: str) -> None:
     sync_scan(log_dir=log_dir, scan_id=SCAN_ID)
 
     assert findings(log_dir) == []
-
-
-class TestTheTerminalFold:
-    """`finalize_scan` folds for the last time, marks the scan complete, and deletes no row.
-
-    A row is a scanner's answer about a sample and outlives the place its log is kept: a signoff archives a superseded attempt and a launch can restore it, and a restored log is never scanned again. The log directory is not read at all.
-    """
-
-    def transcripts(self, log_dir: str) -> list[str]:
-        """The transcripts the scanner's compacted rows are about."""
-        scan_dir = scan_dir_location(log_dir=log_dir, scan_id=SCAN_ID, scans=None)
-        rows = read_columns(UPath(scan_dir) / f"{SCANNER}.parquet", ("transcript_id",))
-        return sorted(row["transcript_id"] for row in rows)
-
-    def test_it_keeps_the_rows_of_samples_whose_log_is_not_in_the_directory(
-        self, log_dir: str
-    ) -> None:
-        # the log these rows name is nowhere in the log directory, which is how
-        # the rows of an archived log look
-        record(log_dir, uuid="u1", value=True, label="reward_hacking")
-        record(log_dir, uuid="u2", value=False)
-
-        finalize_scan(log_dir=log_dir, scan_id=SCAN_ID)
-
-        assert self.transcripts(log_dir) == ["u1", "u2"]
-        assert [finding.uuid for finding in findings(log_dir)] == ["u1"]
-
-    def test_it_reads_no_log(self, log_dir: str) -> None:
-        # a file in the log directory that will not read is the gate's
-        # question, and is none of the fold's
-        (Path(log_dir) / "broken.eval").write_bytes(b"not a log")
-        record(log_dir, uuid="u1", value=False)
-
-        summary = finalize_scan(log_dir=log_dir, scan_id=SCAN_ID)
-
-        assert summary.complete is True
-        assert summary.scanners[SCANNER].scans == 1
-
-    def test_it_cleans_the_buffer_and_marks_the_scan_complete(
-        self, log_dir: str
-    ) -> None:
-        record(log_dir, uuid="u1", value=False)
-        scan_dir = scan_dir_location(log_dir=log_dir, scan_id=SCAN_ID, scans=None)
-
-        finalize_scan(log_dir=log_dir, scan_id=SCAN_ID)
-
-        assert not RecorderBuffer.buffer_dir(scan_dir).exists()
-        summary = json.loads((Path(scan_dir) / "_summary.json").read_text())
-        assert summary["complete"] is True
-
-    def test_upstream_s_finalize_changes_nothing_after_it_where_every_sample_is_in_a_log(
-        self, log_dir: str
-    ) -> None:
-        """The pin against upstream's finalize, which this runs the steps of.
-
-        Where every row's sample is in a log in the directory, upstream's row removal has nothing to remove, so the two must leave the same scan directory: the same rows, the same transcripts snapshot, the same complete flag.
-        """
-        from inspect_ai._eval.task.scan import scan_finalize
-
-        from .._logs import SynthSample, SynthTask, write_log
-
-        samples = [SynthSample(id=f"s{n}") for n in range(3)]
-        write_log(Path(log_dir), SynthTask("cybench", samples=3), samples=samples)
-        for sample in samples:
-            record(log_dir, uuid=sample.uuid, value=False)
-        scan_dir = Path(scan_dir_location(log_dir=log_dir, scan_id=SCAN_ID, scans=None))
-
-        def state() -> tuple[list[str], Any, Any]:
-            return (
-                self.transcripts(log_dir),
-                json.loads((scan_dir / "_scan.json").read_text())["transcripts"],
-                json.loads((scan_dir / "_summary.json").read_text()),
-            )
-
-        finalize_scan(log_dir=log_dir, scan_id=SCAN_ID)
-        ours = state()
-        run_coroutine(scan_finalize(scan_id=SCAN_ID, log_dir=log_dir))
-        # upstream leaves the buffer's own summary; the rebuild is Steward's
-        finalize_scan(log_dir=log_dir, scan_id=SCAN_ID)
-
-        assert ours[0] == sorted(sample.uuid for sample in samples)
-        assert ours[1] is not None
-        assert state() == ours
 
 
 def test_the_log_key_is_what_joins_the_two_sides(log_dir: str) -> None:
