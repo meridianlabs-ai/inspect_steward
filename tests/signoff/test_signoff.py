@@ -1450,6 +1450,30 @@ class TestWhatTheFinalScanStepMeets:
         assert self.UNREAD_RESULTS in result.signature.exceptions
         assert not any("reviewed 0" in one for one in result.signature.exceptions)
 
+    def test_results_acknowledged_earlier_are_signed_over_by_the_signoff_run_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the file failed for one tend and was acknowledged then. It reads when
+        # the signoff starts and fails in the count, which refuses. The signoff
+        # run again meets it at the gate, already acknowledged, and signs: the
+        # refusal's remedy says that outcome as well as the refusal by name
+        workspace = self.covered(tmp_path)
+        fault = unreadable_results(monkeypatch, during_the_count_only=False)
+        turn(workspace)
+        acknowledge(workspace, "scoring_integrity.parquet")
+        fault.in_a_tend = False
+
+        refused = sign(workspace)
+        fault.in_a_tend = True
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert "refused there" in refused.blockers[0].remedy
+        assert "already acknowledged" in refused.blockers[0].remedy
+        assert signed.blockers == []
+        assert signed.signature is not None
+        assert self.UNREAD_RESULTS in signed.signature.exceptions
+
 
 def test_a_run_that_scans_nothing_finalizes_nothing(tmp_path: Path) -> None:
     workspace = done(tmp_path)

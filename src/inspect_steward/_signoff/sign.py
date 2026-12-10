@@ -960,8 +960,12 @@ def _finalize_scan(
             ),
             remedy=(
                 "run `steward signoff` again — nothing that was done has to be "
-                "undone. A file that still will not read is then refused by "
-                "name, with what answers it"
+                "undone, and every file is read afresh. One that reads is "
+                "counted. One that does not read when the signoff starts is "
+                "met by its first check: the signoff is refused there with "
+                "what answers it, or, if that file is already acknowledged, it "
+                "goes on and the signature records that the file could not be "
+                "read"
             ),
         ), None
     return None, covered
