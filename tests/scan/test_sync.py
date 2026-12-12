@@ -17,6 +17,7 @@ from inspect_scout._scanner.result import ResultReport
 from inspect_scout._transcript.types import TranscriptInfo
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import Instance
+from inspect_steward._evalset.logkey import log_key
 from inspect_steward._evalset.manifest import ManifestScan
 from inspect_steward._scan import (
     initialize_scan,
@@ -24,7 +25,6 @@ from inspect_steward._scan import (
     scan_findings,
     sync_scan,
 )
-from inspect_steward._scan.findings import log_key
 
 from .test_findings import attempts
 

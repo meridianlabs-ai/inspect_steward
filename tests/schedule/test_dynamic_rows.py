@@ -11,9 +11,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 from inspect_steward._cli.main import steward
-from inspect_steward._evalset.observe import RunMatch, TaskState
-from inspect_steward._tend import Progress, TendResult, status
-from inspect_steward._tend.items import KEPT_DYNAMIC, UNREADABLE
+from inspect_steward._evalset.observe import TaskState
+from inspect_steward._tend import TendResult, status
 from inspect_steward._tend.progress import TaskProgress, display_keys, fleet_totals
 from inspect_steward._tend.render import collect_markdown, marks_note, status_markdown
 from inspect_steward._tend.table import progress_table
@@ -135,12 +134,12 @@ def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
     )
 
 
-def test_a_log_not_known_to_be_the_run_s_is_shown_and_summed_nowhere(
+def test_a_log_left_in_place_for_an_unreadable_file_is_an_orphan_s_and_summed_nowhere(
     tmp_path: Path,
 ) -> None:
-    """While a log in the directory is unreadable, a dynamic task's log with no creator in sight is kept in case the unreadable log is its creator's.
+    """While a file in the directory is unreadable, a dynamic task's log with no creator in sight is not archived, in case the unreadable file is its creator's log.
 
-    Its errored samples are not classed, so it is in no figure a class feeds: not the dynamic clause, not the failure table. It still has a row, and the totals line says there is one such row and what ends it.
+    It is an orphan's log all the same: its errored samples are not raised, and its samples are in no total. It still has a row.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
@@ -159,15 +158,15 @@ def test_a_log_not_known_to_be_the_run_s_is_shown_and_summed_nowhere(
 
     result = turn(workspace)
 
+    assert result.archived == []
     assert fleet_totals(result.progress) == (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored · "
-        "1 dynamic task not counted until every log reads"
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     )
-    assert stray.identifier not in result.dispositions.outcomes
-    assert row(result, matched).run_match is RunMatch.MATCHED
-    kept = row(result, stray)
-    assert kept.run_match is RunMatch.UNDETERMINED
-    assert (kept.completed, kept.total) == (4, 5)
+    assert [anomaly.evidence.tasks for anomaly in result.anomalies.open] == [
+        (matched.identifier,)
+    ]
+    left = row(result, stray)
+    assert (left.state, left.completed, left.total) == (TaskState.ORPHANED, 4, 5)
 
 
 def test_a_dropped_creator_s_held_logs_are_shown_as_leaving_and_summed_nowhere(
@@ -189,45 +188,12 @@ def test_a_dropped_creator_s_held_logs_are_shown_as_leaving_and_summed_nowhere(
     assert fleet_totals(result.progress) == "0/400 samples · 0% · 9 running"
 
 
-@pytest.mark.parametrize(
-    ("built", "counted", "dynamic"),
-    [
-        pytest.param(TaskProgress(key="task"), True, False, id="no_state_given"),
-        pytest.param(
-            TaskProgress(key="task", state=TaskState.COMPLETE),
-            True,
-            False,
-            id="manifest_task",
-        ),
-        pytest.param(
-            TaskProgress(key="task", state=TaskState.DYNAMIC),
-            False,
-            False,
-            id="dynamic_with_no_match_given",
-        ),
-        pytest.param(
-            TaskProgress(key="task", state=TaskState.ORPHANED),
-            False,
-            False,
-            id="orphan",
-        ),
-    ],
-)
-def test_a_row_built_by_hand_is_in_one_population_at_most(
-    built: TaskProgress, counted: bool, dynamic: bool
-) -> None:
-    """The run's results and the run's dynamic work are read off one state, so no row a caller builds is summed into both."""
-    progress = Progress(rows=[built])
-
-    assert (built in progress.counted, built in progress.dynamic) == (counted, dynamic)
-
-
 def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_s_log(
     tmp_path: Path,
 ) -> None:
-    """A tend that cannot read a log archives no dynamic task's log on what the other logs say, and an item says what is waiting on the unreadable file.
+    """A tend that cannot read a file archives no dynamic task's log on what the other logs say.
 
-    One worker ran the creator, which the definition still names, and a task that was dropped since. On the tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's. Taken as proof, it would send the dynamic task's log to the archive, where only a launch brings it back, and its samples would be missing from every figure until then.
+    One worker ran the creator, which the definition still names, and a task that was dropped since. On the tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's. Taken as proof, it would send the dynamic task's log to the archive, where only a launch brings it back.
     """
     create_workspace(tmp_path, git=False)
     dropped = SynthTask("removed", samples=2)
@@ -242,104 +208,14 @@ def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_
     creator.write_bytes(whole)
     read = turn(workspace)
 
-    (waiting,) = [item for item in failed.items if item.kind == KEPT_DYNAMIC]
-    assert row(failed, fed).run_match is RunMatch.UNDETERMINED
+    assert row(failed, fed).state is TaskState.ORPHANED
     # the dropped task's own log is an orphan whatever else reads
     assert failed.summary.archiving == 1
-    assert waiting.summary.startswith(
-        "the log of 1 dynamic task stays in the log directory and is counted "
-        f"nowhere while {creator.name} cannot be read, because that file may be "
-        "the log of a task it ran with"
-    )
     assert [Path(location).name for location in read.archived] == [left.name]
-    assert row(read, fed).run_match is RunMatch.MATCHED
+    assert row(read, fed).state is TaskState.DYNAMIC
     assert fleet_totals(read.progress) == (
         "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     )
-
-
-@pytest.mark.parametrize(
-    ("dynamic", "acknowledged", "said"),
-    [
-        pytest.param(0, None, [UNREADABLE], id="no_log_is_kept"),
-        pytest.param(2, None, [KEPT_DYNAMIC, UNREADABLE], id="file_not_acknowledged"),
-        pytest.param(2, "before", [KEPT_DYNAMIC], id="file_acknowledged_before"),
-        pytest.param(2, "while", [KEPT_DYNAMIC], id="file_acknowledged_while_kept"),
-    ],
-)
-def test_the_logs_kept_for_an_unreadable_file_are_said_whatever_was_acknowledged_of_the_file(
-    dynamic: int,
-    acknowledged: str | None,
-    said: list[str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """That a file does not read and that dynamic task logs are kept for it are two items, so an acknowledgment of the file neither hides the kept logs nor records them.
-
-    A stray file in the directory never reads. A relaunch then drops the creator, whose log is archived as an orphan's, and its dynamic tasks' logs are kept for the stray file. The file's item says only that the file did not read, in every case, and the kept logs' item is open until it is acknowledged itself.
-    """
-    create_workspace(tmp_path, git=False)
-    plain = SynthTask("addition", samples=2)
-    workspace, _ = prepared(tmp_path, [plain, CREATOR])
-    monkeypatch.chdir(workspace.root)
-    write_log(workspace.logs, plain)
-    write_log(workspace.logs, CREATOR, run_id="run-1")
-    for call in range(dynamic):
-        write_log(
-            workspace.logs,
-            SynthTask("rollouts", args={"call": call}, samples=3, fed=True),
-            run_id="run-1",
-        )
-    stray = write_unreadable(workspace.logs, name="stray", created=EARLY)
-    plainly = f"{stray.name} could not be read as a log (ValueError: "
-
-    def acknowledge(kind: str) -> str:
-        done = CliRunner().invoke(
-            steward,
-            ["ack", f"{kind}:{stray.name}", "--by", "operator", "--reason", "r"],
-        )
-        assert done.exit_code == 0, done.output
-        return done.output
-
-    def about_the_file(result: TendResult) -> list[str]:
-        return [
-            item.kind
-            for item in result.items
-            if item.kind in (KEPT_DYNAMIC, UNREADABLE)
-        ]
-
-    before = turn(workspace)
-    recorded = acknowledge(UNREADABLE) if acknowledged == "before" else ""
-    prepared(tmp_path, [plain])
-    kept = turn(workspace)
-    if acknowledged == "while":
-        recorded = acknowledge(UNREADABLE)
-    after = turn(workspace)
-
-    assert about_the_file(before) == [UNREADABLE]
-    assert [
-        item.summary.startswith(plainly) and "dynamic" not in item.summary
-        for result in (before, kept, after)
-        for item in result.items
-        if item.kind == UNREADABLE
-    ] == [True] * (3 if acknowledged is None else 1 if acknowledged == "before" else 2)
-    assert "dynamic" not in recorded
-    assert about_the_file(after) == said
-    if dynamic:
-        (waiting,) = [item for item in after.items if item.kind == KEPT_DYNAMIC]
-        assert waiting.id in kept.appeared
-        assert waiting.summary == (
-            "the logs of 2 dynamic tasks stay in the log directory and are counted "
-            f"nowhere while {stray.name} cannot be read, because that file may be "
-            "the log of a task they ran with; once every log reads or the "
-            "unreadable ones are moved out, a tend counts them with the run or "
-            "archives them as a dropped task's, and a signoff that goes ahead "
-            "without the unreadable ones archives them"
-        )
-        acknowledge(KEPT_DYNAMIC)
-        assert about_the_file(turn(workspace)) == [
-            kind for kind in said if kind != KEPT_DYNAMIC
-        ]
 
 
 @pytest.mark.parametrize(
@@ -478,33 +354,28 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
 ) -> None:
     """The terminal table, `status.md`, the `steward status` page and `steward collect` each mark a dynamic task's row `↳`, and each carries the totals line that says its samples are not the run's.
 
-    One dynamic task belongs to the run and one is kept only while a file cannot be read, so the line has both of its dynamic clauses. On the agent's page the mark is outside the backticks, where the key inside them is what a verb takes.
+    On the agent's page the mark is outside the backticks, where the key inside them is what a verb takes.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
     write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
     finished_rollouts(workspace, run_id="run-1", created=EARLY)
-    write_log(workspace.logs, SynthTask("strays", samples=5, fed=True), run_id="run-9")
-    write_unreadable(workspace.logs, name="stray", created="2026-08-01T00:00:00+00:00")
 
     result = turn(workspace)
 
-    totals = (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored · "
-        "1 dynamic task not counted until every log reads"
-    )
+    totals = "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     terminal = progress_table(result.progress)
-    assert [line.split()[0] for line in terminal[:3]] == ["✓", "↳", "↳"]
+    assert [line.split()[0] for line in terminal[:2]] == ["✓", "↳"]
     assert terminal[-1] == f"  mockllm/model · {totals}"
     for page in (workspace.status.read_text(), status_markdown(result, header=False)):
         assert "| `search` " in page
-        assert "| `↳ rollouts` " in page and "| `↳ strays` " in page
+        assert "| `↳ rollouts` " in page
         assert totals in page
     collect = collect_markdown(result)
     assert "| `search` " in collect
-    assert "| ↳ `rollouts` " in collect and "| ↳ `strays` " in collect
+    assert "| ↳ `rollouts` " in collect
     assert collect.count(totals) == 1
-    assert "| dynamic    |     2 |" in collect
+    assert "| dynamic    |     1 |" in collect
 
 
 def test_a_run_with_no_dynamic_task_says_nothing_of_dynamic_tasks_in_collect(

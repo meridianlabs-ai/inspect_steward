@@ -7,7 +7,7 @@ The work splits at the filesystem boundary rather than at the manifest:
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
 
-**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task, and it does not record which task added it. What Inspect does record is the `eval()` call that wrote it: every log of one call has the same `eval.run_id`. So a dynamic task's log is tied to the logs of the other tasks of its call (`call_logs`), of which its creator's is one, and it goes where they go: it belongs in the directory exactly while one of them is there as the log of a manifest task, and then it is `DYNAMIC`, not `ORPHANED`. A worker that runs one task makes one call with one such log, the creator's. A worker that runs several makes one call for all of them, and a dynamic task's log then stays for as long as any of those tasks is in the manifest with its log in the directory. That rule is decided here and nowhere else. Each observation of a dynamic task carries the logs of its call and what they say (`TaskObservation.call_logs`, `TaskObservation.run_match`), and everything that keeps, archives or restores logs reads them: a tend observes the directory as it is, signoff reads the same observation, and a launch observes the directory as its restore will leave it (`ObservedLogs.with_attempts`). One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
+**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task and does not record its creator, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So a dynamic task whose log has the `run_id` of a manifest task's log is `DYNAMIC`, not `ORPHANED`, and its observation carries the logs of its call (`TaskObservation.call_logs`), which archiving, signoff and a launch's restore read. A worker that runs several tasks makes one call for all of them, so a dynamic task's log then stays while any of those tasks is in the manifest with its log in the directory. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -16,7 +16,7 @@ Two properties are borrowed from the journal, because they are properties of any
 """
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -152,7 +152,7 @@ class LogAttempt:
     """
 
     run_id: str = ""
-    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as the log of every other task of that call, its creator's among them, which is how it is tied to the run (`call_logs`)."""
+    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as the log of every other task of that call, its creator's among them, which is how it is tied to the run (`TaskObservation.call_logs`)."""
 
     dynamic: bool = False
     """Whether this is the log of a dynamic task: a task that was added to a running eval (`enqueue_task()`) and so is not in the definition.
@@ -161,10 +161,7 @@ class LogAttempt:
     """
 
     model: str = ""
-    """The model the log's task ran under (`eval.model`).
-
-    Carried for a dynamic task, whose log is the only record of it: a dynamic task runs under the model of the task that added it unless it sets one of its own, and it has no manifest row to say which. Its row and its display key are named from this log (`TaskObservation.key`, `_tend.progress`).
-    """
+    """The model the log's task ran under (`eval.model`). A dynamic task has no manifest row to say which, so its row shows this one."""
 
     @property
     def errored_samples(self) -> int:
@@ -198,7 +195,7 @@ class ObservedLogs:
     attempts: dict[str, list[LogAttempt]] = field(
         default_factory=dict[str, list[LogAttempt]]
     )
-    """Attempts per identifier, newest first by `created`, and where two were created in the same second the more complete copy first (`_recency`)."""
+    """Attempts per identifier, newest first by `created`."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -224,15 +221,9 @@ class ObservedLogs:
         ] + [log.location for log in self.unreadable]
 
     def with_attempts(self, more: Iterable[LogAttempt]) -> "ObservedLogs":
-        """This directory as it would read with more logs in it.
+        """This directory as it would read with more logs in it, each kept under its own location.
 
-        How a launch asks about the directory its restore will leave behind: the logs that are here, plus the archived logs it is about to move back (`_launch.delta`). Observing that, and not the directory as it stands, is what lets the launch's delta and the tend that follows it reach one verdict on every dynamic task's log. The unreadable files are this directory's own.
-
-        Args:
-            more: Logs read from another directory, each kept under its own location.
-
-        Returns:
-            An observation of this directory's logs and `more` together, newest first per identifier.
+        How a launch observes the directory its restore will leave behind (`_launch.delta`), so that it and the tend that follows reach one verdict on every dynamic task's log. The unreadable files are this directory's own.
         """
         attempts = {
             identifier: list(logs) for identifier, logs in self.attempts.items()
@@ -240,7 +231,7 @@ class ObservedLogs:
         for attempt in more:
             attempts.setdefault(attempt.identifier, []).append(attempt)
         for logs in attempts.values():
-            logs.sort(key=_recency, reverse=True)
+            logs.sort(key=lambda attempt: attempt.created, reverse=True)
         return replace(self, attempts=attempts)
 
     def current(self, identifier: str) -> LogAttempt | None:
@@ -248,11 +239,15 @@ class ObservedLogs:
 
         The latest *successful* attempt wins, falling back to the newest attempt when none succeeded. Deliberately not upstream's rule, which takes the newest by file mtime whatever its status: mtime is rewritten by restoring a log from the archive, and a re-run that errored should not displace a good result (execution.md, *Multiple logs per task*).
 
-        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `current_attempt` asks the better one first and applies this rule to what is left.
-
-        **For a dynamic task this is the one log its eval wrote.** A dynamic task is never retried, so several files under its identifier are copies of that one log taken at different moments, and the first of them in `attempts` is the most complete (`_recency`). The archive of a workspace that an earlier Steward release ran can hold such copies, and a launch brings back this one only (`_launch.delta`).
+        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `_current` asks the better one first and falls back to this.
         """
-        return _elect(self.attempts.get(identifier, []))
+        attempts = self.attempts.get(identifier)
+        if not attempts:
+            return None
+        return next(
+            (attempt for attempt in attempts if attempt.status == "success"),
+            attempts[0],
+        )
 
     def superseded(self, identifier: str) -> list[LogAttempt]:
         """Every attempt for an identifier other than the current one."""
@@ -280,26 +275,10 @@ class TaskState(StrEnum):
     """No log at all. Spawn it fresh."""
 
     DYNAMIC = "dynamic"
-    """The logs of a dynamic task that a tend keeps. A dynamic task is never scheduled, and while it is in this state no tend archives its logs. `TaskObservation.run_match` says why they stay. A manifest task's log was written by the same `eval()` call, so they belong to the run, and signoff keeps them too. Or no such log was read while a log in the directory is unreadable, so they are kept until that log reads, is removed, or is signed over."""
+    """The log of a dynamic task that belongs to the run: a log of the same `eval()` call is the log of a manifest task. Keep it: it is never scheduled, and never archived while that log is in the directory."""
 
     ORPHANED = "orphaned"
-    """A log whose identifier is not in the current definition, and for a dynamic task one that no manifest task's log was written with in a directory that read whole. Archive it."""
-
-
-class RunMatch(StrEnum):
-    """What the logs of a dynamic task's `eval()` call say about whether its log belongs to the run.
-
-    A detail of a dynamic task's observation, beside its state: `MATCHED` and `UNDETERMINED` are both `TaskState.DYNAMIC` because a tend keeps both, and only a `MATCHED` log is known to hold samples of the run.
-    """
-
-    MATCHED = "matched"
-    """A log of its `eval()` call is the log of a manifest task, so the log belongs to the run."""
-
-    UNDETERMINED = "undetermined"
-    """No log of its `eval()` call that was read is the log of a manifest task, and a log in the directory could not be read. The unreadable log may be one, so the log is kept, and nothing in it is reported as the run's. `TaskObservation.waiting_on` names the files it is kept for."""
-
-    UNMATCHED = "unmatched"
-    """Every log in the directory was read, and none of its `eval()` call is the log of a manifest task: each belongs to a task that was dropped from the definition, or there is none. The log is an orphan, and it leaves with those logs, which are orphans too."""
+    """A log whose identifier is not in the current definition. Archive it."""
 
 
 class IncompleteReason(StrEnum):
@@ -360,53 +339,37 @@ class TaskObservation:
     """Samples × epochs the manifest calls for (`None` for a dynamic task and for an orphan)."""
 
     call_logs: tuple[LogAttempt, ...] = ()
-    """For a dynamic task, the logs its logs go with (`call_logs`), oldest first: every log of a task that is not dynamic that the same `eval()` call wrote, the log of the task that added it among them. Empty for any other task, and for a dynamic task with no such log in the directory.
+    """For a dynamic task, every log of a task that is not dynamic that the same `eval()` call wrote, oldest first. Its creator's log is one of them. Empty for any other task.
 
-    The link every decision about a dynamic task's log is made from. Its log is kept while one of these is a manifest task's log (`run_match`), is left alone while a live worker is running the task one of them belongs to (`_schedule.reconcile`), keeps these in the signed directory with it (`_signoff.curate`), and comes back from the archive when one of these is, or is restored as, a manifest task's log in the directory (`_launch.delta`).
+    A dynamic task's log is kept while one of these is a manifest task's log, and each of them that is a superseded attempt stays in the signed directory with it (`_signoff.curate`).
     """
-
-    run_match: RunMatch | None = None
-    """For a dynamic task, what `call_logs` say about whether its log belongs to the run. `None` for any other task."""
-
-    waiting_on: tuple[str, ...] = ()
-    """For a dynamic task whose `run_match` is `UNDETERMINED`, the locations of the unreadable files it is kept for: every file in the directory that could not be read, since any of them may be the log of a manifest task of its `eval()` call. Empty for any other task."""
 
     @property
     def dynamic(self) -> bool:
-        """Whether these are the logs of a dynamic task, whatever has happened to its creator.
-
-        True of the log itself, so it does not change when a relaunch drops the tasks it ran with and the state goes from `DYNAMIC` to `ORPHANED`, or when a log in the directory stops reading. It is the question to ask about what the log is: the log of a task that its creator started and no worker was given, so one that is never scheduled and never retried. Whether its samples are reported with the run is a second question (`run_dynamic`). It is true only of a task fed through a handle, the one kind of dynamic task Inspect marks in the log, so it is not the question the tuning loop asks, which leaves out every task a worker was not given (`_tend.turn._signals`).
-        """
-        return self.run_match is not None
-
-    @property
-    def run_dynamic(self) -> bool:
-        """Whether these are the logs of a dynamic task that is known to belong to the run (`belongs_to_run`).
-
-        The one population of dynamic work that is reported: its errored samples are classed, and its samples are the ones in the dynamic clause of the totals line and in the scoring note's sentence about dynamic tasks. False for a dynamic task's log kept only because a log is unreadable, and for one whose `eval()` call has no task left in the definition.
-        """
-        return belongs_to_run(self.run_match)
+        """Whether these are the logs of a dynamic task, whatever its state: it stays true when a relaunch drops the task's creator and the state goes from `DYNAMIC` to `ORPHANED`."""
+        return any(attempt.dynamic for attempt in self.attempts)
 
     @property
     def counted(self) -> bool:
         """Whether this is one of the run's tasks, so that the samples of its current log are the run's results.
 
-        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results (the task count, the sample totals, the scoring note, scan coverage, what a signature covers and what is published) asks this one question, so that a log being present in the directory is never read as its samples counting.
+        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results asks this, so a log being in the directory is never read as its samples counting.
         """
         return self.task is not None
 
     @property
     def attempts(self) -> list[LogAttempt]:
-        """Every log of this task: the current one, then the superseded ones."""
-        return [*([self.current] if self.current is not None else []), *self.superseded]
+        """Every log of this task, oldest first."""
+        attempts = list(self.superseded)
+        if self.current is not None:
+            attempts.append(self.current)
+        return sorted(attempts, key=lambda attempt: attempt.created)
 
     @property
     def key(self) -> str:
-        """Human-facing display key: the manifest's for a task in the definition, and one built from the log for a task with no manifest row.
+        """Human-facing display key, falling back to the log's task name where there is no manifest row.
 
-        **A dynamic task is named by its task name and its task id** (`rollouts (task kZq8NHWLUE3U)`). A creator can add any number of tasks under one name, and the task id is what Inspect gives each of them afresh, so it is the one thing in the log that tells two apart. It does not change from tend to tend, it is in the log's file name, and `inspect ctl` takes it as `TASK`. The key is the same whatever the state of the log, so a statement that names the task (an item, a heading in `analysis.md`) names it the same way for as long as the log is in the directory. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
-
-        An orphan is named by its log's task name alone.
+        A dynamic task is named by its task name and the start of its task id (`rollouts (task kZq8NHWLUE3U)`), because a creator can add any number of tasks under one name. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
         """
         if self.task is not None:
             return self.task.key
@@ -495,7 +458,7 @@ async def observe_logs_async(
             attempts.setdefault(result.identifier, []).append(result)
 
     for identifier in attempts:
-        attempts[identifier].sort(key=_recency, reverse=True)
+        attempts[identifier].sort(key=lambda attempt: attempt.created, reverse=True)
 
     return ObservedLogs(
         log_dir=log_dir,
@@ -540,9 +503,14 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    written_with = call_logs(logs)
+    # every log that is not a dynamic task's, by the `eval()` call that wrote it
+    by_run: dict[str, list[LogAttempt]] = {}
+    for attempts in logs.attempts.values():
+        for attempt in attempts:
+            if not attempt.dynamic:
+                by_run.setdefault(attempt.run_id, []).append(attempt)
     tasks.extend(
-        _observe_unnamed(identifier, logs, named, written_with)
+        _observe_unnamed(identifier, logs, named, by_run)
         for identifier in sorted(logs.attempts)
         if identifier not in named
     )
@@ -550,98 +518,31 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
 
 
-def belongs_to_run(match: RunMatch | None) -> bool:
-    """Whether a log with this match is a dynamic task's log that is known to belong to the run.
-
-    The one statement of the test, for the observation of a task (`TaskObservation.run_dynamic`) and for anything that carries a task's match on without the observation, as a progress row does (`_tend.progress.TaskProgress.run_dynamic`).
-
-    Args:
-        match: A task's `TaskObservation.run_match`, which is `None` for a task that is not dynamic.
-    """
-    return match is RunMatch.MATCHED
-
-
-def call_logs(logs: ObservedLogs) -> dict[str, tuple[LogAttempt, ...]]:
-    """The logs each dynamic task's log goes with, by the location of the dynamic task's log.
-
-    A dynamic task's log does not record which task added it, and nothing else Inspect writes does. What it records is the `eval()` call it was written by (`run_id`), which the log of the task that added it shares with the log of every other task of that call. So the logs it goes with are every log in the directory with that `run_id` that is not itself a dynamic task's log. With one task per worker that is its creator's log alone. With several tasks in one worker it is the log of every task of that `eval()` call, and its creator's is one of them, not told apart from the rest.
-
-    This is the one definition of the link. `observe_tasks` reads a dynamic task's state from it, signoff reads from it which superseded attempts stay (`_signoff.curate`), and a launch reads from it which archived attempts come back with a restored task (`_launch.delta`). It needs no manifest, so it serves the archive, and the log directory and its archive read together, as well as the log directory.
-
-    Args:
-        logs: A directory of logs, as `observe_logs` read it.
-
-    Returns:
-        One entry per dynamic task log: the logs of its `eval()` call, oldest first, which is empty where no other log has its `run_id`.
-    """
-    by_run: dict[str, list[LogAttempt]] = {}
-    dynamic: list[LogAttempt] = []
-    for attempts in logs.attempts.values():
-        for attempt in attempts:
-            if attempt.dynamic:
-                dynamic.append(attempt)
-            else:
-                by_run.setdefault(attempt.run_id, []).append(attempt)
-    for written in by_run.values():
-        written.sort(key=lambda attempt: (attempt.created, attempt.location))
-    return {
-        attempt.location: tuple(by_run.get(attempt.run_id, ())) for attempt in dynamic
-    }
-
-
 def _observe_unnamed(
     identifier: str,
     logs: ObservedLogs,
     named: set[str],
-    written_with: dict[str, tuple[LogAttempt, ...]],
+    by_run: dict[str, list[LogAttempt]],
 ) -> TaskObservation:
-    """The verdict on an identifier the manifest does not name: a dynamic task's, or an orphan's.
-
-    **Where the logs of a dynamic task belong is decided here, for every step that keeps, archives or restores them.** They go with the logs of their `eval()` call (`call_logs`). While one of those is a manifest task's log the dynamic task is `DYNAMIC`. Otherwise its logs are orphans, like the logs of that call that were read, so the same tend archives both.
-
-    **Nothing is called an orphan on the strength of a read that failed.** A log that could not be read may be the log of a manifest task of the same `eval()` call, and a header that did not read is the only place that would say so. One failed read is also an ordinary event: a file caught between two writes, a remote directory that did not answer. So while any log in the directory is unreadable, a dynamic task that no manifest task's log was read for is kept (`DYNAMIC`), marked `RunMatch.UNDETERMINED`, which keeps its samples out of what is reported as the run's, and carries the files it is kept for (`TaskObservation.waiting_on`). That holds whether or not other logs of its call were read: with several tasks in one worker, the log that was read can be a dropped task's while the log that was not is the creator's. Keeping the log a tend longer costs nothing, where archiving it wrongly takes a launch to undo, and until then its samples are missing from every figure. The wait ends when the file reads, when it is removed, or at a signoff that goes ahead without it (`_signoff.curate`).
-    """
-    attempts = logs.attempts[identifier]
-    current = logs.current(identifier)
-    superseded = logs.superseded(identifier)
-    if not any(attempt.dynamic for attempt in attempts):
-        return TaskObservation(
-            identifier=identifier,
-            state=TaskState.ORPHANED,
-            task=None,
-            current=current,
-            superseded=superseded,
-        )
-
-    # one entry per log of the call, however many of the task's logs it wrote
-    tied = {
-        log.location: log
-        for attempt in attempts
-        for log in written_with.get(attempt.location, ())
+    """The verdict on an identifier the manifest does not name: `DYNAMIC` for a dynamic task while a log of its `eval()` call is a manifest task's log, and `ORPHANED` otherwise."""
+    run_ids = {
+        attempt.run_id for attempt in logs.attempts[identifier] if attempt.dynamic
     }
-    if any(log.identifier in named for log in tied.values()):
-        match = RunMatch.MATCHED
-    elif logs.unreadable:
-        match = RunMatch.UNDETERMINED
-    else:
-        match = RunMatch.UNMATCHED
+    call_logs = sorted(
+        (log for run_id in run_ids for log in by_run.get(run_id, ())),
+        key=lambda log: (log.created, log.location),
+    )
     return TaskObservation(
         identifier=identifier,
         state=(
-            TaskState.ORPHANED if match is RunMatch.UNMATCHED else TaskState.DYNAMIC
+            TaskState.DYNAMIC
+            if any(log.identifier in named for log in call_logs)
+            else TaskState.ORPHANED
         ),
         task=None,
-        current=current,
-        superseded=superseded,
-        call_logs=tuple(
-            sorted(tied.values(), key=lambda log: (log.created, log.location))
-        ),
-        run_match=match,
-        waiting_on=(
-            tuple(log.location for log in logs.unreadable)
-            if match is RunMatch.UNDETERMINED
-            else ()
-        ),
+        current=logs.current(identifier),
+        superseded=logs.superseded(identifier),
+        call_logs=tuple(call_logs),
     )
 
 
@@ -649,7 +550,7 @@ def _observe_task(
     manifest: Manifest, task: ManifestTask, logs: ObservedLogs
 ) -> TaskObservation:
     required = task.samples * task.epochs
-    current = current_attempt(manifest, task, logs.attempts.get(task.identifier, []))
+    current = _current(manifest, task, logs)
     if current is None:
         return TaskObservation(
             identifier=task.identifier,
@@ -674,55 +575,22 @@ def _observe_task(
     )
 
 
-def current_attempt(
-    manifest: Manifest, task: ManifestTask, attempts: Sequence[LogAttempt]
+def _current(
+    manifest: Manifest, task: ManifestTask, logs: ObservedLogs
 ) -> LogAttempt | None:
     """The attempt that answers for a task, once the question being asked is known.
 
     `ObservedLogs.current` cannot ask this — it serves directories with no manifest to compare against, so its rule is the newest successful attempt and nothing else. That rule holds until a run's shape moves and moves back: slice A, then B, then A again, where the newest success answers B and the one before it answers A. Taking the newest then re-runs work that is sitting in the directory, and for a redirect it re-runs it from nothing.
 
-    So the shape picks which attempts can be the run's answer, and everything else — short, errored, invalidated — decides what to do with the one that is picked. **Where any attempt was produced under the shape the run is asking for, the election is held among those attempts alone**, by the manifest-free rule: the newest that succeeded, or the newest of them where none did. An attempt that answers another question never displaces one that answers this one, whatever its status. A success under another gateway or sandbox holds no sample worth keeping, and electing it starts the task from nothing. A success under another slice is ordinarily the log the attempts under this slice were resumed from, and a resumed attempt's log holds every sample of its predecessor that is still wanted (Inspect copies them in before the log's first write), so resuming from the newest attempt under this slice keeps all of that and whatever was finished since. The one election this costs anything is a slice returned to whose own attempt never finished while a later attempt under another slice did: the task resumes from its unfinished attempt and may run again samples that the other log holds. Where no attempt matches, the manifest-free rule stands over all of them: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
-
-    **The election does not change when attempts that answer another question are added to the directory**, which is what a launch relies on. A restore brings a task back only where an archived attempt answers the shape, and may bring back other attempts with it that do not (`_launch.delta`): they are never elected, so the task carries on from the attempt that answers.
-
-    Public because `launch` orders a restore by it: the attempt that will be elected is moved first, so a restore that stops half-way leaves a directory in which the election is already the final one.
-
-    Args:
-        manifest: Desired state, whose overrides and options say what shape is being asked for.
-        task: The manifest row the attempts are paired with.
-        attempts: The task's attempts, newest first.
-
-    Returns:
-        The elected attempt, or `None` where the task has none.
-    """
-    answering = [
-        attempt for attempt in attempts if answers_shape(manifest, task, attempt)
-    ]
-    return _elect(answering or attempts)
-
-
-def _elect(attempts: Sequence[LogAttempt]) -> LogAttempt | None:
-    """The newest successful attempt of some, or the newest of them where none succeeded.
-
-    Args:
-        attempts: Attempts of one identifier, newest first.
+    So the shape picks which attempt is the run's answer, and everything else — short, errored, invalidated — decides what to do with the one it picked. Where no attempt matches, the manifest-free rule stands: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
     """
     return next(
-        (attempt for attempt in attempts if attempt.status == "success"),
-        attempts[0] if attempts else None,
-    )
-
-
-def _recency(attempt: LogAttempt) -> tuple[str, bool, float, str]:
-    """The key attempts of one identifier are ordered by, greatest first.
-
-    `created` orders attempts. The rest orders copies of one log, which share it. Inspect rewrites a log file whole each time it flushes, so a copy of a log taken while it was being written (a move that met the file mid-run, or one interrupted between its copy and its delete) is that log as it stood at an earlier moment. A copy that finished is therefore ahead of one that did not, and of two that did not, the one written later is ahead. The location makes the order total, so two readings of one directory always agree.
-    """
-    return (
-        attempt.created,
-        attempt.status != "started",
-        attempt.mtime or 0.0,
-        attempt.location,
+        (
+            attempt
+            for attempt in logs.attempts.get(task.identifier, [])
+            if attempt.status == "success" and answers_shape(manifest, task, attempt)
+        ),
+        logs.current(task.identifier),
     )
 
 

@@ -23,10 +23,8 @@ from .._evalset.instances import ClassedLog
 from .._evalset.observe import (
     LogAttempt,
     ObservedTasks,
-    RunMatch,
     TaskObservation,
     TaskState,
-    belongs_to_run,
 )
 from .._util.size import format_bytes
 from .._worker import (
@@ -115,9 +113,6 @@ class TaskProgress:
     state: TaskState = TaskState.MISSING
     identifier: str = ""
 
-    run_match: RunMatch | None = None
-    """For a dynamic task's row, whether its log is known to belong to the run (`TaskObservation.run_match`). `None` for any other row."""
-
     completed: int = 0
     """Samples finished without error."""
 
@@ -193,14 +188,6 @@ class TaskProgress:
         Read off the state, which is `DYNAMIC` or `ORPHANED` for exactly the rows with no manifest task. Such a row is shown in every table, and its samples are left out of every figure about the run as a whole (`Progress`).
         """
         return self.state not in (TaskState.DYNAMIC, TaskState.ORPHANED)
-
-    @property
-    def run_dynamic(self) -> bool:
-        """Whether this row's samples are the run's dynamic work: the row of a dynamic task whose log is known to belong to the run (`TaskObservation.run_dynamic`).
-
-        These are the rows whose errored samples are classed, so they are the rows the dynamic clause of the totals line is over. Never true of a row that is `counted`: only a dynamic task has a match, and its state is `DYNAMIC` whenever the match says it belongs.
-        """
-        return belongs_to_run(self.run_match)
 
 
 def task_progress(
@@ -383,7 +370,6 @@ def _row(
         model=model,
         state=task.state,
         identifier=task.identifier,
-        run_match=task.run_match,
         completed=completed,
         total=total,
         errored=errored,
@@ -553,7 +539,7 @@ class Progress:
 
     **The rows are everything shown; the totals are over the run's results.** A row is shown for every task with a log in the directory, and only the rows of the run's own tasks (`counted`) are summed: the samples of a dynamic task are kept with the run and are not its results. A caller that wants a figure about the run reads a total here, and never sums `rows` itself.
 
-    **Every row is in at most one population, and each population is asked for by name.** `counted` is the run's results. `dynamic` is the run's dynamic work, reported apart. `undetermined` is the dynamic tasks' logs that are not known to belong to the run, which are shown and summed nowhere. A row in none of the three is an orphan's, which is leaving the directory.
+    **Every row is in at most one population.** `counted` is the run's results. `dynamic` is the run's dynamic tasks, reported apart. A row in neither is an orphan's, which is leaving the directory.
     """
 
     rows: list[TaskProgress] = field(default_factory=list[TaskProgress])
@@ -571,19 +557,8 @@ class Progress:
 
     @property
     def dynamic(self) -> list[TaskProgress]:
-        """The rows of the run's dynamic work (`TaskProgress.run_dynamic`), which `fleet_totals` reports apart from the run's totals.
-
-        The dynamic tasks whose errored samples are classed, so a figure over these rows and the failure table beside it are about the same samples.
-        """
-        return [row for row in self.rows if row.run_dynamic]
-
-    @property
-    def undetermined(self) -> list[TaskProgress]:
-        """The rows of dynamic tasks whose logs are kept only because a log in the directory is unreadable (`RunMatch.UNDETERMINED`).
-
-        Nothing in them is reported as the run's: they are in no total, and `fleet_totals` says how many there are so that the rows on screen and the count beside them can be reconciled.
-        """
-        return [row for row in self.rows if row.run_match is RunMatch.UNDETERMINED]
+        """The rows of the run's dynamic tasks, which `fleet_totals` reports apart from the run's totals."""
+        return [row for row in self.rows if row.state is TaskState.DYNAMIC]
 
     @property
     def completed(self) -> int:
@@ -615,11 +590,11 @@ def fleet_totals(progress: Progress) -> str | None:
 
     One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` where the table has one row, which the line would only restate. Any second row brings the line: a second task of the run, a dynamic task's row, or the row of a task dropped from the definition whose log has not left yet. The totals are still the run's alone, so beside a row that is not one of the run's tasks the line is what says that the row's samples are not in them.
 
-    The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 3/6 in 1 dynamic task, 2 running, 1 errored`), so the work is still summed for a reader and is not added to the run's figures. The clause is over the run's dynamic work (`Progress.dynamic`): finished, running and abandoned logs alike. A dynamic task's log that is not known to belong to the run is in neither sum, and the line says how many such rows there are and what ends it.
+    The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 3/6 in 1 dynamic task, 2 running, 1 errored`), so the work is still summed for a reader and is not added to the run's figures. The clause is over the run's dynamic tasks (`Progress.dynamic`): finished, running and abandoned logs alike.
     """
     if len(progress.rows) < 2:
         return None
-    dynamic, undetermined = progress.dynamic, progress.undetermined
+    dynamic = progress.dynamic
     parts = [f"{progress.completed}/{progress.total} samples"]
     if progress.total:
         parts.append(f"{round(progress.fraction * 100)}%")
@@ -649,12 +624,6 @@ def fleet_totals(progress: Progress) -> str | None:
                     *moving,
                 ]
             )
-        )
-    if undetermined:
-        parts.append(
-            f"{len(undetermined)} dynamic "
-            f"task{'' if len(undetermined) == 1 else 's'} not counted until "
-            f"every log reads"
         )
     return " · ".join(parts)
 

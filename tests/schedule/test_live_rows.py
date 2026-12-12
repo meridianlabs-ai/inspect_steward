@@ -10,15 +10,12 @@ from typing import Any
 
 import pytest
 from inspect_steward._schedule import InFlight, RunningWorker
-from inspect_steward._signoff import ORPHANS, Signoff, signoff
 from inspect_steward._tend import status
 from inspect_steward._tend.items import ORPHAN_RUNNING
 from inspect_steward._worker import ConfigView, LiveFleet, LiveSamples, LiveTask
-from inspect_steward._worker.live import UnplacedRow
 from inspect_steward._workspace import (
     ACTION,
     Workspace,
-    create_workspace,
     read_journal,
 )
 
@@ -125,11 +122,6 @@ def test_dynamic_tasks_are_not_tuned_and_do_not_cut_their_creator(
     assert result.tuning.moves == []
     assert result.tuning.record["levels"] == {CREATOR.identifier: BUDGET}
     assert result.tuning.record["budget"] == BUDGET
-    plural = "s" if dynamic != 1 else ""
-    assert (
-        f"{dynamic} dynamic task{plural} running — not tuned, and not counted "
-        f"against the sandbox budget"
-    ) in result.tuning.lines
     assert not [
         event
         for event in read_journal(workspace.journal).events
@@ -171,9 +163,6 @@ def test_a_task_a_running_task_added_is_not_tuned_or_charged_whichever_kind_it_i
         CREATOR.identifier: BUDGET // 2,
         kept.identifier: BUDGET // 2,
     }
-    assert (
-        "1 dynamic task running — not tuned, and not counted against the sandbox budget"
-    ) in result.tuning.lines
     # only a fed task's log is kept with the run
     assert len(result.archived) == (0 if handle else 1)
 
@@ -246,10 +235,6 @@ def test_a_dropped_creator_s_dynamic_tasks_are_not_tuned_while_its_worker_runs(
         kept.identifier: 9,
         dropped.identifier: 9,
     }
-    assert (
-        "5 dynamic tasks running — not tuned, and not counted against the sandbox "
-        "budget"
-    ) in result.tuning.lines
     assert result.archived == []
     assert {task.identifier for task in added} <= {
         row.identifier for row in result.progress.rows
@@ -271,42 +256,6 @@ def test_a_dropped_creator_is_still_tuned_beside_its_dynamic_tasks(
         [(f"T-{kept.task_id}", 14), (f"T-{dropped.task_id}", 14)]
     )
     assert not {f"T-{task.task_id}" for task in added} & {task for task, _ in sent}
-
-
-def test_a_dynamic_task_its_worker_has_finished_is_not_counted_as_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The tuning block counts the dynamic tasks running now.
-
-    A worker lists every task of its `eval()` call until the call ends, so a creator that has finished with three hundred dynamic tasks and is feeding five reports three hundred and five rows.
-    """
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1")
-    done, feeding = [fed(n) for n in range(3)], [fed(n) for n in range(3, 5)]
-    for task in done:
-        write_log(workspace.logs, task, run_id="run-1", total=3)
-    for task in feeding:
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (CREATOR,))
-    reporting(
-        monkeypatch,
-        LiveFleet(
-            tasks={
-                CREATOR.identifier: row(CREATOR),
-                **{task.identifier: row(task) for task in feeding},
-                **{task.identifier: replace(row(task), finished=True) for task in done},
-            }
-        ),
-    )
-
-    result = status(workspace)
-
-    assert [line for line in result.tuning.lines if "dynamic" in line] == [
-        "2 dynamic tasks running — not tuned, and not counted against the sandbox "
-        "budget"
-    ]
-    assert result.progress.live is not None
-    assert result.progress.live.tasks == 3
 
 
 def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(
@@ -338,111 +287,17 @@ def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(
     assert result.tuning.record["levels"] == {running.identifier: BUDGET}
 
 
-@pytest.mark.parametrize("dynamic", [1, 27])
-def test_a_dropped_creator_still_running_is_one_item_however_many_logs_are_held(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dynamic: int
+def test_a_dropped_creator_still_running_is_one_item_and_its_dynamic_logs_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One event, one item: the creator a worker is still running. Its dynamic tasks' logs are held in the directory with it and are counted in its sentence."""
-    create_workspace(tmp_path, git=False)
+    """One event, one item: the creator a worker is still running. Its dynamic tasks' logs stay in the directory with its own until that worker exits, and raise nothing of their own."""
     workspace, _, dropped, _ = dropped_creator(
-        tmp_path, monkeypatch, level=9, dynamic=dynamic
+        tmp_path, monkeypatch, level=9, dynamic=27
     )
 
     result = turn(workspace)
 
     (item,) = [item for item in result.items if item.kind == ORPHAN_RUNNING]
     assert item.subject == dropped.identifier
-    assert "search is still running work the definition no longer asks for" in (
-        item.summary
-    )
-    held = (
-        "the log of 1 dynamic task its worker ran stays in the log directory"
-        if dynamic == 1
-        else f"the logs of {dynamic} dynamic tasks its worker ran stay in the log "
-        "directory"
-    )
-    assert f"{held} until that worker exits" in item.summary
     assert result.summary.orphans_running == [dropped.identifier]
-
-    signed = signoff(workspace, by="kaia")
-    assert isinstance(signed, Signoff)
-    (blocker,) = [blocker for blocker in signed.blockers if blocker.kind == ORPHANS]
-    assert blocker.summary.startswith(
-        "1 task the definition no longer names is still running"
-    )
-    assert blocker.remedy == "wait for its worker to exit, or stop it"
-
-
-def unplaced_run(root: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
-    """A settled run whose worker reports one row naming a log nobody observed, and one row with no log yet."""
-    workspace, _ = prepared(root, [CREATOR])
-    write_log(workspace.logs, CREATOR)
-    reporting(
-        monkeypatch,
-        LiveFleet(
-            unplaced=(
-                UnplacedRow(pid=4242, task="search", log_location="/elsewhere/a.eval"),
-                UnplacedRow(pid=4242, task="rollouts", log_location=""),
-            )
-        ),
-    )
-    return workspace
-
-
-def test_a_row_naming_a_log_nobody_observed_is_written_to_the_operational_log(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A worker writing a log the observation does not hold is said, with the worker and the log. A row that has not opened a log yet is the ordinary start of a task and is not."""
-    workspace = unplaced_run(tmp_path, monkeypatch)
-
-    turn(workspace)
-
-    (line,) = [
-        line
-        for line in workspace.log.read_text(encoding="utf-8").splitlines()
-        if "pid 4242" in line
-    ]
-    assert "task search" in line
-    assert "/elsewhere/a.eval" in line
-    assert "left out" in line
-
-
-def test_a_status_writes_nothing_about_an_unplaced_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    workspace = unplaced_run(tmp_path, monkeypatch)
-
-    status(workspace)
-
-    assert not workspace.log.exists()
-
-
-def test_a_dropped_task_s_item_says_when_its_worker_s_dynamic_logs_stay_with_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A dynamic task's log is kept through every task its worker ran, so dropping the task that added it does not remove it while another task of that worker is in the definition.
-
-    A log does not record which task added a dynamic task, only the `eval()` call that wrote it. The item for the dropped task says the dynamic task's log stays, because nothing else explains why it is still in the results.
-    """
-    create_workspace(tmp_path, git=False)
-    kept, dropped = SynthTask("kept", samples=400), SynthTask("search", samples=400)
-    added = fed(0)
-    workspace, _ = prepared(tmp_path, [kept])
-    for task in (kept, dropped, added):
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (kept, dropped))
-    reporting(
-        monkeypatch,
-        LiveFleet(tasks={task.identifier: row(task, 9) for task in (kept, dropped)}),
-    )
-
-    result = turn(workspace)
-
-    (item,) = [item for item in result.items if item.kind == ORPHAN_RUNNING]
-    assert item.subject == dropped.identifier
-    assert (
-        "the log of 1 dynamic task its worker ran stays with the run after that, "
-        "because the worker also ran a task the definition still names"
-    ) in item.summary
-    assert "until that worker exits" not in item.summary
-    assert result.summary.held_dynamic == {dropped.identifier: []}
+    assert result.archived == []

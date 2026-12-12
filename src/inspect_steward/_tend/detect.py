@@ -40,15 +40,14 @@ from .._evalset.instances import (
     InstanceBatch,
     classed_instances,
 )
+from .._evalset.logkey import log_key
 from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
     ObservedTasks,
-    RunMatch,
     TaskState,
     UnreadableLog,
 )
-from .._scan.findings import log_key
 from .._schedule.reconcile import InFlight
 from .._util.jsonl import unix_time
 from .._worker import TAIL_BYTES
@@ -144,7 +143,7 @@ def detect(
         writing=sorted(
             task.identifier
             for task in observed.tasks
-            if task.run_dynamic
+            if task.state is TaskState.DYNAMIC
             and any(
                 attempt.status == "started" and attempt.location not in abandoned
                 for attempt in task.attempts
@@ -161,12 +160,12 @@ def _abandoned(
 
     A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs.
 
-    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`TaskObservation.run_dynamic`): one kept because the log it belongs with may be the unreadable one has no log of a manifest task to judge it by, and its samples are not in the census either way (`_tracked`).
+    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that belongs to the run is judged: an orphan's samples are not in the census (`_tracked`).
     """
     return frozenset(
         attempt.location
         for task in observed.tasks
-        if task.run_dynamic
+        if task.state is TaskState.DYNAMIC
         for attempt in task.attempts
         if attempt.status == "started"
         and not _being_written(attempt, task.call_logs, inflight, fleet)
@@ -207,7 +206,7 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
 
 
 def scan_attempts(observed: ObservedTasks) -> dict[str, LogAttempt]:
-    """The run's log attempts keyed the way a scan row names them (`_scan.findings.log_key`).
+    """The run's log attempts keyed the way a scan row names them (`_evalset.logkey.log_key`).
 
     The logs of the run's tasks only (`ObservedTasks.counted`), so a row belonging to an orphan finds nothing here and is dropped. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
@@ -247,7 +246,7 @@ def _tracked(
 ) -> ObservedLogs:
     """The directory narrowed to the run's own identifiers.
 
-    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve. The same goes for a dynamic task's log that is kept only because a log in the directory could not be read (`RunMatch.UNDETERMINED`): it is not known to belong to the run, and once the directory reads cleanly it may be an orphan.
+    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve.
 
     Args:
         observed: The manifest read against the directory, which says what each identifier is.
@@ -258,10 +257,7 @@ def _tracked(
         task.identifier
         for task in observed.tasks
         if task.state is TaskState.ORPHANED
-        or (
-            task.state is TaskState.DYNAMIC
-            and (not include_dynamic or task.run_match is not RunMatch.MATCHED)
-        )
+        or (task.state is TaskState.DYNAMIC and not include_dynamic)
     }
     if not dropped:
         return logs

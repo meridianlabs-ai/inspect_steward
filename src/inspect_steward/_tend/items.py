@@ -94,7 +94,6 @@ DRIFT = "drift"
 DEGRADED = "degraded"
 ORPHAN_RUNNING = "orphan_running"
 UNREADABLE = "unreadable"
-KEPT_DYNAMIC = "kept_dynamic"
 ACTION_FAILED = "action_failed"
 UNSUPERVISED = "unsupervised"
 TIMER_DRIFT = "timer_drift"
@@ -116,7 +115,6 @@ OWNERS = {
     DEGRADED: Owner.OPERATOR,
     ORPHAN_RUNNING: Owner.OPERATOR,
     UNREADABLE: Owner.AGENT,
-    KEPT_DYNAMIC: Owner.AGENT,
     ACTION_FAILED: Owner.AGENT,
     UNSUPERVISED: Owner.OPERATOR,
     TIMER_DRIFT: Owner.OPERATOR,
@@ -271,7 +269,6 @@ def tend_items(
         *_degraded(result),
         *_orphans(result, lookup),
         *_unreadable(observed),
-        *_kept_dynamic(observed),
         *_unwritten(result),
         *_supervision(result),
         *_failures(result),
@@ -857,23 +854,10 @@ def _degraded(result: "TendResult") -> list[Item]:
 
 
 def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[Item]:
-    """One item per task a live worker was given that the definition no longer names.
-
-    The task is what an operator acts on: its worker is what they wait for or stop. The dynamic tasks whose logs are held in the directory with it (`Summary.held_dynamic`) are part of the same event, so they are counted in its sentence and raise nothing of their own. A creator dropped with twenty-seven dynamic tasks is one item, and it is gone when that one worker is.
-
-    A dynamic task's log goes with every task its worker ran, not only with the task that added it, because a log does not record which task that was (`_evalset.observe.call_logs`). So where the worker also ran a task the definition still names, the dynamic task logs it wrote are not held: they stay with the run for good, also when the dropped task is the one that added them. The sentence says that too, since nothing else tells an operator why dropping a task left its dynamic tasks' logs in the results.
-    """
     items: list[Item] = []
     for identifier in result.summary.orphans_running:
         observation = lookup.get(identifier)
         key = observation.key if observation is not None else identifier
-        held = len(result.summary.held_dynamic[identifier])
-        staying = sum(
-            1
-            for task in lookup.values()
-            if task.run_dynamic
-            and any(log.identifier == identifier for log in task.call_logs)
-        )
         items.append(
             Item(
                 id=f"orphan:{_named(observation, identifier)}",
@@ -884,23 +868,6 @@ def _orphans(result: "TendResult", lookup: dict[str, TaskObservation]) -> list[I
                 summary=(
                     f"{key} is still running work the definition no longer "
                     f"asks for (stopping a worker is not a mechanical act)"
-                    + (
-                        f"; the log{'' if held == 1 else 's'} of {held} dynamic "
-                        f"task{'' if held == 1 else 's'} its worker ran "
-                        f"stay{'s' if held == 1 else ''} in the log directory "
-                        f"until that worker exits"
-                        if held
-                        else ""
-                    )
-                    + (
-                        f"; the log{'' if staying == 1 else 's'} of {staying} "
-                        f"dynamic task{'' if staying == 1 else 's'} its worker "
-                        f"ran stay{'s' if staying == 1 else ''} with the run "
-                        f"after that, because the worker also ran a task the "
-                        f"definition still names"
-                        if staying
-                        else ""
-                    )
                 ),
             )
         )
@@ -926,48 +893,6 @@ def _unreadable(observed: ObservedTasks) -> list[Item]:
         )
         for log in observed.unreadable
     ]
-
-
-def _kept_dynamic(observed: ObservedTasks) -> list[Item]:
-    """One item per unreadable file that dynamic task logs are kept for, saying how many and what ends the wait.
-
-    While a log cannot be read, a dynamic task's log that no manifest task's log was read for is kept in the directory and counted nowhere, because the unreadable log may be the one it belongs with (`TaskObservation.waiting_on`). Nothing else says why such a log is still there.
-
-    **An item of its own, beside the file's.** That the file does not read and that logs are kept for it are two facts with two lifetimes. The file's item is what a signoff refuses over and what `anomalies.md` quotes once it is acknowledged, so it says only what stays true of the file. Logs can start to be kept for a file that was acknowledged long before, and they stop being kept at a signoff that leaves the file where it is. With an id of its own this item appears when the first log is kept, whatever was acknowledged about the file, and acknowledging it accepts the wait and nothing about the file.
-
-    **Per file, and not per count**, as the file's item is: a creator's dynamic tasks arrive one by one, and a count in the id would say the same thing again for each.
-    """
-    items: list[Item] = []
-    for log in observed.unreadable:
-        kept = sum(1 for task in observed.tasks if log.location in task.waiting_on)
-        if not kept:
-            continue
-        one = kept == 1
-        items.append(
-            Item(
-                id=f"{KEPT_DYNAMIC}:{_basename(log.location)}",
-                kind=KEPT_DYNAMIC,
-                owner=OWNERS[KEPT_DYNAMIC],
-                level=Level.ATTENTION,
-                subject=log.location,
-                # the fact first and the explanation after it, so that a post
-                # that trims the sentence (`notify.SAID`) keeps the fact
-                summary=(
-                    f"the log{'' if one else 's'} of {kept} dynamic "
-                    f"task{'' if one else 's'} stay{'s' if one else ''} in the "
-                    f"log directory and {'is' if one else 'are'} counted nowhere "
-                    f"while {_basename(log.location)} cannot be read, because "
-                    f"that file may be the log of a task "
-                    f"{'it' if one else 'they'} ran with; once every log reads "
-                    f"or the unreadable ones are moved out, a tend counts "
-                    f"{'it' if one else 'them'} with the run or archives "
-                    f"{'it' if one else 'them'} as a dropped task's, and a "
-                    f"signoff that goes ahead without the unreadable ones "
-                    f"archives {'it' if one else 'them'}"
-                ),
-            )
-        )
-    return items
 
 
 def _unwritten(result: "TendResult") -> list[Item]:

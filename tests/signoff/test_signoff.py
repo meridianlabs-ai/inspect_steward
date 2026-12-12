@@ -36,7 +36,7 @@ from inspect_steward._signoff import (
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
 from inspect_steward._tend.coverage import TaskCoverage
-from inspect_steward._tend.items import SIGNOFF_READY, UNREADABLE, Owner
+from inspect_steward._tend.items import SIGNOFF_READY, UNREADABLE
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
 from inspect_steward._worker import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
@@ -607,10 +607,7 @@ def test_curation_keeps_a_superseded_attempt_a_dynamic_task_s_log_depends_on(
 
 
 def test_curation_keeps_every_log_of_a_dynamic_task(tmp_path: Path) -> None:
-    """A dynamic task is never retried, so a second log under its identifier is a copy or a piece of the one log its eval wrote, and no log of it is superseded.
-
-    Which of the two holds which samples is not in a header, so both stay in the directory the signature covers.
-    """
+    """A dynamic task is never retried, so no log of it is superseded: every log under its identifier stays in the directory the signature covers."""
     workspace, _ = prepared(tmp_path, [TASK])
     creator = write_log(workspace.logs, TASK, run_id="run-1")
     copies = [
@@ -748,7 +745,7 @@ def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
 def test_a_dynamic_log_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
     tmp_path: Path,
 ) -> None:
-    """A dynamic task's log that a tend kept for an unreadable file becomes an orphan's once the file is gone, and the turn inside signoff is then the first to archive it."""
+    """A dynamic task's orphaned log that a tend left in place for an unreadable file is archived once the file is gone, and the turn inside signoff is then the first to archive it."""
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [TASK])
     write_log(workspace.logs, TASK, run_id="run-2")
@@ -766,44 +763,6 @@ def test_a_dynamic_log_the_signoff_s_own_turn_archived_is_not_a_move_that_failed
     assert not dynamic.exists()
     assert result.warnings == []
     assert result.curated is not None and result.curated.failures == []
-
-
-def test_the_signed_report_says_of_an_unreadable_file_only_what_stays_true_of_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A file acknowledged while a dynamic task's log was kept for it is signed over, and the signoff archives that log, so the report's entry for the file does not say a log is kept.
-
-    The kept log has an item of its own, which the acknowledgment of the file leaves open. It refuses no signoff, and it is gone once the signoff has archived the log.
-    """
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [TASK])
-    monkeypatch.chdir(workspace.root)
-    write_log(workspace.logs, TASK, run_id="run-2")
-    dynamic = write_log(
-        workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="run-1"
-    )
-    (workspace.logs / "broken.eval").write_bytes(b"not a log")
-    turn(workspace)
-    assert (
-        run(
-            "ack", "unreadable:broken.eval", "--by", "operator", "--reason", "stray"
-        ).exit_code
-        == 0
-    )
-    waiting = [item.id for item in turn(workspace).items if item.owner is Owner.AGENT]
-
-    result = sign(workspace)
-    (happened,) = [
-        line
-        for line in workspace.anomalies.read_text(encoding="utf-8").splitlines()
-        if line.startswith("- **What happened**")
-    ]
-
-    assert waiting == ["kept_dynamic:broken.eval"]
-    assert result.signature is not None and not dynamic.exists()
-    assert "broken.eval could not be read as a log" in happened
-    assert "dynamic" not in happened
-    assert [item.id for item in turn(workspace).items] == []
 
 
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:

@@ -197,6 +197,5 @@ __all__ = [
     "FINDING_COLUMNS",
     "ScanFindings",
     "flagged",
-    "log_key",
     "scan_findings",
 ]
