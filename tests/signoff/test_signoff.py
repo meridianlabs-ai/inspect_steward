@@ -34,6 +34,7 @@ from inspect_steward._signoff import (
     signoff,
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
+from inspect_steward._tend.coverage import TaskCoverage
 from inspect_steward._tend.detect import detect
 from inspect_steward._tend.items import UNREADABLE, Owner
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
@@ -1905,7 +1906,7 @@ class TestTheCoverageTheSignatureWasTakenOver:
         fed: str | None,
         exceptions: tuple[str, ...],
     ) -> None:
-        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory, and a `status` before and after it shows the same figure."""
+        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory, and a `status` before and after it shows the same figure, per scanner and in the task's table row."""
         from inspect_steward._scan import sync_scan
 
         from ..anomaly.test_scan_items import SCAN_ID, record
@@ -1944,13 +1945,18 @@ class TestTheCoverageTheSignatureWasTakenOver:
             )
         sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
 
-        before = status(workspace).coverage.scanners
+        before = status(workspace).coverage
         result = sign(workspace)
-        after = status(workspace).coverage.scanners
+        after = status(workspace).coverage
 
+        reviewed = 0 if exceptions else 4
         assert result.signature is not None
         assert result.signature.exceptions == exceptions
-        assert before == after == {"scoring_integrity": 0 if exceptions else 4}
+        for shown in (before, after):
+            assert shown.scanners == {"scoring_integrity": reviewed}
+            assert shown.by_task == {
+                TASK.identifier: TaskCoverage(scanned=reviewed, landed=4)
+            }
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(
