@@ -724,20 +724,25 @@ class TestCoverage:
             scanned=2, landed=4
         )
 
+    @pytest.mark.parametrize("retried", [True, False], ids=["after_a_retry", "one_log"])
     def test_a_current_log_that_will_not_read_reports_unknown_not_full(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retried: bool
     ) -> None:
-        # the gap above with the retry's samples unreadable. Falling back to
-        # counting rows here says 4 of 4 — a run reported as fully scanned on
-        # the strength of rows about samples it replaced, which is the
-        # reassuring answer and the wrong one. Unknown is neither, and every
-        # surface has to say so
+        # which samples are in the results is not known without the current
+        # log's summaries, so no row can be counted as about one of them. After
+        # a retry, counting the rows would say 4 of 4 — a run reported as fully
+        # scanned on the strength of rows about samples it replaced. Unknown is
+        # the answer for every task, and every surface has to say so
         workspace = scanning(tmp_path, land=False)
         first = self.whole()
-        old = self.landed(workspace, first, created=self.FIRST, status="error")
-        rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
-        new = self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
-        self.scanned(workspace, old, first)
+        if retried:
+            old = self.landed(workspace, first, created=self.FIRST, status="error")
+            rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
+            new = self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
+            self.scanned(workspace, old, first)
+        else:
+            new = self.landed(workspace, first)
+            self.scanned(workspace, new, first[:3])
         unreadable_summaries(monkeypatch, new)
 
         result = turn(workspace)
