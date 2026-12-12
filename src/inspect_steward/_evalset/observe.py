@@ -16,7 +16,7 @@ Two properties are borrowed from the journal, because they are properties of any
 """
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -239,11 +239,17 @@ class ObservedLogs:
 
         The latest *successful* attempt wins, falling back to the newest attempt when none succeeded. Deliberately not upstream's rule, which takes the newest by file mtime whatever its status: mtime is rewritten by restoring a log from the archive, and a re-run that errored should not displace a good result (execution.md, *Multiple logs per task*).
 
-        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `current_attempt` asks the better one first and applies this rule to what is left.
+        **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `_current` asks the better one first and falls back to this.
 
         **For a dynamic task this is the one log its eval wrote.** A dynamic task is never retried, so several files under its identifier are copies of that one log taken at different moments, and the first of them in `attempts` is the most complete (`_recency`). The archive of a workspace that an earlier Steward release ran can hold such copies, and a launch brings back this one only (`_launch.delta`).
         """
-        return _elect(self.attempts.get(identifier, []))
+        attempts = self.attempts.get(identifier)
+        if not attempts:
+            return None
+        return next(
+            (attempt for attempt in attempts if attempt.status == "success"),
+            attempts[0],
+        )
 
     def superseded(self, identifier: str) -> list[LogAttempt]:
         """Every attempt for an identifier other than the current one."""
@@ -546,7 +552,7 @@ def _observe_task(
     manifest: Manifest, task: ManifestTask, logs: ObservedLogs
 ) -> TaskObservation:
     required = task.samples * task.epochs
-    current = current_attempt(manifest, task, logs.attempts.get(task.identifier, []))
+    current = _current(manifest, task, logs)
     if current is None:
         return TaskObservation(
             identifier=task.identifier,
@@ -571,42 +577,22 @@ def _observe_task(
     )
 
 
-def current_attempt(
-    manifest: Manifest, task: ManifestTask, attempts: Sequence[LogAttempt]
+def _current(
+    manifest: Manifest, task: ManifestTask, logs: ObservedLogs
 ) -> LogAttempt | None:
     """The attempt that answers for a task, once the question being asked is known.
 
     `ObservedLogs.current` cannot ask this — it serves directories with no manifest to compare against, so its rule is the newest successful attempt and nothing else. That rule holds until a run's shape moves and moves back: slice A, then B, then A again, where the newest success answers B and the one before it answers A. Taking the newest then re-runs work that is sitting in the directory, and for a redirect it re-runs it from nothing.
 
-    So the shape picks which attempts can be the run's answer, and everything else — short, errored, invalidated — decides what to do with the one that is picked. **Where any attempt was produced under the shape the run is asking for, the election is held among those attempts alone**, by the manifest-free rule: the newest that succeeded, or the newest of them where none did. An attempt that answers another question never displaces one that answers this one, whatever its status. A success under another gateway or sandbox holds no sample worth keeping, and electing it starts the task from nothing. A success under another slice is ordinarily the log the attempts under this slice were resumed from, and a resumed attempt's log holds every sample of its predecessor that is still wanted (Inspect copies them in before the log's first write), so resuming from the newest attempt under this slice keeps all of that and whatever was finished since. The one election this costs anything is a slice returned to whose own attempt never finished while a later attempt under another slice did: the task resumes from its unfinished attempt and may run again samples that the other log holds. Where no attempt matches, the manifest-free rule stands over all of them: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
-
-    **The election does not change when attempts that answer another question are added to the directory**, which is what a launch relies on. A restore brings a task back only where an archived attempt answers the shape, and may bring back other attempts with it that do not (`_launch.delta`): they are never elected, so the task carries on from the attempt that answers.
-
-    Public because `launch` orders a restore by it: the attempt that will be elected is moved first, so a restore that stops half-way leaves a directory in which the election is already the final one.
-
-    Args:
-        manifest: Desired state, whose overrides and options say what shape is being asked for.
-        task: The manifest row the attempts are paired with.
-        attempts: The task's attempts, newest first.
-
-    Returns:
-        The elected attempt, or `None` where the task has none.
-    """
-    answering = [
-        attempt for attempt in attempts if answers_shape(manifest, task, attempt)
-    ]
-    return _elect(answering or attempts)
-
-
-def _elect(attempts: Sequence[LogAttempt]) -> LogAttempt | None:
-    """The newest successful attempt of some, or the newest of them where none succeeded.
-
-    Args:
-        attempts: Attempts of one identifier, newest first.
+    So the shape picks which attempt is the run's answer, and everything else — short, errored, invalidated — decides what to do with the one it picked. Where no attempt matches, the manifest-free rule stands: whichever log is going to be resumed is better chosen by *newest successful* than by nothing.
     """
     return next(
-        (attempt for attempt in attempts if attempt.status == "success"),
-        attempts[0] if attempts else None,
+        (
+            attempt
+            for attempt in logs.attempts.get(task.identifier, [])
+            if attempt.status == "success" and answers_shape(manifest, task, attempt)
+        ),
+        logs.current(task.identifier),
     )
 
 
