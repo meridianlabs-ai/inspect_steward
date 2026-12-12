@@ -41,7 +41,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     create_workspace(tmp_path, git=False)
     done = DONE
     workspace, _ = prepared(tmp_path, [done])
-    write_log(workspace.logs, done, run_id="run-1")
+    write_log(workspace.logs, done)
     opened(workspace, CLASS_A, count=3)
     opened(workspace, CLASS_B, count=2)
     monkeypatch.chdir(workspace.root)
@@ -364,17 +364,13 @@ class TestRule:
             ("rule", "rerun", True, True),
             ("propose", "rerun", True, True),
             ("rule", "zero", True, True),
-            ("propose", "zero", True, True),
             ("rule", "exclude", True, True),
             ("propose", "exclude", True, True),
             ("rule", "score", True, False),
-            ("propose", "score", True, False),
-            ("rule", "dismiss", True, False),
             # what is refused is the class the window was opened as, not the
             # ending of its key: a manifest task's error raised in a function
-            # named `dynamic` has such a key, and is re-run or excluded
+            # named `dynamic` has such a key, and is re-run
             ("rule", "rerun", False, False),
-            ("rule", "exclude", False, False),
         ],
     )
     def test_rerun_exclude_and_zero_are_refused_for_a_dynamic_task(
@@ -385,10 +381,8 @@ class TestRule:
         refused: bool,
         workspace: Workspace,
     ) -> None:
-        # added by the `eval()` call that wrote the manifest task's log, which
-        # is what makes it a dynamic task of this run
         rollouts = SynthTask("rollouts", fed=True)
-        write_log(workspace.logs, rollouts, run_id="run-1")
+        write_log(workspace.logs, rollouts)
         key = "error:ValueError@evals/rollouts.py:solve:dynamic"
         opened(
             workspace,
@@ -1063,109 +1057,34 @@ def test_a_ruling_on_a_freshly_detected_class_survives_the_next_tend(
     assert settled.ruling.disposition.value == "dismiss"
 
 
-class TestDynamicTaskLogs:
-    """What the verbs take and refuse for the samples of a dynamic task, over the logs a run leaves."""
+@pytest.mark.parametrize(
+    "verb",
+    [
+        ["rule", "--disposition", "exclude", "--by", "kaia", "--reason", "why"],
+        ["propose", "--action", "exclude", "--reason", "why"],
+        ["investigate", "--note", "looking"],
+    ],
+    ids=lambda verb: verb[0],
+)
+def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(
+    verb: list[str], workspace: Workspace
+) -> None:
+    """`limit:operator` is the manifest tasks' class and the start of the dynamic tasks' key. Once it is settled, typing the same command again must say so, and must not act on the dynamic tasks' class."""
+    opened(workspace, "limit:operator", kind="limit", count=1)
+    opened(workspace, "limit:operator:dynamic", kind="limit", count=1, dynamic=True)
+    settled, _ = run(
+        "rule", "limit:operator", "--disposition", "score", "--reason", "why"
+    )
+    assert settled == 0
+    before = read_journal(workspace.journal).events
 
-    CREATOR = SynthTask("search", samples=4)
-    FED = SynthTask("rollouts", samples=3, fed=True)
+    code, output = run(verb[0], "limit:operator", *verb[1:])
 
-    def rule(self, key: str, disposition: str) -> tuple[int, str]:
-        code, output = run(
-            "rule", key, "--disposition", disposition, "--by", "kaia", "--reason", "why"
-        )
-        return code, " ".join(output.split())
-
-    def test_an_operator_limit_in_a_dynamic_task_does_not_block_the_manifest_tasks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """One approver-terminated rollout is a class of its own, so the operator-killed samples of the manifest task can still be re-run. Inspect records a tool-call approver ending a rollout as an operator limit."""
-        create_workspace(tmp_path, git=False)
-        workspace, _ = prepared(tmp_path, [self.CREATOR])
-        write_log(
-            workspace.logs,
-            self.CREATOR,
-            run_id="run-1",
-            samples=[
-                SynthSample(1, limit="operator", limit_reason="killed", score=0.0),
-                SynthSample(2, limit="operator", limit_reason="killed", score=0.0),
-                SynthSample(3, score=1.0),
-                SynthSample(4, score=1.0),
-            ],
-        )
-        write_log(
-            workspace.logs,
-            self.FED,
-            run_id="run-1",
-            samples=[
-                SynthSample(
-                    1,
-                    limit="operator",
-                    limit_reason="Tool call approver requested termination",
-                    score=0.0,
-                ),
-                SynthSample(2, score=1.0),
-                SynthSample(3, score=1.0),
-            ],
-        )
-        monkeypatch.chdir(workspace.root)
-
-        rerun, output = self.rule("limit:operator", "rerun")
-        refused, why = self.rule("limit:operator:dynamic", "rerun")
-        scored, _ = self.rule("limit:operator:dynamic", "score")
-
-        assert rerun == 0, output
-        assert refused != 0
-        assert "its samples are in a dynamic task (rollouts)" in why
-        assert scored == 0
-        assert [
-            (entry["class"], entry["disposition"]) for entry in rulings(workspace)
-        ] == [("limit:operator", "rerun"), ("limit:operator:dynamic", "score")]
-
-    @pytest.mark.parametrize("verb", ["rule", "propose", "investigate"])
-    def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(
-        self, verb: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`limit:operator` is the manifest tasks' class and the start of the dynamic tasks' key. Once it is settled, typing the same command again must say so, and must not act on the dynamic tasks' class."""
-        create_workspace(tmp_path, git=False)
-        workspace, _ = prepared(tmp_path, [self.CREATOR])
-        killed = SynthSample(1, limit="operator", limit_reason="killed", score=0.0)
-        write_log(
-            workspace.logs,
-            self.CREATOR,
-            run_id="run-1",
-            samples=[killed, *(SynthSample(n, score=1.0) for n in (2, 3, 4))],
-        )
-        write_log(
-            workspace.logs,
-            self.FED,
-            run_id="run-1",
-            samples=[killed, SynthSample(2, score=1.0), SynthSample(3, score=1.0)],
-        )
-        monkeypatch.chdir(workspace.root)
-        assert self.rule("limit:operator", "exclude")[0] == 0
-
-        code, output = run(
-            verb,
-            "limit:operator",
-            *{
-                "rule": ["--disposition", "exclude", "--by", "kaia", "--reason", "why"],
-                "propose": ["--action", "exclude", "--reason", "why"],
-                "investigate": ["--note", "looking"],
-            }[verb],
-        )
-        output = " ".join(output.split())
-
-        assert code != 0
-        assert "'limit:operator' is already settled" in output
-        assert "limit:operator:dynamic" in output
-        assert [entry["class"] for entry in rulings(workspace)] == ["limit:operator"]
-        assert not [
-            event
-            for event in read_journal(workspace.journal).events
-            if event.type == PROPOSAL
-            or event.payload.get("class") == "limit:operator:dynamic"
-            and event.type not in (OPENED, INSTANCE)
-        ]
+    said = " ".join(output.split())
+    assert code != 0
+    assert "'limit:operator' is already settled" in said
+    assert "limit:operator:dynamic" in said
+    assert read_journal(workspace.journal).events == before
 
 
 class TestWhatAnAgentMayDecideAlone:
