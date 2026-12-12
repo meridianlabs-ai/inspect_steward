@@ -1455,20 +1455,6 @@ def _turn(
     # executing turn, which is what keeps `reconcile` pure and `status` silent
     for warning in decision.warnings:
         steward_log(workspace.log, warning)
-    # a worker's row that names a log this turn did not observe. Said once per
-    # turn it happens rather than raised: a log opened after the directory was
-    # listed lands here for one turn and is not a fault, and a row that keeps
-    # landing here is a worker writing where the observation is not looking --
-    # which the operational log is the place to find
-    for row in fleet.unplaced:
-        if row.log_location:
-            steward_log(
-                workspace.log,
-                f"worker pid {row.pid} reports task {row.task} writing "
-                f"{row.log_location}, which is not a log this turn read from "
-                f"{log_dir}; its live figures were left out",
-            )
-
     acted = _act(workspace, manifest, log_dir, decision.actions, observed)
 
     # the anomaly deltas land now, after the acting they describe alongside and
@@ -2571,7 +2557,7 @@ def _live(
 
     **Only the ones that are running, and only when some are.** The in-flight record already answers *is anything alive* for free, so a finished campaign — the common shape late on — pays nothing at all for the live columns. A worker that has not yet bound its control socket has no entry here either; it is in the window before its `eval_set()` boundary, where there is genuinely nothing to ask.
 
-    The observation comes along because a worker reports a row per task, a dynamic task's included, and names each one only by the log it is writing. Which task each observed log belongs to is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary (`TasksByLog`); without it no row of a packed worker can be named, and each of its tasks reads `unmatched` with no live figures while it is still running.
+    The observation comes along because a worker reports a row per task, a dynamic task's included, and names each one only by the log it is writing. Which task each observed log belongs to is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary (`TasksByLog`); without it no row of a packed worker can be named, and each of its tasks reads `finished` while it is still running.
     """
     targets = [
         LiveTarget(identifiers=worker.identifiers, pid=worker.pid, socket=worker.socket)

@@ -34,7 +34,7 @@ from inspect_steward._worker import (
     LiveUsage,
     read_fleet,
 )
-from inspect_steward._worker.live import POLLS, UnplacedRow
+from inspect_steward._worker.live import POLLS
 
 
 @pytest.fixture
@@ -606,7 +606,6 @@ def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     assert fleet.tasks["task-1"].total_tokens == 4096
     assert fleet.tasks["task-2"].total_tokens == 8192
     assert fleet.unavailable == []
-    assert fleet.unplaced == ()
 
 
 @pytest.mark.parametrize(
@@ -645,26 +644,21 @@ def test_a_packed_worker_s_rows_are_named_however_each_side_spells_the_log(
         )
 
     assert fleet.unavailable == []
-    assert fleet.unplaced == ()
     assert fleet.tasks["task-1"].total_tokens == 4096
     assert fleet.tasks["task-2"].total_tokens == 8192
 
 
-def test_a_packed_worker_read_without_the_correlation_says_its_rows_were_not_matched(
+def test_a_packed_worker_read_without_the_correlation_reports_nothing(
     sockets: Path,
 ) -> None:
-    """The failure the required argument exists to make impossible, and what it looks like when it happens anyway.
+    """The failure the required argument exists to make impossible.
 
-    Every row is left out, so neither task has live figures. Neither reads `finished`, which would make a run busy generating look converged: each reads `unmatched`, and the rows that could not be named are reported with the log each one said it was writing.
+    Asserted rather than left implicit because the wrong answer here is a quiet one: every row is dropped, both tasks read `finished`, and a run busy generating looks converged. If `logs` is ever made optional again, this is the test that says what that costs.
     """
     with worker(sockets / "w.sock", PACKED) as target:
         fleet = read_packed(target.socket, {})
 
-    assert [task.unavailable for task in fleet.unavailable] == ["unmatched"] * 2
-    assert fleet.unplaced == (
-        UnplacedRow(pid=1, task="", log_location="logs/one.eval"),
-        UnplacedRow(pid=1, task="", log_location="logs/two.eval"),
-    )
+    assert [task.unavailable for task in fleet.unavailable] == ["finished"] * 2
 
 
 def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
@@ -675,8 +669,7 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
         fleet = read_packed(target.socket, {"logs/one.eval": "task-1"})
 
     assert fleet.tasks["task-1"].unavailable is None
-    assert fleet.tasks["task-2"].unavailable == "unmatched"
-    assert [row.log_location for row in fleet.unplaced] == ["logs/two.eval"]
+    assert fleet.tasks["task-2"].unavailable == "finished"
 
 
 def test_a_task_its_worker_finished_is_still_listed_and_says_so(
@@ -699,22 +692,6 @@ def test_a_task_its_worker_finished_is_still_listed_and_says_so(
     }
     assert fleet.tasks["task-2"].finished is True
     assert fleet.tasks["task-2"].samples.completed == 5
-
-
-def test_a_task_with_no_row_reads_finished_when_every_row_was_named(
-    sockets: Path,
-) -> None:
-    """A worker that lists no row for one of its tasks, while every row it does list is named, is not running that task.
-
-    Inspect keeps a finished task listed, so this is not how its finished task looks (see the test above). It is the reading for a worker that lists less: the task is not among what it is running, and no row is left that it could be.
-    """
-    one_left: Routes = {**PACKED, "/tasks": [PACKED_ROWS[0]]}
-    with worker(sockets / "w.sock", one_left) as target:
-        fleet = read_packed(target.socket, CORRELATION)
-
-    assert fleet.tasks["task-1"].unavailable is None
-    assert fleet.tasks["task-2"].unavailable == "finished"
-    assert fleet.unplaced == ()
 
 
 @pytest.mark.parametrize(
@@ -765,7 +742,6 @@ def test_a_dynamic_task_with_no_log_yet_is_not_taken_for_its_creator(
     assert {
         identifier: task.total_tokens for identifier, task in fleet.tasks.items()
     } == {"task-1": 4096}
-    assert fleet.unplaced == (UnplacedRow(pid=1, task="", log_location=""),)
 
 
 def test_a_packed_row_reports_its_own_model_s_pool_and_not_the_process_s(

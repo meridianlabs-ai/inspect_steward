@@ -238,34 +238,15 @@ class LiveTask:
     """
 
     unavailable: str | None = None
-    """Why there is no reading for this task, or `None` when the reading worked.
-
-    `busy` and `gone` are about the worker. `finished` is a worker that listed no task at all, or listed no row for this task while every row it did list was named. `unmatched` is a task with no row of its own in a worker that reported a row nothing could name (`UnplacedRow`), so whether the task is that row is not known. Anything else is the error that stopped the read. A task the worker lists as finished has a reading, and says so in `finished`.
-    """
+    """Why there is no reading for this task — `busy`, `gone`, `finished` for a task the worker lists no row for, or the error that stopped the read. `None` when the reading worked. A task the worker lists as finished has a reading, and says so in `finished`."""
 
     @property
     def running(self) -> bool:
         """Whether the worker answered for this task and has not finished it.
 
-        The one test for *running now*: the tuning loop's inputs, the count of dynamic tasks left out of it, and the live block's tallies are all over the tasks this is true for.
+        The one test for *running now*: the tuning loop's inputs and the live block's tallies are over the tasks this is true for.
         """
         return self.unavailable is None and not self.finished
-
-
-@dataclass(frozen=True)
-class UnplacedRow:
-    """A row a worker reported that no observed log names, so no task could be put to it.
-
-    The ordinary cause is timing: a task is listed before it opens a log, and a log opened after this turn listed the directory is not in the observation yet. A row that stays unplaced across turns while naming a log is the other cause, and the one worth a reader's attention: the worker is writing a log the observation does not hold.
-    """
-
-    pid: int
-
-    task: str
-    """The task's name as the worker reports it."""
-
-    log_location: str
-    """The log the row says it is writing, as the worker spells it, or empty where it has not opened one."""
 
 
 @dataclass(frozen=True)
@@ -273,9 +254,6 @@ class LiveFleet:
     """Every worker that answered, keyed by the identifier it is running."""
 
     tasks: dict[str, LiveTask] = field(default_factory=dict[str, LiveTask])
-
-    unplaced: tuple[UnplacedRow, ...] = ()
-    """The rows no task could be put to, which contribute nothing to `tasks`."""
 
     @property
     def unavailable(self) -> list[LiveTask]:
@@ -359,10 +337,7 @@ async def read_fleet_async(
             for target in targets
         ),
     )
-    return LiveFleet(
-        tasks={task.identifier: task for tasks, _ in read for task in tasks},
-        unplaced=tuple(row for _, rows in read for row in rows),
-    )
+    return LiveFleet(tasks={task.identifier: task for tasks in read for task in tasks})
 
 
 async def _read(
@@ -372,17 +347,17 @@ async def _read(
     stuck_after: float = DEFAULT_STUCK_AFTER,
     now: float = 0.0,
     known: Mapping[str, Interim] | None = None,
-) -> tuple[list[LiveTask], list[UnplacedRow]]:
-    """One worker's reads, or why they did not happen, and the rows it reported that no task could be put to.
+) -> list[LiveTask]:
+    """One worker's reads, or why they did not happen.
 
-    One entry per task the worker lists, because a packed process reports a row for each. Inspect keeps a task's row until the `eval()` call ends, so a task the worker has already finished while its siblings run is still listed, with the status `completed`, and is read like any row and marked `LiveTask.finished`. A task the worker was given and lists no row for reads `finished` where every listed row was named, and `unmatched` where the worker also reported a row nothing could name: it may be that row, so nothing is known of it.
+    One entry per task the worker lists, because a packed process reports a row for each. Inspect keeps a task's row until the `eval()` call ends, so a task the worker has already finished while its siblings run is still listed, with the status `completed`, and is read like any row and marked `LiveTask.finished`. A task the worker was given and lists no row for reads `finished`.
     """
 
-    def unavailable(reason: str) -> tuple[list[LiveTask], list[UnplacedRow]]:
+    def unavailable(reason: str) -> list[LiveTask]:
         return [
             LiveTask(pid=target.pid, identifier=identifier, unavailable=reason)
             for identifier in target.identifiers
-        ], []
+        ]
 
     try:
         transport = httpx.AsyncHTTPTransport(uds=str(target.socket))
@@ -464,7 +439,6 @@ async def _read(
         return unavailable(f"{type(ex).__name__}: {ex}")
 
     live: list[LiveTask] = []
-    unplaced: list[UnplacedRow] = []
     identifiers = _identify(rows, target, logs)
     # the models the worker's own tasks name, which is what narrows a packed
     # row's pushback to its own controller. A dynamic task's row is left out:
@@ -477,17 +451,10 @@ async def _read(
     )
     for row, identifier in zip(rows, identifiers, strict=True):
         if identifier is None:
-            # a row this worker is running that nothing can name. Reported as
-            # unplaced rather than guessed at: the cost is one row's live
-            # columns for one turn, and the alternative is attributing a
-            # task's numbers to a sibling that is not the one doing the work
-            unplaced.append(
-                UnplacedRow(
-                    pid=target.pid,
-                    task=_text(row.get("task")),
-                    log_location=_text(row.get("log_location")),
-                )
-            )
+            # a row this worker is running that nothing can name. Dropped
+            # rather than guessed at: the cost is one row's live columns for
+            # one turn, and the alternative is attributing a task's numbers to
+            # a sibling that is not the one doing the work
             continue
         config = configs.get(_text(row.get("task_id")))
         model = _model(row, target)
@@ -517,15 +484,11 @@ async def _read(
 
     named = {task.identifier for task in live}
     live.extend(
-        LiveTask(
-            pid=target.pid,
-            identifier=identifier,
-            unavailable="unmatched" if unplaced else "finished",
-        )
+        LiveTask(pid=target.pid, identifier=identifier, unavailable="finished")
         for identifier in target.identifiers
         if identifier not in named
     )
-    return live, unplaced
+    return live
 
 
 def _identify(
