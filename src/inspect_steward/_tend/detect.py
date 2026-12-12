@@ -14,15 +14,13 @@ Six signatures, each read at the cheapest tier that can answer it:
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 
 **A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
-
-**No mark can be written into an unfinished log that will never finish** (`Detection.unwritable`). Steward never rewrites an unfinished log, so an `exclude` or a `zero` is never carried out for a sample in one: the sample is handed back for a fresh decision (`_anomaly.fold.absorb`), and a ruling that would cover no other sample is refused (`_anomaly.fold.mark_reach`). Two kinds of log are in that state: an abandoned log, and the unfinished log of a manifest task that an operator has settled as it stands (`_unwritable`).
 """
 
 from collections.abc import Callable, Set
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .._anomaly.fold import TaskHealth, UnwritableLog
+from .._anomaly.fold import TaskHealth
 from .._evalset.classify import (
     MESSAGE_CAP,
     VANISHED,
@@ -80,9 +78,6 @@ class Detection:
     abandoned_samples: dict[str, SampleCounts]
     """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
 
-    unwritable: dict[str, UnwritableLog]
-    """By eval id, every unfinished log that will never finish, so that no mark can ever be written into it (`_unwritable`): the abandoned logs, and the unfinished log of each manifest task that an operator settled as it stands."""
-
     uuids: Callable[[str], frozenset[str] | None]
     """Reads the sample uuids a log holds, by its location: from the classification where it read the log, and from the log otherwise (`_evalset.instances.uuid_reader`). `None` where they will not read."""
 
@@ -97,7 +92,6 @@ def detect(
     cache: ClassedCache,
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
-    settled: Set[str] = frozenset(),
     uuids: Callable[[str], frozenset[str] | None] = sample_uuids,
 ) -> Detection:
     """Compose the turn's anomaly census.
@@ -111,7 +105,6 @@ def detect(
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back on execute.
         findings: Flagged samples read off the folded scan rows (`_scan.findings.scan_findings`), or `None` for a run that scans nothing. Composed by the caller because the read needs the scan directory, which is the manifest's to name and not this module's to resolve.
         memory_before: The host's memory as the previous tend recorded it, or `None` where none did. A worker that died without a traceback is classed the same either way; the reading rides in the evidence, because an OOM kill is the one death that leaves nothing else behind, and the number that explains it was visible a turn earlier.
-        settled: The identifiers of the manifest tasks an operator settled as they stand: an `accept` of the failure that keeps the task unfinished, or an acknowledged stall (`_tend.items.settled_by_decision`). Steward does not run such a task again, so its unfinished log will never finish (`_unwritable`).
         uuids: Reads the sample uuids a log holds, by its location, at the cost of one summaries read. Asked only about a log the classification here did not read: one still being written, or a settled one whose summaries would not read. For every other log the classification's own uuids answer, and nothing is read (`_evalset.instances.uuid_reader`).
 
     Returns:
@@ -161,7 +154,6 @@ def detect(
             for location in abandoned
             if location in classed.samples
         },
-        unwritable=_unwritable(observed, inflight, abandoned, settled),
         uuids=uuid_reader(classed.uuids, uuids),
     )
 
@@ -171,7 +163,7 @@ def _abandoned(
 ) -> frozenset[str]:
     """Locations of the dynamic tasks' logs that their eval left unfinished.
 
-    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs. During that time an `exclude` or a `zero` is accepted for its samples, and is handed back once more when the worker exits.
+    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs.
 
     Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`TaskObservation.run_dynamic`): one kept because the log it belongs with may be the unreadable one has no log of a manifest task to judge it by, and its samples are not in the census either way (`_tracked`).
     """
@@ -216,46 +208,6 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
     """
     created, began = unix_time(attempt.created), unix_time(spawned)
     return created is not None and began is not None and created < int(began)
-
-
-def _unwritable(
-    observed: ObservedTasks,
-    inflight: InFlight,
-    abandoned: Set[str],
-    settled: Set[str],
-) -> dict[str, UnwritableLog]:
-    """By eval id, every unfinished log that will never finish.
-
-    A mark is written into a finished log, and Steward does not rewrite an unfinished one: the file would then claim results nobody computed. Most unfinished logs end that wait themselves. A log still being written finishes, and the unfinished log of a manifest task whose worker died is replaced by the task's next attempt, after which its samples are out of the results. Two kinds of log do neither:
-
-    - An abandoned log (`_abandoned`): a dynamic task is never started again.
-    - The current log of a manifest task that an operator settled as it stands (`settled`) while no worker is running it. Steward does not start such a task again, so the unfinished log stays the task's result. A relaunch that asks for the task again, or whatever ends an acknowledged stall, takes the task out of `settled`, and its log is then replaced like any other.
-
-    Args:
-        observed: The manifest read against the directory.
-        inflight: The worker record, which says which manifest tasks a worker is running.
-        abandoned: Locations of the abandoned logs.
-        settled: The identifiers of the manifest tasks an operator settled as they stand.
-    """
-    running = inflight.running_identifiers
-    unwritable: dict[str, UnwritableLog] = {}
-    for task in observed.tasks:
-        current = task.current
-        settled_as_it_stands = (
-            task.counted
-            and current is not None
-            and current.status == "started"
-            and task.identifier in settled
-            and task.identifier not in running
-        )
-        for attempt in task.attempts:
-            if attempt.location in abandoned or (
-                settled_as_it_stands and attempt is current
-            ):
-                unwritable[attempt.eval_id] = UnwritableLog(
-                    task=task.identifier, location=attempt.location
-                )
-    return unwritable
 
 
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:

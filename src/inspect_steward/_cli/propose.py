@@ -11,7 +11,6 @@ from typing import Any
 
 import click
 
-from .._anomaly.fold import UnwritableLog
 from .._anomaly.model import Anomalies, Disposition, Proposal
 from .._evalset.classify import construction, digest8
 from .._tend import status
@@ -30,7 +29,7 @@ from .anomalies import (
     persist_windows,
     precedent_lines,
     refuse_dishonest,
-    refuse_out_of_reach,
+    refuse_for_dynamic_tasks,
     settled_exactly,
     settled_ruling,
 )
@@ -86,7 +85,7 @@ def propose_command(
     # and because duplicates would shift the id's digest
     targets = list(dict.fromkeys(_matched(anomalies, token) for token in classes))
     named = display_keys(result.progress)
-    _refused(anomalies, result.unwritable, named, targets, decided)
+    _refused(anomalies, named, targets, decided)
     _cautioned(targets, decided)
 
     # the generation is digest material: the same classes re-proposed after a
@@ -119,7 +118,6 @@ def propose_command(
         ),
         windows,
         named,
-        result.unwritable,
     )
     answer = answer_command(anomalies, targets, named)
 
@@ -180,17 +178,16 @@ def _matched(anomalies: Anomalies, token: str) -> str:
 
 def _refused(
     anomalies: Anomalies,
-    unwritable: Mapping[str, UnwritableLog],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,
 ) -> None:
     """What may not even be proposed.
 
-    The same disposition matrix `rule` applies, and the same refusal of what Steward cannot carry out for where the samples are (`refuse_out_of_reach`) — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
+    The same disposition matrix `rule` applies, and the same refusal of a `rerun` or a `zero` for samples of a dynamic task — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
     """
     refuse_dishonest(targets, decided)
-    refuse_out_of_reach(anomalies, unwritable, named, targets, decided)
+    refuse_for_dynamic_tasks(anomalies, named, targets, decided)
     if decided is Disposition.RERUN:
         flagged = sorted(
             {

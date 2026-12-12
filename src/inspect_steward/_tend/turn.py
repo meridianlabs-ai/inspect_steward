@@ -28,14 +28,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from .._anomaly.applied import read_applied
-from .._anomaly.fold import (
-    Pending,
-    UnwritableLog,
-    absorb,
-    as_events,
-    read_anomalies,
-)
-from .._anomaly.model import Anomalies, Outcome
+from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
+from .._anomaly.model import Anomalies
 from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
@@ -160,7 +154,6 @@ from .items import (
     Item,
     Supervision,
     Verdict,
-    settled_by_decision,
     signed_off,
     tend_items,
     unfinished,
@@ -439,14 +432,6 @@ class TendResult:
 
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
-
-    unwritable: dict[str, UnwritableLog] = field(
-        default_factory=dict[str, UnwritableLog]
-    )
-    """By eval id, every unfinished log that will never finish (`detect.Detection.unwritable`).
-
-    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it. A sample is in one when its ref names the log's eval id, which is how `steward rule` and `steward propose` find the samples an `exclude` or a `zero` could not be carried out for (`_anomaly.fold.mark_reach`), and how a tend finds the ruled samples to hand back.
-    """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
     """Which stuck pending tool calls the agent may cancel, normalized — `True` for any, a tuple of function names, `None` for none (a withdrawn grant, or a degraded turn whose file could not be read). What routes a `stuck` item's owner at rung 1."""
@@ -1243,7 +1228,6 @@ def _turn(
         cache=classed,
         findings=found.instances,
         memory_before=history.memory[-1] if history.memory else None,
-        settled=settled_by_decision(decision.summary, history.acknowledged),
         uuids=sample_uuids,
     )
     # one set, two readers: the uuids a task's current log actually holds are
@@ -1274,13 +1258,7 @@ def _turn(
         unread=found.unread,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
-    pending = absorb(
-        anomalies,
-        detection.batches,
-        task_health(observed),
-        applied,
-        unwritable=detection.unwritable,
-    )
+    pending = absorb(anomalies, detection.batches, task_health(observed), applied)
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
     # standing pre-authorizations are part of the turn's decision, so they are
@@ -1292,9 +1270,7 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, affected, unwritable=detection.unwritable
-    )
+    policy, declined = policy_rulings(anomalies, settings.preauthorized, affected)
     if policy:
         anomalies = read_anomalies(
             [
@@ -1402,7 +1378,6 @@ def _turn(
         anomalies=anomalies,
         anomaly_pending=pending,
         dispositions=folded,
-        unwritable=detection.unwritable,
         stuck_cancel=_cancel_authority(settings.stuck_cancel),
         stuck_action=settings.stuck_action,
         retried=history.retried,
@@ -1468,15 +1443,6 @@ def _turn(
     # whatever did not land rather than double-counting what did
     for entry in pending:
         append_event(workspace.journal, entry.type, **entry.fields)
-        if entry.fields.get("outcome") == Outcome.UNWRITABLE.value:
-            steward_log(
-                workspace.log,
-                f"handed back for a fresh decision on {entry.fields['class']}: "
-                f"{entry.fields['detail']}",
-            )
-            # part of what happened to this run, which the history this turn
-            # writes reports (`history._describe`), so the journal is read again
-            acted.journalled = True
 
     # the standing pre-authorizations the shared path computed become ordinary
     # rulings now, before the applier reads the fold, so a pattern's ruling

@@ -5,19 +5,9 @@ Sample-level classification is `test_instances.py`'s subject; here the claims ar
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
 
 import pytest
-from inspect_ai.log import read_eval_log
-from inspect_steward._anomaly.fold import (
-    TaskHealth,
-    UnwritableLog,
-    absorb,
-    as_events,
-    mark_reach,
-    read_anomalies,
-)
-from inspect_steward._anomaly.model import Anomaly, AnomalyState, Evidence
+from inspect_steward._anomaly.fold import TaskHealth
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
@@ -37,7 +27,6 @@ from inspect_steward._tend.detect import (
     task_health,
 )
 from inspect_steward._tend.memory import MemoryPoint
-from inspect_steward._tend.rulings import policy_rulings
 from inspect_steward._worker import (
     ScannedWorker,
     record_intent,
@@ -45,7 +34,6 @@ from inspect_steward._worker import (
     resolve_inflight,
 )
 from inspect_steward._worker.live import LiveFleet, LiveTask
-from inspect_steward._workspace.journal import JournalEvent
 
 from .._logs import (
     SynthSample,
@@ -89,7 +77,6 @@ def run(
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
     fleet: LiveFleet | None = None,
-    settled: frozenset[str] = frozenset(),
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
     return detect(
@@ -101,12 +88,7 @@ def run(
         cache=ClassedCache(),
         findings=findings,
         memory_before=memory_before,
-        settled=settled,
     )
-
-
-def eval_id(log: Path) -> str:
-    return read_eval_log(str(log), header_only=True).eval.eval_id
 
 
 SHORT_HOST = MemoryPoint(
@@ -805,11 +787,6 @@ class TestAbandoned:
 
         assert self.errors(detection) == [(self.KEY, 5)]
         assert detection.abandoned == {dead.as_uri()}
-        assert detection.unwritable == {
-            eval_id(dead): UnwritableLog(
-                task=self.FED.identifier, location=dead.as_uri()
-            )
-        }
 
     @pytest.mark.parametrize(
         ("started", "resumed", "unreadable", "reporting", "abandoned"),
@@ -929,7 +906,7 @@ class TestAbandoned:
     def test_a_dead_log_stays_abandoned_through_its_creators_respawn(
         self, tmp_path: Path
     ) -> None:
-        """A worker respawned for the creator did not write the log its predecessor left, at any point of its life: before it has created a log, while it runs another of its tasks first, and once it has created the creator's new log. So the dead log's errors stay classed, and a standing `exclude` is declined at every tend and never granted in between."""
+        """A worker respawned for the creator did not write the log its predecessor left, at any point of its life: before it has created a log, while it runs another of its tasks first, and once it has created the creator's new log. So the dead log's errors are classed at every tend."""
         other = SynthTask("other", samples=2)
         logs = tmp_path / "logs"
         logs.mkdir()
@@ -937,31 +914,13 @@ class TestAbandoned:
         dead = self.killed(logs)
         future = "2099-01-01T00:00:00+00:00"
         worker = self.respawned(tmp_path, (other.identifier, self.CREATOR.identifier))
-        events: list[JournalEvent] = []
         abandoned: list[frozenset[str]] = []
-        granted: list[str] = []
+        raised: list[list[tuple[str, int]]] = []
 
         def tend(inflight: InFlight | None) -> None:
             detection = run(logs, [other, self.CREATOR], inflight=inflight)
             abandoned.append(detection.abandoned)
-            events.extend(
-                as_events(
-                    absorb(
-                        read_anomalies(events),
-                        detection.batches,
-                        {},
-                        unwritable=detection.unwritable,
-                    ),
-                    "2026-08-23T20:00:00Z",
-                )
-            )
-            policy, _ = policy_rulings(
-                read_anomalies(events),
-                {"error:*": "exclude"},
-                unwritable=detection.unwritable,
-            )
-            events.extend(as_events(policy, "2026-08-23T20:00:01Z"))
-            granted.extend(entry.fields["class"] for entry in policy)
+            raised.append(self.errors(detection))
 
         tend(None)
         tend(worker)
@@ -971,68 +930,4 @@ class TestAbandoned:
         tend(worker)
 
         assert abandoned == [{dead.as_uri()}] * 4
-        assert granted == []
-
-
-class TestUnwritable:
-    """An unfinished log that will never finish is one no mark can be written into.
-
-    A manifest task's unfinished log is usually replaced by the task's next attempt. One that an operator settled as it stands is not started again, so its unfinished log stays its result.
-    """
-
-    TASK = SynthTask("probe", samples=4)
-    KEY = "error:evals.scorer.ScorerError@evals/scorer.py:score"
-
-    @pytest.mark.parametrize(
-        ("status", "settled", "running", "unwritable"),
-        [
-            pytest.param("started", True, False, True, id="settled, no worker"),
-            # the task's next attempt replaces the log
-            pytest.param("started", False, False, False, id="not settled"),
-            # the log may still finish
-            pytest.param("started", True, True, False, id="a worker runs the task"),
-            pytest.param("success", True, False, False, id="the log finished"),
-        ],
-    )
-    def test_the_unfinished_log_of_a_task_settled_as_it_stands_is_unwritable(
-        self,
-        status: Literal["started", "success"],
-        settled: bool,
-        running: bool,
-        unwritable: bool,
-        tmp_path: Path,
-    ) -> None:
-        log = write_log(tmp_path, self.TASK, status=status)
-        worker = RunningWorker(
-            worker="w1", identifiers=(self.TASK.identifier,), pid=4242, host="here"
-        )
-        ruled = f"{eval_id(log)}:1:1:uuid-1-1"
-        elsewhere = "another-eval:1:1:uuid-1-1"
-        window = Anomaly(
-            class_key=self.KEY,
-            kind="error",
-            state=AnomalyState.ACCEPTED,
-            evidence=Evidence(count=2),
-            refs=frozenset({ruled, elsewhere}),
-        )
-
-        detection = run(
-            tmp_path,
-            [self.TASK],
-            inflight=InFlight(running=[worker]) if running else None,
-            settled=frozenset({self.TASK.identifier}) if settled else frozenset(),
-        )
-
-        assert detection.unwritable == (
-            {
-                eval_id(log): UnwritableLog(
-                    task=self.TASK.identifier, location=log.as_uri()
-                )
-            }
-            if unwritable
-            else {}
-        )
-        # a sample is found in such a log by its ref, read or not
-        assert list(mark_reach([window], detection.unwritable).stranded) == (
-            [ruled] if unwritable else []
-        )
+        assert raised == [[(self.KEY, 5)]] * 4

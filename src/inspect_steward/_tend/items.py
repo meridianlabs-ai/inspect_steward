@@ -22,16 +22,12 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from .._anomaly.fold import MarkReach, UnwritableLog, mark_reach
 from .._anomaly.model import (
-    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     AnomalyState,
     Disposition,
-    Outcome,
     Proposal,
-    Resolution,
     Ruling,
 )
 from .._evalset.classify import construction, kind_of, scan_task, short_token
@@ -292,7 +288,6 @@ def tend_items(
                 if task.state is TaskState.COMPLETE
             ),
             named=display_keys(result.progress),
-            unwritable=result.unwritable,
         ),
         *_signoff(result),
     ]
@@ -1376,7 +1371,6 @@ def _anomalies(
     *,
     landed: frozenset[str],
     named: Mapping[str, str] = MappingProxyType({}),
-    unwritable: Mapping[str, UnwritableLog] = MappingProxyType({}),
 ) -> list[Item]:
     """Every open window's item, with owner following state.
 
@@ -1386,9 +1380,9 @@ def _anomalies(
 
     The routing (workflow.md §12.5): an OPEN window is the agent's to investigate; an INVESTIGATING one is the agent's, informationally, so a fresh session does not re-open what the last one was mid-way through; a PROPOSED one is suppressed under **one consolidated item per live proposal** — the operator answers a decision, not a list; a RULED one produces nothing while the outcome is pending, because the tend applies the ruling itself and machinery in flight is not anyone's work; and a re-run that failed again is the operator's review, because it means the ruling's premise did not hold.
 
-    **An OPEN `limit:` window produces no item, unless its samples were handed back.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces. A window that holds samples an `exclude` or a `zero` could not be written for (`_handed_back`) is not waiting for that conversation: somebody already decided, the decision was not carried out, and the item is what says so. The same holds for a `scan:` window whose task has not landed: a task that was settled as it stands never lands, and the samples handed back from its log are not waiting for it to.
+    **An OPEN `limit:` window produces no item at all.** An operator kill is somebody's own deliberate act, its window is adjudication material rather than an incident, and the run keeps going either way (workflow.md §15: anomalies are settled afterwards) — so it waits in the fold and the `### anomalies` block for the signoff conversation instead of asking inline. Engaging early still works: investigating, proposing, or ruling one puts it back on the ordinary surfaces.
 
-    **The id is the re-notification policy** three times over here: the generation is in it, so a recurrence after a ruling is a new item over the precedent; the weight rides in an order-of-magnitude bucket, so a population crossing 10, 100, 1000 re-arms the edge without every new instance being news; and a hand-back rides in it (`_back_edge`), so samples a ruling could not be written for are news in whichever window they joined, a proposed one included, where the proposal's item carries the sentence.
+    **The id is the re-notification policy** twice over here: the generation is in it, so a recurrence after a ruling is a new item over the precedent; and the weight rides in an order-of-magnitude bucket, so a population crossing 10, 100, 1000 re-arms the edge without every new instance being news.
     """
     items: list[Item] = []
     covered: dict[str, list[Anomaly]] = {}
@@ -1396,11 +1390,9 @@ def _anomalies(
         if anomaly.state is AnomalyState.PROPOSED and anomaly.proposal:
             covered.setdefault(anomaly.proposal, []).append(anomaly)
             continue
-        if (
-            anomaly.state is AnomalyState.OPEN
-            and _handed_back(anomaly) is None
-            and (anomaly.kind == "limit" or waiting_to_land(anomaly, landed))
-        ):
+        if anomaly.state is AnomalyState.OPEN and anomaly.kind == "limit":
+            continue
+        if anomaly.state is AnomalyState.OPEN and waiting_to_land(anomaly, landed):
             continue
         items.extend(_window_items(anomaly, named))
     for identifier, proposal in anomalies.proposals.items():
@@ -1411,26 +1403,14 @@ def _anomalies(
         # the bucket rides here too: a proposed population crossing an order
         # of magnitude is news even while the question is already asked
         bucket = _bucket(count)
-        # and so does a hand-back: samples an earlier ruling could not be
-        # written for joined a window the question covers, and the proposal's
-        # item is the one that stands for that window
-        backs = [back for window in windows if (back := _handed_back(window))]
-        edge = _back_edge(sum(window.hand_backs for window in windows))
         items.append(
             Item(
-                id=":".join(
-                    part for part in (ANOMALY, "prop", identifier, bucket, edge) if part
-                ),
+                id=f"{ANOMALY}:prop:{identifier}" + (f":{bucket}" if bucket else ""),
                 kind=ANOMALY,
                 owner=Owner.OPERATOR,
                 level=Level.ATTENTION,
                 subject=identifier,
-                summary="; ".join(
-                    [
-                        proposal_summary(proposal, windows, named, unwritable),
-                        *(back.detail for back in backs),
-                    ]
-                ),
+                summary=proposal_summary(proposal, windows, named),
                 action=answer_command(
                     anomalies, [window.class_key for window in windows], named
                 ),
@@ -1469,33 +1449,12 @@ PLAIN = {
 """Each disposition as what it does to the samples, for a sentence an operator reads. The verb names are what `steward rule` takes and what the agent answers with; they are not what the operator is told."""
 
 
-def never_finished(reach: MarkReach, named: Mapping[str, str]) -> str:
-    """The logs that hold the samples a mark cannot be written for, as an operator reads them: `a log that never finished (TASK)`."""
-    return f"a log that never finished ({', '.join(display_tasks(reach.tasks, named))})"
-
-
-def display_tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> list[str]:
-    """Tasks by the display key an operator reads, each said once: two dynamic tasks can have one display key."""
-    return list(dict.fromkeys(named.get(task, task) for task in identifiers))
-
-
 def proposal_summary(
-    proposal: Proposal,
-    windows: list[Anomaly],
-    named: Mapping[str, str],
-    unwritable: Mapping[str, UnwritableLog],
+    proposal: Proposal, windows: list[Anomaly], named: Mapping[str, str]
 ) -> str:
     """One sentence for a proposal, in the eval's words.
 
     `5 samples in cybench@openai/gpt-5 (scoring artifact): the agent proposes to drop them from scoring — the grader could not find its own tests`. The task by its display key, the finding by its label in words, the disposition by its effect, and the agent's reason verbatim — which is the whole of what the operator needs to answer, and nothing they have to look up.
-
-    **Where the proposed mark cannot be written for some of the samples, the sentence says so.** An `exclude` or a `zero` is carried out for the samples whose log can take the write, and the others need an answer of their own (`_anomaly.fold.mark_reach`). An operator who is asked whether to drop five samples from scoring is told when saying yes drops three. Asked afresh each time the sentence is composed, so it also covers a proposal made before the samples' log was left unfinished.
-
-    Args:
-        proposal: The proposal.
-        windows: The open windows it covers.
-        named: Task identifier to the display key an operator reads.
-        unwritable: By eval id, the logs no mark can ever be written into (`TendResult.unwritable`).
     """
     count = sum(window.evidence.count for window in windows)
     tasks = sorted(
@@ -1514,32 +1473,6 @@ def proposal_summary(
     return (
         f"{count} sample{'' if count == 1 else 's'}{where} ({', '.join(labels)}): "
         f"{who} proposes {PLAIN[proposal.action]}{reason}"
-        f"{_beyond_reach(proposal, windows, named, unwritable)}"
-    )
-
-
-def _beyond_reach(
-    proposal: Proposal,
-    windows: list[Anomaly],
-    named: Mapping[str, str],
-    unwritable: Mapping[str, UnwritableLog],
-) -> str:
-    """The clause for the samples a proposed `exclude` or `zero` could not be written for, or empty where it reaches them all or writes nothing.
-
-    Worded to hold however the proposal is answered: said yes to, the mark is recorded for a class it can be written for in part and those samples come back, and it is refused for a class it can be written for nowhere. Either way these samples need another answer.
-    """
-    if proposal.action not in WRITTEN_MARKS:
-        return ""
-    reach = mark_reach(windows, unwritable)
-    count = len(reach.stranded)
-    if not count:
-        return ""
-    one = count == 1
-    return (
-        f"; {count} of them {'is' if one else 'are'} in "
-        f"{never_finished(reach, named)}, which nothing can be written into, so "
-        f"this cannot be done for {'it' if one else 'them'} and "
-        f"{'it needs' if one else 'they need'} another answer"
     )
 
 
@@ -1587,24 +1520,6 @@ One constant shared by the item and the collect window line so the two cannot wo
 """
 
 
-def _handed_back(anomaly: Anomaly) -> Resolution | None:
-    """The hand-back that put samples an earlier `exclude` or `zero` could not be written for into this window (`_anomaly.fold.absorb`), or `None` where it holds none. Its `detail` says why they are back."""
-    resolution = anomaly.resolution
-    if resolution is None or resolution.outcome is not Outcome.UNWRITABLE:
-        return None
-    return resolution
-
-
-def _back_edge(hand_backs: int) -> str:
-    """The id segment for the hand-backs an item stands for, or empty where there are none.
-
-    Handed-back samples join the class's open window where it has one, whose item is already on the list, or is the proposal's. The item's sentence changes then, and this segment changes its id with it, so the appeared-diff notifies once per hand-back: a decision that was made and not carried out is news, however long the window has been open.
-
-    The segment is the number of hand-backs the item's windows have received (`Anomaly.hand_backs`), which the fold counts the same whether the hand-back's event is in the journal yet or not. So the id a `status` shows, the id the tend that hands back records, and the id every later tend records are one id, and a hand-back is announced once.
-    """
-    return f"back{hand_backs}" if hand_backs else ""
-
-
 def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     """One window's item, worded as the finding rather than as the window.
 
@@ -1615,10 +1530,6 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
     base = _anomaly_id(anomaly)
     key = anomaly.class_key
     summary = anomaly_summary(anomaly, named)
-    if (back := _handed_back(anomaly)) is not None:
-        # the samples were ruled before, and they are in this window because
-        # that ruling could not be written for them
-        summary = f"{summary}; {back.detail}"
     if construction(key):
         summary = f"{summary}; {CONSTRUCTION_NOTE}"
         action = f"steward rule '{key}' --disposition score --by agent --reason ..."
@@ -1680,15 +1591,13 @@ def _window_items(anomaly: Anomaly, named: Mapping[str, str]) -> list[Item]:
 
 
 def _anomaly_id(anomaly: Anomaly) -> str:
-    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>][:back<n>]` — readable, then unique, then the edges."""
+    """`anomaly:<Name>:<digest8>:g<n>[:x<bucket>]` — readable, then unique, then the edges."""
     name = anomaly_name(anomaly.class_key)
     generation = f"g{anomaly.generation}"
     parts = [ANOMALY, name, _digest8(anomaly.class_key), generation]
     bucket = _bucket(anomaly.evidence.count)
     if bucket:
         parts.append(bucket)
-    if edge := _back_edge(anomaly.hand_backs):
-        parts.append(edge)
     return ":".join(parts)
 
 

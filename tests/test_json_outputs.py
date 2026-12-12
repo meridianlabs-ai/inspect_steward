@@ -1,6 +1,6 @@
 """What `status --json`, `tend --json` and `launch --json` print is the whole of a turn's result, whatever the run has been through.
 
-The three commands print the result object as it stands (`_cli.turn.turn_json`, `_cli.launch._launch_json`), so every field of every record in it is output, and a field JSON cannot write fails the command only in the runs that fill it. Two checks, for the two ways that can go wrong. The types the result is declared with are walked, so a field JSON cannot write fails here on the day it is added, whether or not any test fills it. And the three commands are run on a run that has been through a ruling of every kind, a hand-back, a dynamic task and a scan, which is where a field that is empty in a clean run holds something.
+The three commands print the result object as it stands (`_cli.turn.turn_json`, `_cli.launch._launch_json`), so every field of every record in it is output, and a field JSON cannot write fails the command only in the runs that fill it. Two checks, for the two ways that can go wrong. The types the result is declared with are walked, so a field JSON cannot write fails here on the day it is added, whether or not any test fills it. And the three commands are run on a run that has been through a ruling of every kind, a dynamic task and a scan, which is where a field that is empty in a clean run holds something.
 """
 
 import dataclasses
@@ -26,7 +26,6 @@ from .anomaly.test_scan_items import MATERIAL, SCAN_ID, record
 from .launch._fake import fake_capture
 from .marks._runner import apply_marks
 from .schedule.test_tend import paused, prepared, turn
-from .signoff.test_written_marks import excluded_while_alive
 from .timer._fake import fake_cron
 
 # --- the declared types ------------------------------------------------------
@@ -174,7 +173,7 @@ def rule(finding: str, disposition: str, *more: str) -> None:
 
 @pytest.fixture
 def eventful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
-    """A paused run that scans, with a ruling of every kind in force, two of them written into the logs or owed, an `exclude` handed back, a proposal standing, and a dynamic task's log its worker left unfinished.
+    """A paused run that scans, with a ruling of every kind in force, two of them written into the logs or owed, a proposal standing, and a dynamic task's log its worker left unfinished.
 
     Paused, so that the `rerun` stays pending and no tend starts a worker.
     """
@@ -191,8 +190,8 @@ def eventful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     paused(workspace)
 
     # the creator's first worker died and left its dynamic task's log
-    # unfinished, after an `exclude` was ruled on that log's two errors; the
-    # creator then finished in a second worker
+    # unfinished with two errors in it; the creator then finished in a second
+    # worker
     write_log(workspace.logs, CREATOR, status="started", run_id="run-1", created=EARLY)
     write_log(
         workspace.logs,
@@ -203,7 +202,6 @@ def eventful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
         samples=[errored(1, "rollout"), errored(2, "rollout")]
         + [SynthSample(n, score=1.0) for n in (3, 4)],
     )
-    dynamic = excluded_while_alive(workspace, TASKS, FED, errored=2)
     write_log(workspace.logs, CREATOR, run_id="run-2", created=LATER)
     probe = write_log(
         workspace.logs,
@@ -235,21 +233,18 @@ def eventful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     rule("limit:operator", "score")
     rule("task:vanished", "accept", "--effect", "addition stands unfinished")
     rule("reward_hacking", "dismiss")
-    proposed = run("propose", dynamic, "--action", "score", "--reason", "they stand")
+    proposed = run(
+        "propose",
+        f"{error_class('rollout')}:dynamic",
+        "--action",
+        "score",
+        "--reason",
+        "they stand",
+    )
     assert proposed.exit_code == 0, proposed.output
     turn(workspace)
     apply_marks(workspace)
     return workspace
-
-
-def handed_back(window: dict[str, Any]) -> tuple[str, str, bool]:
-    """An open window as printed: its class, its state, and whether it holds samples an `exclude` was handed back for."""
-    resolution: dict[str, Any] | None = window["resolution"]
-    return (
-        window["class_key"],
-        window["state"],
-        resolution is not None and resolution["outcome"] == "unwritable",
-    )
 
 
 @pytest.mark.parametrize(
@@ -260,16 +255,18 @@ def handed_back(window: dict[str, Any]) -> tuple[str, str, bool]:
 def test_the_json_output_of_a_run_that_has_been_through_everything_is_a_document(
     command: tuple[str, ...], eventful: Workspace
 ) -> None:
-    """Each command exits 0 and prints one JSON document, with the records a clean run leaves empty filled in: the marks of the `exclude` and the `zero`, the open window an `exclude` was handed back into, the proposal on it, the pending `rerun`, the dynamic task's row, and the scan's coverage."""
+    """Each command exits 0 and prints one JSON document, with the records a clean run leaves empty filled in: the marks of the `exclude` and the `zero`, the open class of the dynamic task's errors, the proposal on it, the pending `rerun`, the dynamic task's row, and the scan's coverage."""
     printed = run(*command)
 
     assert printed.exit_code == 0, printed.output
     document = json.loads(printed.output)
     result = document["turn"] if command[0] == "launch" else document
     assert result["dispositions"]["pending"] == {error_class("zeroed"): 1}
-    assert sorted(handed_back(window) for window in result["anomalies"]["open"]) == [
-        (error_class("rerun"), "ruled", False),
-        (f"{error_class('rollout')}:dynamic", "proposed", True),
+    assert sorted(
+        (window["class_key"], window["state"]) for window in result["anomalies"]["open"]
+    ) == [
+        (error_class("rerun"), "ruled"),
+        (f"{error_class('rollout')}:dynamic", "proposed"),
     ]
     assert sorted(
         window["ruling"]["disposition"] for window in result["anomalies"]["settled"]

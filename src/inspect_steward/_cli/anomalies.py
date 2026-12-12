@@ -12,26 +12,19 @@ from pathlib import Path
 
 import click
 
-from .._anomaly.fold import MarkReach, Pending, UnwritableLog, mark_reach
+from .._anomaly.fold import Pending
 from .._anomaly.model import (
     SAMPLE_MARKS,
-    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     Disposition,
-    Outcome,
     Ruling,
     honest,
     needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
-from .._tend.items import (
-    display_tasks,
-    finding_label,
-    never_finished,
-    precedent_line,
-)
-from .._workspace import INSTANCE, OPENED, RESOLUTION, append_event
+from .._tend.items import finding_label, precedent_line
+from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
     "an errored sample has exactly four honest answers — rerun, exclude, zero, "
@@ -69,85 +62,41 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     )
 
 
-def refuse_out_of_reach(
+def refuse_for_dynamic_tasks(
     anomalies: Anomalies,
-    unwritable: Mapping[str, UnwritableLog],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,
-) -> dict[str, MarkReach]:
-    """Refuse a disposition that Steward cannot carry out for the samples of a class, and say which samples an accepted one will not cover.
+) -> None:
+    """Refuse a disposition that Steward cannot carry out for a class of dynamic tasks' samples.
 
-    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into an unfinished log that will never finish (`_tend.detect.Detection.unwritable`).
-
-    The second question is asked sample by sample (`fold.mark_reach`), over the samples the ruling would cover: those of the class's open windows. A ruling that could be written for none of them is refused. One that could be written for some is accepted: it is carried out for those, and the next tend hands the others back for a decision of their own, which is what happens to a ruling made before their log stopped being writable. So the same decisions end in the same state in either order, and a sample in a log that finished can always be excluded, whatever else its window holds. A sample of the class that an earlier ruling settled is not covered again, so where it is refuses nothing.
+    `refuse_dishonest` checks a disposition against the kind of the class; this checks it against the tasks the samples of the class are in (`needs_manifest_task`).
 
     Args:
         anomalies: The run's anomalies.
-        unwritable: By eval id, the logs no mark can ever be written into (`TendResult.unwritable`).
         named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
         decided: The disposition.
 
-    Returns:
-        Per class the disposition will be recorded for and not carried out in full, the samples it covers and those among them it can never be written for. Empty for a disposition that writes nothing into a log.
-
     Raises:
         click.ClickException: Naming the first class the disposition cannot be carried out for, and the tasks its samples are in.
     """
-    partly: dict[str, MarkReach] = {}
-    for key in targets:
-        windows = [anomaly for anomaly in anomalies.open if anomaly.class_key == key]
-        for anomaly in windows:
-            if needs_manifest_task(anomaly, decided):
-                cannot = (
-                    "re-run samples"
-                    if decided is Disposition.RERUN
-                    else "run the scorer for a zero"
-                )
-                raise click.ClickException(
-                    f"{decided.value} is refused for {key}: its samples are in a "
-                    f"dynamic task ({_tasks(anomaly.evidence.tasks, named)}), "
-                    f"which was added while the run was running and is not in "
-                    f"the run's definition, and Steward can only {cannot} of a "
-                    f"task in the definition — score and dismiss are the answers "
-                    f"that fit, and exclude if the task has a scorer"
-                )
-        if decided not in WRITTEN_MARKS:
-            continue
-        reach = mark_reach(windows, unwritable)
-        if reach.nowhere:
-            raise click.ClickException(
-                f"{decided.value} is refused for {key}: every sample it would "
-                f"cover is in {never_finished(reach, named)}. The worker writing "
-                f"it stopped and its task is not started again: a dynamic task "
-                f"never is, and a task from the definition is left as it stands "
-                f"once its failure was accepted or its stall acknowledged. "
-                f"Steward does not write into an unfinished log, so the ruling "
-                f"could never be carried out — score and dismiss are the "
-                f"answers that fit"
-            )
-        if reach.stranded:
-            partly[key] = reach
-    return partly
-
-
-def not_covered(reach: MarkReach, named: Mapping[str, str]) -> str:
-    """What a ruling's echo says about the samples an accepted `exclude` or `zero` will not be carried out for."""
-    count = len(reach.stranded)
-    one = count == 1
-    return (
-        f"{count} sample{'' if one else 's'} {'is' if one else 'are'} in "
-        f"{never_finished(reach, named)}, which nothing can be written into. "
-        f"The next tend hands {'it' if one else 'them'} back as an open finding "
-        f"of {'its' if one else 'their'} own, where score and dismiss are the "
-        f"answers that fit"
+    cannot = (
+        "re-run samples"
+        if decided is Disposition.RERUN
+        else "run the scorer for a zero"
     )
-
-
-def _tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> str:
-    """Tasks by display key, each said once: two dynamic tasks can have one display key."""
-    return ", ".join(display_tasks(identifiers, named))
+    for anomaly in anomalies.open:
+        if anomaly.class_key in targets and needs_manifest_task(anomaly, decided):
+            tasks = ", ".join(named.get(task, task) for task in anomaly.evidence.tasks)
+            raise click.ClickException(
+                f"{decided.value} is refused for {anomaly.class_key}: its "
+                f"samples are in a dynamic task ({tasks}), which was added "
+                f"while the run was running and is not in the run's "
+                f"definition, and Steward can only {cannot} of a task in the "
+                f"definition — score and dismiss are the answers that fit, "
+                f"and exclude if the task has a scorer"
+            )
 
 
 def persist_windows(
@@ -155,15 +104,10 @@ def persist_windows(
 ) -> None:
     """Put the windows a decision applies to on the record, before the decision.
 
-    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write — and their pending `unwritable` resolutions, which open a window too (the generation that holds samples an earlier mark could not be written for). Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, an `instance` whose refs are all absorbed changes nothing, and an `unwritable` whose refs have already left the ruled window moves nothing.
+    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write. Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, and an `instance` whose refs are all absorbed changes nothing.
     """
     for entry in pending:
-        if entry.fields.get("class") not in targets:
-            continue
-        if entry.type in (OPENED, INSTANCE) or (
-            entry.type == RESOLUTION
-            and entry.fields.get("outcome") == Outcome.UNWRITABLE.value
-        ):
+        if entry.type in (OPENED, INSTANCE) and entry.fields.get("class") in targets:
             append_event(journal, entry.type, **entry.fields)
 
 
@@ -274,13 +218,12 @@ __all__ = [
     "listed",
     "match_class",
     "match_task",
-    "not_covered",
     "open_beyond",
     "open_classes",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
-    "refuse_out_of_reach",
+    "refuse_for_dynamic_tasks",
     "settled_exactly",
     "settled_ruling",
 ]
