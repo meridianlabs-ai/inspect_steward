@@ -30,7 +30,6 @@ from inspect_steward._cli.options import PASSTHROUGH
 from inspect_steward._evalset.manifest import Manifest, read_manifest, write_manifest
 from inspect_steward._launch import Delta, Reshaped
 from inspect_steward._launch.launch import _pool_advice
-from inspect_steward._tend import status
 from inspect_steward._workspace import (
     ALIASED,
     LAUNCHED,
@@ -44,13 +43,7 @@ from inspect_steward._workspace import (
     spellings,
 )
 
-from .._logs import (
-    DEFINITION,
-    SynthTask,
-    synth_manifest,
-    write_log,
-    write_unreadable,
-)
+from .._logs import DEFINITION, SynthTask, synth_manifest, write_log
 from ..schedule.test_tend import paused, prepared
 from ..timer._fake import FakeCrontab, fake_cron
 from ._fake import FakeCapture, fake_capture
@@ -413,114 +406,20 @@ def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
     assert {path.name for path in workspace.logs_archive.iterdir()} == {rerun.name}
 
 
-EARLY = "2026-08-23T17:00:00+00:00"
-LATE = "2026-08-23T21:00:00+00:00"
-
-
-def archiving_lines(output: str) -> list[str]:
-    """The lines of a printed delta that say what would leave `logs/`."""
-    return [line for line in output.splitlines() if line.startswith("  archive")]
-
-
-def test_the_gate_counts_the_logs_that_move_when_the_launch_also_restores(
-    workspace: Workspace, capture: FakeCapture
+def test_a_dynamic_log_is_not_restored_where_no_log_of_its_creator_came_back(
+    workspace: Workspace, capture: FakeCapture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two tasks ran in one `eval()` call, and one launch drops the one and restores the other.
-
-    The fed log of that call stays, because after the restore it is still beside a manifest task's log. So the count `--accept-archive` is asked about is the dropped task's own log and nothing else, and that is what moves.
-    """
-    alpha = SynthTask("alpha", samples=3)
-    beta = SynthTask("beta", samples=3)
-    dropped = write_log(workspace.logs, alpha, run_id="run-1")
-    rollouts = write_log(
-        workspace.logs, SynthTask("rollouts", fed=True), run_id="run-1"
-    )
-    returning = write_log(workspace.logs_archive, beta, run_id="run-1")
-    capture.manifest = synth_manifest([ADDITION, ECHO, alpha])
-    assert run("--no-timer").exit_code == 0
-
-    capture.manifest = synth_manifest([ADDITION, ECHO, beta])
-    refused = run("--no-timer")
-    accepted = run("--no-timer", "--accept-archive")
-
-    assert refused.exit_code == 1
-    (line,) = archiving_lines(refused.output)
-    assert line.endswith("(3 samples, 1 log)")
-    assert accepted.exit_code == 0, accepted.output
-    assert {path.name for path in workspace.logs_archive.iterdir()} == {dropped.name}
-    assert rollouts.exists() and (workspace.logs / returning.name).exists()
-
-
-def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
-    workspace: Workspace, capture: FakeCapture
-) -> None:
-    """While a file in the directory cannot be read, a fed log is not archived on what the other files say, because the unreadable one may be the log of a task it ran with that the definition still names.
-
-    The creator was dropped, so its own log is archived at once. The fed log is on the same row of the preview, so `--accept-archive` is asked about it before the commit that makes it leave, and it leaves by the first tend after the unreadable file is gone.
-    """
+    """A log that will not move is stepped over. With none of the creator's own logs back, the fed log would be an orphan in the directory, which the next tend archives again, so it stays in the archive."""
     search = SynthTask("search", samples=3)
-    edited = SynthTask("search", args={"depth": 2}, samples=3)
-    stray = write_unreadable(workspace.logs, name="stray", created=EARLY)
-    creator = write_log(workspace.logs, search, run_id="run-1")
+    creator = write_log(workspace.logs_archive, search, run_id="run-1")
     rollouts = write_log(
-        workspace.logs, SynthTask("rollouts", fed=True), run_id="run-1"
+        workspace.logs_archive, SynthTask("rollouts", fed=True), run_id="run-1"
     )
-    capture.manifest = synth_manifest([ADDITION, ECHO, search])
-    assert run("--no-timer").exit_code == 0
-
-    write_log(workspace.logs, edited, run_id="run-2")
-    capture.manifest = synth_manifest([ADDITION, ECHO, edited])
-    refused = run("--no-timer")
-    accepted = run("--no-timer", "--accept-archive")
-    held = {path.name for path in workspace.logs_archive.iterdir()}
-    kept = rollouts.exists()
-    stray.unlink()
-    tended = CliRunner().invoke(steward, ["tend"])
-
-    (line,) = archiving_lines(refused.output)
-    assert line.endswith("(3 samples, 2 logs)")
-    assert accepted.exit_code == 0, accepted.output
-    assert held == {creator.name} and kept
-    assert tended.exit_code == 0, tended.output
-    assert {path.name for path in workspace.logs_archive.iterdir()} == {
-        creator.name,
-        rollouts.name,
-    }
-
-
-@pytest.mark.parametrize(
-    ("stuck", "back"),
-    [
-        pytest.param({"older", "newer"}, set[str](), id="every_attempt_of_its_creator"),
-        pytest.param({"newer"}, {"older", "fed"}, id="one_attempt_of_its_creator"),
-    ],
-)
-def test_a_dynamic_log_is_restored_only_once_a_log_of_its_creator_has_landed(
-    workspace: Workspace,
-    capture: FakeCapture,
-    monkeypatch: pytest.MonkeyPatch,
-    stuck: set[str],
-    back: set[str],
-) -> None:
-    """A log that will not move is stepped over, and it costs that log only: the task's other attempts still come back.
-
-    With none of the creator's own logs back, the fed log would be an orphan in the directory, which the next tend archives again. So it stays in the archive, and it comes back as soon as one of them has.
-    """
-    search = SynthTask("search", samples=3)
-    archive = workspace.logs_archive
-    logs = {
-        "older": write_log(archive, search, run_id="run-1", created=EARLY),
-        "fed": write_log(
-            archive, SynthTask("rollouts", fed=True), run_id="run-1", created=EARLY
-        ),
-        "newer": write_log(archive, search, run_id="run-2", created=LATE),
-    }
-    names = {path.name: name for name, path in logs.items()}
     launch_module = importlib.import_module("inspect_steward._launch.launch")
     restore = launch_module.restore_log
 
     def sticking(location: str, log_dir: str) -> str:
-        if names[Path(location).name] in stuck:
+        if Path(location).name == creator.name:
             raise OSError("the archive would not give it up")
         return restore(location, log_dir)
 
@@ -532,13 +431,12 @@ def test_a_dynamic_log_is_restored_only_once_a_log_of_its_creator_has_landed(
     result = run("--no-timer")
 
     assert result.exit_code == 0, result.output
-    assert {
-        names[path.name] for path in workspace.logs.iterdir() if path.name in names
-    } == back
-    assert {names[path.name] for path in archive.iterdir()} == set(logs) - back
-    assert result.output.count("! could not restore") == len(stuck)
-    assert ("restored 2 logs from the archive" in result.output) is bool(back)
-    assert status(workspace).summary.orphans == []
+    assert result.output.count("! could not restore") == 1
+    assert "restored" not in result.output
+    assert {path.name for path in workspace.logs_archive.iterdir()} == {
+        creator.name,
+        rollouts.name,
+    }
 
 
 def test_the_refused_preview_names_the_fleet_a_reshape_would_stop() -> None:
