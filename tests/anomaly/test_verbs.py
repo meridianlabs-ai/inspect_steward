@@ -357,22 +357,27 @@ class TestRule:
         ("verb", "disposition", "dynamic", "refused"),
         [
             # Steward runs a re-run and a zero's scorer through a manifest
-            # task, so both commands refuse them for a class of dynamic tasks'
-            # samples. The class is an ordinary error class, so the other
-            # dispositions are recorded
+            # task, and writes an exclusion into a log it can run to its
+            # finish, so both commands refuse them for a class of dynamic
+            # tasks' samples. The class is an ordinary error class, so the
+            # other dispositions are recorded
             ("rule", "rerun", True, True),
             ("propose", "rerun", True, True),
             ("rule", "zero", True, True),
-            ("rule", "exclude", True, False),
+            ("propose", "zero", True, True),
+            ("rule", "exclude", True, True),
+            ("propose", "exclude", True, True),
             ("rule", "score", True, False),
-            ("propose", "exclude", True, False),
+            ("propose", "score", True, False),
+            ("rule", "dismiss", True, False),
             # what is refused is the class the window was opened as, not the
             # ending of its key: a manifest task's error raised in a function
-            # named `dynamic` has such a key, and is re-run
+            # named `dynamic` has such a key, and is re-run or excluded
             ("rule", "rerun", False, False),
+            ("rule", "exclude", False, False),
         ],
     )
-    def test_rerun_and_zero_are_refused_for_a_dynamic_task(
+    def test_rerun_exclude_and_zero_are_refused_for_a_dynamic_task(
         self,
         verb: str,
         disposition: str,
@@ -411,10 +416,10 @@ class TestRule:
             if event.type == (RULING if verb == "rule" else PROPOSAL)
         ]
         if refused:
+            said = " ".join(output.split())
             assert code != 0
-            assert "its samples are in a dynamic task (rollouts)" in " ".join(
-                output.split()
-            )
+            assert "its samples are in a dynamic task (rollouts)" in said
+            assert said.endswith("— score and dismiss are the answers that fit")
             assert recorded == []
         else:
             assert code == 0, output

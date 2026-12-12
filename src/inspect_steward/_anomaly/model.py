@@ -292,10 +292,12 @@ class Anomaly:
         return self.state not in TERMINAL
 
 
-NEEDS_MANIFEST_TASK = frozenset({Disposition.RERUN, Disposition.ZERO})
-"""The dispositions Steward carries out by running a task from the manifest, which it cannot do for a dynamic task.
+NEEDS_MANIFEST_TASK = frozenset(
+    {Disposition.RERUN, Disposition.EXCLUDE, Disposition.ZERO}
+)
+"""The dispositions Steward carries out only for a task of the manifest, because carrying them out depends on running the task.
 
-A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it and cannot construct it to run its scorer. If either were recorded for a sample of a dynamic task, the ruling would stay unapplied: a `rerun` invalidates the sample and waits for a result that never arrives, and a `zero` fails every time it is tried.
+A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. An `exclude` is written into the task's finished log, and a log that is not finished is finished by running its task again. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it, cannot construct it to run its scorer, and never starts it again: a log its worker left unfinished stays unfinished. If one of these were recorded for a sample of a dynamic task, the ruling could stay unapplied for good: a `rerun` invalidates the sample and waits for a result that never arrives, a `zero` fails every time it is tried, and an `exclude` of a sample in an unfinished log waits for a log that never finishes, with the run refused a signature while it waits.
 """
 
 
@@ -309,7 +311,7 @@ def needs_manifest_task(anomaly: Anomaly, disposition: Disposition) -> bool:
         disposition: The answer being considered.
 
     Returns:
-        Whether Steward would have to run a manifest task to carry it out, and the class has none.
+        Whether carrying it out depends on running a manifest task, and the class has none.
     """
     return anomaly.dynamic and disposition in NEEDS_MANIFEST_TASK
 

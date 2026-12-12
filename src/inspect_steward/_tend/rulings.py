@@ -155,7 +155,7 @@ def policy_rulings(
 
     **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
 
-    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` or a `zero` of a class of dynamic tasks' samples, because Steward cannot carry either out for a dynamic task (`needs_manifest_task`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun`, an `exclude` or a `zero` of a class of dynamic tasks' samples, because Steward carries those out only for a task of the manifest (`needs_manifest_task`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -197,7 +197,7 @@ def policy_rulings(
                 f"preauthorized pattern '{pattern}' grants {decided.value}, "
                 f"and the samples of {key} are in a dynamic task "
                 f"({', '.join(anomaly.evidence.tasks)}), for which Steward "
-                f"cannot carry it out (skipped)"
+                f"does not carry it out (skipped)"
             )
             continue
         if decided is Disposition.RERUN:

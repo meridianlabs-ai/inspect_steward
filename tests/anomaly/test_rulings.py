@@ -552,13 +552,16 @@ def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
 @pytest.mark.parametrize(
     ("action", "dynamic", "granted"),
     [
-        # Steward runs a re-run and a zero's scorer through a manifest task, so
-        # neither can be carried out for a class of dynamic tasks' samples
+        # Steward runs a re-run and a zero's scorer through a manifest task, and
+        # writes an exclusion into a log it can run to its finish, so none of
+        # the three is granted for a class of dynamic tasks' samples
         ("rerun", True, False),
         ("zero", True, False),
-        ("exclude", True, True),
-        # the same failure in manifest tasks is another class, and is re-run
+        ("exclude", True, False),
+        ("score", True, True),
+        # the same failure in manifest tasks is another class
         ("rerun", False, True),
+        ("exclude", False, True),
     ],
 )
 def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(

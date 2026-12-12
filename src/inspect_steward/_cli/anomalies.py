@@ -81,11 +81,11 @@ def refuse_for_dynamic_tasks(
     Raises:
         click.ClickException: Naming the first class the disposition cannot be carried out for, and the tasks its samples are in.
     """
-    cannot = (
-        "re-run samples"
-        if decided is Disposition.RERUN
-        else "run the scorer for a zero"
-    )
+    only = {
+        Disposition.RERUN: "re-runs samples only",
+        Disposition.ZERO: "runs the scorer for a zero only",
+        Disposition.EXCLUDE: "writes an exclusion only into the log",
+    }
     for anomaly in anomalies.open:
         if anomaly.class_key in targets and needs_manifest_task(anomaly, decided):
             tasks = ", ".join(named.get(task, task) for task in anomaly.evidence.tasks)
@@ -93,9 +93,8 @@ def refuse_for_dynamic_tasks(
                 f"{decided.value} is refused for {anomaly.class_key}: its "
                 f"samples are in a dynamic task ({tasks}), which was added "
                 f"while the run was running and is not in the run's "
-                f"definition, and Steward can only {cannot} of a task in the "
-                f"definition — score and dismiss are the answers that fit, "
-                f"and exclude if the task has a scorer"
+                f"definition, and Steward {only[decided]} of a task in the "
+                f"definition — score and dismiss are the answers that fit"
             )
 
 
