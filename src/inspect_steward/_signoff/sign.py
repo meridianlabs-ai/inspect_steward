@@ -53,19 +53,13 @@ from .._workspace import (
     read_signoff,
     resolve_log_store,
 )
-from .curate import Curated, curate, kept_superseded, plan
+from .curate import Curated, curate, plan
 from .gate import STANDING, UNFINALIZED, UNSIGNED, Blocker, check
 
 PUBLISHED = "published"
 """The `ACTION` a publication is recorded under, and the workspace's provenance record.
 
-Its `written` list is what makes withdrawal answerable: *this project put these logs in this store*. Accumulating, since a publication stands until a `WITHDRAWN` event names the log. Folded by `_publications`.
-"""
-
-WITHDRAWN = "withdrawn"
-"""The `ACTION` recorded when a store accepted the withdrawal of a superseded attempt that stays in `logs/` (`_withdraw_kept`).
-
-It names the store and the logs. Such a log is met again by every later signoff, so this record is what makes its withdrawal happen once: `_publications` takes the logs it names off what this workspace has in that store. *Accepted* is the store's own account of success, which is that `LogStore.withdraw` returned. A superseded attempt that curation archives needs no such record and gets none, because it has left the directory a later signoff plans over.
+Its `written` list is what makes withdrawal answerable: *this project put these logs in this store*. Accumulating, since a publication does not expire. Folded by `_publications`.
 """
 
 WITHDRAWALS = "withdrawals"
@@ -350,7 +344,6 @@ def _signoff(
     # open. So nothing reaches the store until the run is signed and verified
     published = _publish(workspace, result, curated, store, publish, warnings)
     _withdraw(workspace, curated, store, warnings)
-    _withdraw_kept(workspace, kept_superseded(result.observed), warnings)
     unpublished = _unpublished(store, publish, published, warnings)
 
     # **after the signature, and it raises where a failed move does not.** A
@@ -599,50 +592,10 @@ def _withdraw(
             _cleared(workspace, store, pending)
 
 
-def _withdraw_kept(workspace: Workspace, kept: list[str], warnings: list[str]) -> None:
-    """Take this project's own rows back out for the superseded attempts curation left in the directory.
-
-    **A superseded attempt that stays is as replaced as one that was archived.** Curation keeps a superseded attempt in `logs/` when a dynamic task's log was written with it (`curate.kept_superseded`), so it is never among the moves `_withdraw` works from. A store this project published it to would go on handing it out after a later attempt replaced it, so it is withdrawn here, from each store this workspace's journal says holds it, with or without `--publish`.
-
-    **What is owed is read off the directory at every signoff, so a withdrawal that happened has to be recorded and one that was refused does not.** The log stays where it is, and every later signoff meets it as a kept superseded attempt again. A withdrawal the store accepted is therefore journalled (`WITHDRAWN`) and `_publications` takes the log off what this workspace has in that store: without the record it would be withdrawn again at each later signoff, by filename, from a store where that name may by then be another project's copy. A withdrawal the store refused is only warned about. The next signoff that reaches this step finds the log still kept, still superseded and still published, and tries again. It is deliberately not written into the debt `_deferred` keeps: that debt is paid whatever the log has become, and a kept attempt can become its task's current log again, so a signoff would publish it and then withdraw it.
-
-    **A kept attempt that is the task's current log again is not superseded**, so it is not in `kept` and nothing here touches it. If it is published again, that publication is journalled after the withdrawal and puts it back among what this workspace has in the store.
-
-    Args:
-        workspace: The workspace, for the journal.
-        kept: The superseded attempts left in the directory, by location.
-        warnings: Accumulated warnings, appended to in place.
-    """
-    if not kept:
-        return
-    mine = _publications(read_journal(workspace.journal).events)
-    for store in sorted(mine):
-        owed = sorted(mine[store].intersection(kept))
-        if not owed:
-            continue
-        try:
-            open_store(store, root=workspace.root).withdraw(owed)
-        except StoreError as ex:
-            warnings.append(
-                f"{len(owed)} superseded log(s) kept in the log directory could "
-                f"not be withdrawn from {store}: {ex} — until they are, that "
-                f"store can hand out a result this project has replaced. "
-                f"Nothing records them as withdrawn, so the next signoff that "
-                f"signs tries again (`steward signoff --by NAME --again` if the "
-                f"run is otherwise unchanged)"
-            )
-        else:
-            append_event(
-                workspace.journal, ACTION, action=WITHDRAWN, store=store, logs=owed
-            )
-
-
 def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
     """Which logs this workspace has put in which store, folded over every signoff.
 
-    **Accumulating rather than newest-wins**, and the two folds beside each other are worth telling apart. A pending debt is a *state* — the newest word about a store is the whole answer, and an empty list ends it. A publication is an *event*: a log published two signoffs ago is still in the store two signoffs later, exactly as `read_launched` accumulates for the same reason. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
-
-    **A `WITHDRAWN` event takes the logs it names back off**, and the events are replayed in file order, so a later publication of the same log puts it back. Only the withdrawal of a superseded attempt that stays in `logs/` is recorded that way (`_withdraw_kept`). A log `_withdraw` took out after curation archived it is still listed here: it has left the directory, so a later signoff's moves name it again only if a launch has brought it back in between.
+    **Accumulating rather than newest-wins**, and the two folds beside each other are worth telling apart. A pending debt is a *state* — the newest word about a store is the whole answer, and an empty list ends it. A publication is an *event*: a log published two signoffs ago is still in the store two signoffs later, so the record only ever grows, exactly as `read_launched` accumulates for the same reason. Reading only the newest event would forget every log but the last batch, and forgetting a publication means declining to withdraw it.
 
     Args:
         events: Events in file order, as `read_journal` returns them.
@@ -652,21 +605,16 @@ def _publications(events: list[JournalEvent]) -> dict[str, set[str]]:
     """
     publications: dict[str, set[str]] = {}
     for event in events:
-        if event.type != ACTION:
-            continue
-        action = event.payload.get("action")
-        if action not in (PUBLISHED, WITHDRAWN):
+        if event.type != ACTION or event.payload.get("action") != PUBLISHED:
             continue
         store = event.payload.get("store")
-        logs = event.payload.get("written" if action == PUBLISHED else "logs")
-        if not isinstance(store, str) or not isinstance(logs, list):
+        written = event.payload.get("written")
+        if not isinstance(store, str) or not isinstance(written, list):
             # a payload this version does not understand is data, not damage
             continue
-        named = {one for one in cast(list[object], logs) if isinstance(one, str)}
-        if action == PUBLISHED:
-            publications.setdefault(store, set()).update(named)
-        else:
-            publications.setdefault(store, set()).difference_update(named)
+        publications.setdefault(store, set()).update(
+            one for one in cast(list[object], written) if isinstance(one, str)
+        )
     return publications
 
 
