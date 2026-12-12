@@ -122,11 +122,6 @@ def test_dynamic_tasks_are_not_tuned_and_do_not_cut_their_creator(
     assert result.tuning.moves == []
     assert result.tuning.record["levels"] == {CREATOR.identifier: BUDGET}
     assert result.tuning.record["budget"] == BUDGET
-    plural = "s" if dynamic != 1 else ""
-    assert (
-        f"{dynamic} dynamic task{plural} running — not tuned, and not counted "
-        f"against the sandbox budget"
-    ) in result.tuning.lines
     assert not [
         event
         for event in read_journal(workspace.journal).events
@@ -168,9 +163,6 @@ def test_a_task_a_running_task_added_is_not_tuned_or_charged_whichever_kind_it_i
         CREATOR.identifier: BUDGET // 2,
         kept.identifier: BUDGET // 2,
     }
-    assert (
-        "1 dynamic task running — not tuned, and not counted against the sandbox budget"
-    ) in result.tuning.lines
     # only a fed task's log is kept with the run
     assert len(result.archived) == (0 if handle else 1)
 
@@ -243,10 +235,6 @@ def test_a_dropped_creator_s_dynamic_tasks_are_not_tuned_while_its_worker_runs(
         kept.identifier: 9,
         dropped.identifier: 9,
     }
-    assert (
-        "5 dynamic tasks running — not tuned, and not counted against the sandbox "
-        "budget"
-    ) in result.tuning.lines
     assert result.archived == []
     assert {task.identifier for task in added} <= {
         row.identifier for row in result.progress.rows
@@ -268,42 +256,6 @@ def test_a_dropped_creator_is_still_tuned_beside_its_dynamic_tasks(
         [(f"T-{kept.task_id}", 14), (f"T-{dropped.task_id}", 14)]
     )
     assert not {f"T-{task.task_id}" for task in added} & {task for task, _ in sent}
-
-
-def test_a_dynamic_task_its_worker_has_finished_is_not_counted_as_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The tuning block counts the dynamic tasks running now.
-
-    A worker lists every task of its `eval()` call until the call ends, so a creator that has finished with three hundred dynamic tasks and is feeding five reports three hundred and five rows.
-    """
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1")
-    done, feeding = [fed(n) for n in range(3)], [fed(n) for n in range(3, 5)]
-    for task in done:
-        write_log(workspace.logs, task, run_id="run-1", total=3)
-    for task in feeding:
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (CREATOR,))
-    reporting(
-        monkeypatch,
-        LiveFleet(
-            tasks={
-                CREATOR.identifier: row(CREATOR),
-                **{task.identifier: row(task) for task in feeding},
-                **{task.identifier: replace(row(task), finished=True) for task in done},
-            }
-        ),
-    )
-
-    result = status(workspace)
-
-    assert [line for line in result.tuning.lines if "dynamic" in line] == [
-        "2 dynamic tasks running — not tuned, and not counted against the sandbox "
-        "budget"
-    ]
-    assert result.progress.live is not None
-    assert result.progress.live.tasks == 3
 
 
 def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(

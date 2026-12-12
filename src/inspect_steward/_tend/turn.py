@@ -1343,7 +1343,6 @@ def _turn(
         now=now,
         absent=_absent(inflight, fleet, answered),
         memory=memory,
-        dynamic=_dynamic_running(fleet, inflight),
     )
     if history.paused is not None:
         # a paused run makes no changes to itself, and a retune is a change --
@@ -1656,19 +1655,6 @@ def _absent(
     read = {task.identifier for task in answered}
     finished = {task.identifier for task in fleet.tasks.values() if task.finished}
     return inflight.running_identifiers - read - finished
-
-
-def _dynamic_running(fleet: LiveFleet, inflight: InFlight) -> int:
-    """How many dynamic tasks a worker reports running, which the tuning block reports as left out.
-
-    The rows `_signals` leaves out for not being a task any running worker was given, so the count and the omission are two sides of one test: a row is tuned or it is counted here. Only while its worker says the task is running: a dynamic task its creator has finished with stays listed by its worker until the `eval()` call ends, and is not counted. A row is named by the log it writes (`_worker.live`), so a dynamic task is counted from the tend that first observes its log, and one added with a dataset of its own is not counted on a tend that finds its log already archived.
-    """
-    given = inflight.running_identifiers
-    return sum(
-        1
-        for task in fleet.tasks.values()
-        if task.running and task.identifier not in given
-    )
 
 
 def _retune(workspace: Workspace, plan: TuningPlan, acted: "_Acted") -> list[Move]:
