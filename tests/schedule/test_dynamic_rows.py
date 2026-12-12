@@ -185,7 +185,7 @@ def test_a_turn_with_a_dynamic_task_prints_as_json(
 def test_a_run_with_no_dynamic_task_says_nothing_of_dynamic_tasks_in_collect(
     tmp_path: Path,
 ) -> None:
-    """The agent's page of a run with no dynamic task reads as it always has: no row is marked, the totals line stays on the operator's page, and the state table has no row for a state none of its tasks can be in."""
+    """The agent's page of a run with no dynamic task has nothing about them: no row is marked, the totals line stays on the operator's page, and the state table has no row for a state none of its tasks can be in."""
     create_workspace(tmp_path, git=False)
     other = SynthTask("probe", samples=2)
     workspace, _ = prepared(tmp_path, [CREATOR, other])
