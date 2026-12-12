@@ -161,10 +161,7 @@ class LogAttempt:
     """
 
     model: str = ""
-    """The model the log's task ran under (`eval.model`).
-
-    Carried for a dynamic task, whose log is the only record of it: a dynamic task runs under the model of the task that added it unless it sets one of its own, and it has no manifest row to say which. Its row and its display key are named from this log (`TaskObservation.key`, `_tend.progress`).
-    """
+    """The model the log's task ran under (`eval.model`). A dynamic task has no manifest row to say which, so its row shows this one."""
 
     @property
     def errored_samples(self) -> int:
@@ -224,15 +221,9 @@ class ObservedLogs:
         ] + [log.location for log in self.unreadable]
 
     def with_attempts(self, more: Iterable[LogAttempt]) -> "ObservedLogs":
-        """This directory as it would read with more logs in it.
+        """This directory as it would read with more logs in it, each kept under its own location.
 
-        How a launch asks about the directory its restore will leave behind: the logs that are here, plus the archived logs it is about to move back (`_launch.delta`). Observing that, and not the directory as it stands, is what lets the launch's delta and the tend that follows it reach one verdict on every dynamic task's log. The unreadable files are this directory's own.
-
-        Args:
-            more: Logs read from another directory, each kept under its own location.
-
-        Returns:
-            An observation of this directory's logs and `more` together, newest first per identifier.
+        How a launch observes the directory its restore will leave behind (`_launch.delta`), so that it and the tend that follows reach one verdict on every dynamic task's log. The unreadable files are this directory's own.
         """
         attempts = {
             identifier: list(logs) for identifier, logs in self.attempts.items()
@@ -358,7 +349,7 @@ class TaskObservation:
     def counted(self) -> bool:
         """Whether this is one of the run's tasks, so that the samples of its current log are the run's results.
 
-        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results (the task count, the sample totals, the scoring note, scan coverage, what a signature covers and what is published) asks this one question, so that a log being present in the directory is never read as its samples counting.
+        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results asks this, so a log being in the directory is never read as its samples counting.
         """
         return self.task is not None
 
@@ -372,11 +363,9 @@ class TaskObservation:
 
     @property
     def key(self) -> str:
-        """Human-facing display key: the manifest's for a task in the definition, and one built from the log for a task with no manifest row.
+        """Human-facing display key, falling back to the log's task name where there is no manifest row.
 
-        **A dynamic task is named by its task name and its task id** (`rollouts (task kZq8NHWLUE3U)`). A creator can add any number of tasks under one name, and the task id is what Inspect gives each of them afresh, so it is the one thing in the log that tells two apart. It does not change from tend to tend, it is in the log's file name, and `inspect ctl` takes it as `TASK`. The key is the same whatever the state of the log, so a statement that names the task (an item, a heading in `analysis.md`) names it the same way for as long as the log is in the directory. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
-
-        An orphan is named by its log's task name alone.
+        A dynamic task is named by its task name and the start of its task id (`rollouts (task kZq8NHWLUE3U)`), because a creator can add any number of tasks under one name. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
         """
         if self.task is not None:
             return self.task.key
