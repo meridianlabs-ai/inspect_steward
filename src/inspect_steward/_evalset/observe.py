@@ -152,7 +152,7 @@ class LogAttempt:
     """
 
     run_id: str = ""
-    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as the log of every other task of that call, its creator's among them, which is how it is tied to the run (`call_logs`)."""
+    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as the log of every other task of that call, its creator's among them, which is how it is tied to the run (`TaskObservation.call_logs`)."""
 
     dynamic: bool = False
     """Whether this is the log of a dynamic task: a task that was added to a running eval (`enqueue_task()`) and so is not in the definition.
@@ -510,9 +510,14 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
-    written_with = call_logs(logs)
+    # every log that is not a dynamic task's, by the `eval()` call that wrote it
+    by_run: dict[str, list[LogAttempt]] = {}
+    for attempts in logs.attempts.values():
+        for attempt in attempts:
+            if not attempt.dynamic:
+                by_run.setdefault(attempt.run_id, []).append(attempt)
     tasks.extend(
-        _observe_unnamed(identifier, logs, named, written_with)
+        _observe_unnamed(identifier, logs, named, by_run)
         for identifier in sorted(logs.attempts)
         if identifier not in named
     )
@@ -520,60 +525,31 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
 
 
-def call_logs(logs: ObservedLogs) -> dict[str, tuple[LogAttempt, ...]]:
-    """The logs each dynamic task's log goes with, by the location of the dynamic task's log.
-
-    A dynamic task's log does not record which task added it, and nothing else Inspect writes does. What it records is the `eval()` call it was written by (`run_id`), which the log of the task that added it shares with the log of every other task of that call. So the logs it goes with are every log in the directory with that `run_id` that is not itself a dynamic task's log. With one task per worker that is its creator's log alone. With several tasks in one worker it is the log of every task of that `eval()` call, and its creator's is one of them, not told apart from the rest.
-
-    This is the one definition of the link. `observe_tasks` reads a dynamic task's state from it, signoff reads from it which superseded attempts stay (`_signoff.curate`), and a launch reads from it which archived attempts come back with a restored task (`_launch.delta`). It needs no manifest, so it serves the archive, and the log directory and its archive read together, as well as the log directory.
-
-    Args:
-        logs: A directory of logs, as `observe_logs` read it.
-
-    Returns:
-        One entry per dynamic task log: the logs of its `eval()` call, oldest first, which is empty where no other log has its `run_id`.
-    """
-    by_run: dict[str, list[LogAttempt]] = {}
-    dynamic: list[LogAttempt] = []
-    for attempts in logs.attempts.values():
-        for attempt in attempts:
-            if attempt.dynamic:
-                dynamic.append(attempt)
-            else:
-                by_run.setdefault(attempt.run_id, []).append(attempt)
-    for written in by_run.values():
-        written.sort(key=lambda attempt: (attempt.created, attempt.location))
-    return {
-        attempt.location: tuple(by_run.get(attempt.run_id, ())) for attempt in dynamic
-    }
-
-
 def _observe_unnamed(
     identifier: str,
     logs: ObservedLogs,
     named: set[str],
-    written_with: dict[str, tuple[LogAttempt, ...]],
+    by_run: dict[str, list[LogAttempt]],
 ) -> TaskObservation:
     """The verdict on an identifier the manifest does not name: `DYNAMIC` for a dynamic task while a log of its `eval()` call is a manifest task's log, and `ORPHANED` otherwise."""
-    # one entry per log of the call, however many of the task's logs it wrote
-    tied = {
-        log.location: log
-        for attempt in logs.attempts[identifier]
-        for log in written_with.get(attempt.location, ())
+    run_ids = {
+        attempt.run_id for attempt in logs.attempts[identifier] if attempt.dynamic
     }
+    call_logs = sorted(
+        (log for run_id in run_ids for log in by_run.get(run_id, ())),
+        key=lambda log: (log.created, log.location),
+    )
     return TaskObservation(
         identifier=identifier,
         state=(
             TaskState.DYNAMIC
-            if any(log.identifier in named for log in tied.values())
+            if any(log.identifier in named for log in call_logs)
             else TaskState.ORPHANED
         ),
         task=None,
         current=logs.current(identifier),
         superseded=logs.superseded(identifier),
-        call_logs=tuple(
-            sorted(tied.values(), key=lambda log: (log.created, log.location))
-        ),
+        call_logs=tuple(call_logs),
     )
 
 
