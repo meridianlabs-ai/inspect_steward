@@ -155,17 +155,18 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
     assert "| dynamic    |     1 |" in collect
 
 
+@pytest.mark.parametrize("command", ["status", "tend"])
 def test_a_turn_with_a_dynamic_task_prints_as_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`status --json` prints the turn as it stands, so what a dynamic task fills in has to be something JSON can write: its state, the logs of its `eval()` call, and the class its failures are in."""
+    """`--json` prints the turn as it stands, so what a dynamic task fills in has to be something JSON can write: its state, the logs of its `eval()` call, and the class its failures are in."""
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
     creator = write_log(workspace.logs, CREATOR, run_id="run-1")
     finished_rollouts(workspace)
     monkeypatch.chdir(workspace.root)
 
-    printed = CliRunner().invoke(steward, ["status", "--json"])
+    printed = CliRunner().invoke(steward, [command, "--json"])
 
     assert printed.exit_code == 0, printed.output
     document = json.loads(printed.output)
