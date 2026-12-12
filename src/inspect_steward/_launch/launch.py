@@ -783,8 +783,6 @@ def _restore(
         if len(restored) > before:
             for location in row.dynamic_logs:
                 move(location)
-    for location in delta.rejoining:
-        move(location)
     return restored
 
 

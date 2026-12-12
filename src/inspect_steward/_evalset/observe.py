@@ -195,7 +195,7 @@ class ObservedLogs:
     attempts: dict[str, list[LogAttempt]] = field(
         default_factory=dict[str, list[LogAttempt]]
     )
-    """Attempts per identifier, newest first by `created`, and where two were created in the same second the more complete copy first (`_recency`)."""
+    """Attempts per identifier, newest first by `created`."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -231,7 +231,7 @@ class ObservedLogs:
         for attempt in more:
             attempts.setdefault(attempt.identifier, []).append(attempt)
         for logs in attempts.values():
-            logs.sort(key=_recency, reverse=True)
+            logs.sort(key=lambda attempt: attempt.created, reverse=True)
         return replace(self, attempts=attempts)
 
     def current(self, identifier: str) -> LogAttempt | None:
@@ -240,8 +240,6 @@ class ObservedLogs:
         The latest *successful* attempt wins, falling back to the newest attempt when none succeeded. Deliberately not upstream's rule, which takes the newest by file mtime whatever its status: mtime is rewritten by restoring a log from the archive, and a re-run that errored should not displace a good result (execution.md, *Multiple logs per task*).
 
         **Recency is the whole rule here, because nothing else is available.** A directory read without a manifest — `logs-archive/`, or an orphan's attempts — has no question to compare a log against. Where there *is* a manifest, `_current` asks the better one first and falls back to this.
-
-        **For a dynamic task this is the one log its eval wrote.** A dynamic task is never retried, so several files under its identifier are copies of that one log taken at different moments, and the first of them in `attempts` is the most complete (`_recency`). The archive of a workspace that an earlier Steward release ran can hold such copies, and a launch brings back this one only (`_launch.delta`).
         """
         attempts = self.attempts.get(identifier)
         if not attempts:
@@ -460,7 +458,7 @@ async def observe_logs_async(
             attempts.setdefault(result.identifier, []).append(result)
 
     for identifier in attempts:
-        attempts[identifier].sort(key=_recency, reverse=True)
+        attempts[identifier].sort(key=lambda attempt: attempt.created, reverse=True)
 
     return ObservedLogs(
         log_dir=log_dir,
@@ -593,19 +591,6 @@ def _current(
             if attempt.status == "success" and answers_shape(manifest, task, attempt)
         ),
         logs.current(task.identifier),
-    )
-
-
-def _recency(attempt: LogAttempt) -> tuple[str, bool, float, str]:
-    """The key attempts of one identifier are ordered by, greatest first.
-
-    `created` orders attempts. The rest orders copies of one log, which share it. Inspect rewrites a log file whole each time it flushes, so a copy of a log taken while it was being written (a move that met the file mid-run, or one interrupted between its copy and its delete) is that log as it stood at an earlier moment. A copy that finished is therefore ahead of one that did not, and of two that did not, the one written later is ahead. The location makes the order total, so two readings of one directory always agree.
-    """
-    return (
-        attempt.created,
-        attempt.status != "started",
-        attempt.mtime or 0.0,
-        attempt.location,
     )
 
 

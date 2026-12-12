@@ -13,7 +13,7 @@ alone: a generator's only proof is that a reader agrees with it.
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
@@ -702,47 +702,6 @@ def test_where_no_attempt_answers_the_newest_successful_one_still_does(
 
     assert only.reason is IncompleteReason.RESHAPED
     assert only.current is not None and only.current.created == LATER
-
-
-Status = Literal["started", "success", "cancelled", "error"]
-
-
-@pytest.mark.parametrize(
-    ("first", "second", "current"),
-    [
-        pytest.param("started", "success", "success", id="finished_written_last"),
-        pytest.param("success", "started", "success", id="finished_written_first"),
-        pytest.param("started", "error", "error", id="one_that_ended_in_an_error"),
-        pytest.param("error", "started", "error", id="an_error_written_first"),
-        pytest.param("started", "started", "second", id="neither_finished"),
-    ],
-)
-def test_the_most_complete_copy_of_a_fed_log_stands_for_it(
-    tmp_path: Path, first: Status, second: Status, current: Status | Literal["second"]
-) -> None:
-    """Several files under one fed task's identifier are copies of its one log, taken at different moments. The copy that finished is the task's log, and of two that did not, the one written later.
-
-    A fed task is never retried, and all copies have one `created`, so status and write time are what tells them apart. The file names do not: the election is the same whichever copy sorts first.
-    """
-    statuses: tuple[Status, Status] = (first, second)
-    for directory, suffixes in ((tmp_path / "a", "01"), (tmp_path / "b", "10")):
-        copies: list[Path] = []
-        for index, status in enumerate(statuses):
-            written = write_log(directory, FED, status=status, run_id="run-1")
-            copy = written.with_name(
-                f"{written.stem}-{suffixes[index]}{written.suffix}"
-            )
-            written.rename(copy)
-            os.utime(copy, (1_700_000_000 + index, 1_700_000_000 + index))
-            copies.append(copy)
-
-        logs = observe_logs(directory)
-        elected = logs.current(FED.identifier)
-
-        wanted = copies[1] if current == "second" else copies[statuses.index(current)]
-        assert elected is not None
-        assert Path(elected.location).name == wanted.name
-        assert len(logs.superseded(FED.identifier)) == 1
 
 
 def test_a_changed_slice_is_still_reshaped_rather_than_redirected(

@@ -46,13 +46,12 @@ from inspect_steward._workspace import (
 
 from .._logs import (
     DEFINITION,
-    SynthSample,
     SynthTask,
     synth_manifest,
     write_log,
     write_unreadable,
 )
-from ..schedule.test_tend import paused, prepared, turn
+from ..schedule.test_tend import paused, prepared
 from ..timer._fake import FakeCrontab, fake_cron
 from ._fake import FakeCapture, fake_capture
 
@@ -415,7 +414,6 @@ def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
 
 
 EARLY = "2026-08-23T17:00:00+00:00"
-MIDDLE = "2026-08-23T19:00:00+00:00"
 LATE = "2026-08-23T21:00:00+00:00"
 
 
@@ -490,56 +488,6 @@ def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
     }
 
 
-BOOM = (
-    "Traceback (most recent call last):\n"
-    '  File "/app/evals/rollouts.py", line 10, in solve\n'
-    '    raise ValueError("boom")\n'
-    "ValueError: boom\n"
-)
-
-
-@pytest.mark.usefixtures("capture")
-def test_a_launch_brings_back_one_copy_of_a_dynamic_log(workspace: Workspace) -> None:
-    """An archive can hold several copies of one fed log, and the launch brings back the finished one only.
-
-    A Steward release that does not recognise dynamic tasks archives a fed log while its worker is still writing it, and again after the next flush. Brought back together, the earlier copy reads as a second log of the task that nothing is writing: its errored samples are counted a second time, and an `exclude` for them is refused because that log can never be marked.
-    """
-    failed = [
-        SynthSample(name, error="ValueError('boom')", traceback=BOOM) for name in "ab"
-    ]
-    fed = SynthTask("rollouts", fed=True)
-    write_log(workspace.logs, ADDITION, run_id="run-1")
-    early = write_log(
-        workspace.logs_archive,
-        fed,
-        status="started",
-        run_id="run-1",
-        samples=[*failed, *(SynthSample(name, score=1.0) for name in "cd")],
-    )
-    stale = early.rename(early.with_name(f"{early.stem}-1{early.suffix}"))
-    final = write_log(
-        workspace.logs_archive,
-        fed,
-        run_id="run-1",
-        total=8,
-        completed=6,
-        samples=[*failed, *(SynthSample(name, score=1.0) for name in "cdefgh")],
-    )
-
-    result = run("--no-timer")
-    tended = turn(workspace)
-
-    assert result.exit_code == 0, result.output
-    assert "restore      1 log   of dynamic tasks" in result.output
-    assert (workspace.logs / final.name).exists()
-    assert [path.name for path in workspace.logs_archive.iterdir()] == [stale.name]
-    assert [item.summary for item in tended.items if item.kind == "anomaly"] == [
-        "2 samples in rollouts errored the same way (ValueError)"
-    ]
-    assert tended.unwritable == {}
-    assert tended.archived == []
-
-
 @pytest.mark.parametrize(
     ("stuck", "back"),
     [
@@ -591,30 +539,6 @@ def test_a_dynamic_log_is_restored_only_once_a_log_of_its_creator_has_landed(
     assert result.output.count("! could not restore") == len(stuck)
     assert ("restored 2 logs from the archive" in result.output) is bool(back)
     assert status(workspace).summary.orphans == []
-
-
-@pytest.mark.usefixtures("capture")
-def test_a_launch_brings_back_a_dynamic_log_archived_without_its_creator_s(
-    workspace: Workspace,
-) -> None:
-    """A fed log that is in the archive while its creator's log is in the directory comes back at the next launch, and the launch says so.
-
-    No task is restored, so the delta has no row for it. The log is listed on a line of its own, and the tend that follows keeps it.
-    """
-    creator = write_log(workspace.logs, ADDITION, run_id="run-1")
-    stranded = write_log(
-        workspace.logs_archive, SynthTask("rollouts", fed=True), run_id="run-1"
-    )
-
-    result = run("--no-timer")
-    tended = CliRunner().invoke(steward, ["tend"])
-
-    assert result.exit_code == 0, result.output
-    assert "restore      1 log   of dynamic tasks" in result.output
-    assert "restored 1 log from the archive" in result.output
-    assert tended.exit_code == 0, tended.output
-    assert creator.exists() and (workspace.logs / stranded.name).exists()
-    assert list(workspace.logs_archive.iterdir()) == []
 
 
 def test_the_refused_preview_names_the_fleet_a_reshape_would_stop() -> None:

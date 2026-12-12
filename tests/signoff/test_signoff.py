@@ -575,10 +575,7 @@ def test_curation_keeps_a_superseded_attempt_a_dynamic_task_s_log_depends_on(
 
 
 def test_curation_keeps_every_log_of_a_dynamic_task(tmp_path: Path) -> None:
-    """A dynamic task is never retried, so a second log under its identifier is a copy or a piece of the one log its eval wrote, and no log of it is superseded.
-
-    Which of the two holds which samples is not in a header, so both stay in the directory the signature covers.
-    """
+    """A dynamic task is never retried, so no log of it is superseded: every log under its identifier stays in the directory the signature covers."""
     workspace, _ = prepared(tmp_path, [TASK])
     creator = write_log(workspace.logs, TASK, run_id="run-1")
     copies = [
