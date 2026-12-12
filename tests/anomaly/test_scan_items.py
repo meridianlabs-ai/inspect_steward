@@ -133,14 +133,12 @@ def record(
     stack: str = "",
     scanner: str = SCANNER,
     sample_id: str | None = None,
-    source_id: str | None = None,
 ) -> None:
     """One row, written exactly as a record-only worker writes it.
 
-    `error` is the shape a scanner that threw leaves behind: no result at all, and the exception in its place. `sample_id` is what the row names as the transcript's sample, where a test needs it to be a sample the log actually holds; by default it is the uuid, which is all a row-level test needs. `source_id` is the eval id the row records for its log. By default it is read from the log's header, which is what a worker records; a test whose row names a log that is not on disk passes one.
+    `error` is the shape a scanner that threw leaves behind: no result at all, and the exception in its place. `sample_id` is what the row names as the transcript's sample, where a test needs it to be a sample the log actually holds; by default it is the uuid, which is all a row-level test needs. The eval id the row records for its log is read from the log's header, which is what a worker records.
     """
-    if source_id is None:
-        source_id = read_eval_log(log, header_only=True).eval.eval_id
+    source_id = read_eval_log(log, header_only=True).eval.eval_id
     recorder = FileRecorder()
     scan_dir = scan_dir_location(
         log_dir=str(workspace.logs), scan_id=SCAN_ID, scans=None
@@ -797,32 +795,27 @@ class TestCoverage:
         assert result.coverage.scanners == {SCANNER: scanned}
 
     @pytest.mark.parametrize(
-        ("shape", "scanned"),
+        ("retried", "scanned"),
         [
-            # the ordinary run: every row names the task's current log
-            pytest.param("own_rows", 3, id="every_row_names_the_current_log"),
-            # a retry reused two samples whose rows name the first attempt,
-            # which is still in the directory
-            pytest.param("retried", 2, id="an_earlier_attempt_holds_the_rows"),
-            # a row names a log that has left the directory, and the scanner
-            # falls short of the task without it
-            pytest.param("departed_row", 3, id="a_row_names_a_departed_log"),
+            pytest.param(False, 3, id="one_log"),
+            # a retry reused two samples whose rows name the first attempt
+            pytest.param(True, 2, id="an_earlier_attempt_holds_the_rows"),
         ],
     )
     def test_coverage_reads_no_settled_log_of_its_own(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        shape: str,
+        retried: bool,
         scanned: int,
     ) -> None:
         # the uuids of a settled log come from the read that classified it, on
-        # this turn or on the one the cache remembers. So no shape of scan row
-        # costs a tend or a `status` a read of its own, and there is no read
-        # whose failure could change the figure
+        # this turn or on the one the cache remembers. So counting costs a tend
+        # or a `status` no read of its own, and there is no read whose failure
+        # could change the figure
         workspace = scanning(tmp_path, land=False)
         samples = self.whole()
-        if shape == "retried":
+        if retried:
             old = self.landed(workspace, samples, created=self.FIRST, status="error")
             rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
             self.landed(workspace, [*samples[:2], *rerun], created=self.SECOND)
@@ -830,17 +823,6 @@ class TestCoverage:
         else:
             log = self.landed(workspace, samples)
             self.scanned(workspace, log, samples[:3])
-        if shape == "departed_row":
-            gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
-            record(
-                workspace,
-                gone,
-                uuid="elsewhere",
-                value=False,
-                label=None,
-                source_id="eval-gone",
-            )
-            sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
         read = uuid_reads(monkeypatch)
 
         counts = [
@@ -851,99 +833,6 @@ class TestCoverage:
 
         assert read == []
         assert counts == [TaskCoverage(scanned=scanned, landed=4)] * 3
-
-    @pytest.mark.parametrize(
-        ("elsewhere", "expected"),
-        [
-            # every row names the log itself, so each is about a sample in it
-            # and the count of rows is exact without the uuids
-            pytest.param(
-                None, TaskCoverage(scanned=3, landed=4), id="no_row_elsewhere"
-            ),
-            # a row under a log that has left may be about the fourth sample,
-            # and only the uuids could say
-            pytest.param(
-                "departed_row",
-                TaskCoverage(scanned=0, landed=4, known=False),
-                id="a_row_names_a_departed_log",
-            ),
-        ],
-    )
-    def test_a_log_whose_samples_will_not_read_is_counted_by_the_rows_that_name_it(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        elsewhere: str | None,
-        expected: TaskCoverage,
-    ) -> None:
-        # the known shortfall stays on the page: three rows name this log and
-        # it landed four samples, whatever else will not read. The figure gives
-        # way to unknown only where a row under another log could change it
-        workspace = scanning(tmp_path, land=False)
-        samples = self.whole()
-        log = self.landed(workspace, samples)
-        self.scanned(workspace, log, samples[:3])
-        if elsewhere is not None:
-            gone = str(workspace.logs / "2020-01-01T00-00-00_other_gone.json")
-            record(
-                workspace,
-                gone,
-                uuid="elsewhere",
-                value=False,
-                label=None,
-                source_id="eval-gone",
-            )
-            sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
-        unreadable_summaries(monkeypatch, log)
-
-        result = turn(workspace)
-
-        assert result.coverage.by_task[TASK.identifier] == expected
-        assert [item.id for item in result.items if item.kind == UNREADABLE] == [
-            f"{UNREADABLE}:{log.name}"
-        ]
-
-    def test_scan_rows_of_an_archived_log_do_not_hide_another_task_s_gap(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # an ordinary run: a task was dropped from the definition after its log
-        # was scanned, and a tend archived the log. Its rows stay in the scan
-        # directory until signoff. The task beside it has one of two samples
-        # scanned, and that shortfall is shown on every tend, with no read of
-        # the log that a store hiccup could turn into an unknown
-        second = SynthTask("second", samples=2)
-        workspace, manifest = prepared(tmp_path, [TASK, second])
-        write_manifest(
-            manifest.model_copy(update={"scan": MATERIAL, "eval_set_id": SCAN_ID}),
-            workspace.manifest,
-        )
-        initialize_scan(MATERIAL, log_dir=str(workspace.logs), scan_id=SCAN_ID)
-        samples = self.whole()
-        self.scanned(workspace, self.landed(workspace, samples), samples)
-        pair = [SynthSample("o0"), SynthSample("o1")]
-        short = write_log(workspace.logs, second, samples=pair)
-        record(workspace, str(short), uuid=pair[0].uuid, value=False, label=None)
-        dropped = [SynthSample(f"d{n}") for n in range(3)]
-        orphan = write_log(
-            workspace.logs, SynthTask("dropped", samples=3), samples=dropped
-        )
-        self.scanned(workspace, orphan, dropped)
-        archived = turn(workspace).archived
-
-        def unreadable(location: str) -> frozenset[str] | None:
-            return None
-
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
-        result = turn(workspace)
-
-        assert [Path(location).name for location in archived] == [orphan.name]
-        assert result.coverage.by_task[second.identifier] == TaskCoverage(
-            scanned=1, landed=2
-        )
-        assert (result.coverage.scanned, result.coverage.landed) == (5, 6)
-        assert result.coverage.unverified == ()
-        note = coverage_note(result)
-        assert note is not None and "1 not yet scanned" in note
 
     def test_a_finding_on_a_reused_sample_is_still_in_the_results(
         self, tmp_path: Path

@@ -113,12 +113,12 @@ def in_results(
 
     The ordinary answer is *its log is the task's current attempt*, and for everything read out of a log that is exact. A **scan** row is the exception, and the hazard is invisible until it costs a finding: after a retry the new log carries the samples that already succeeded, keeping their uuids, but their scan rows still name the file the scanner read them from — the superseded one. Under the location test alone a scanner's finding on a reused sample silently leaves the results, taking with it the ruling that was supposed to cover it.
 
-    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set for the tasks that need it — those whose scan rows may name another log than the current one — and a task absent from it is one whose rows and log agree exactly, which is most of them.
+    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set per task, and a task absent from it is one whose current log would not give it up, which the location test alone answers for.
 
     Args:
         instance: The instance to place.
         current: Task identifier to its current attempt's log location.
-        reused: Per task whose scan rows may name another log, the sample uuids its current log actually holds (`_tend.turn.reused_samples`).
+        reused: Per task, the sample uuids its current log actually holds (`_tend.turn.reused_samples`).
 
     Returns:
         Whether the row it describes is part of what the run reports.
@@ -213,11 +213,6 @@ class ClassedCache:
         self.hits += 1
         return entry
 
-    def uuids(self, attempt: LogAttempt) -> frozenset[str] | None:
-        """The sample uuids a turn's classification kept for this log, or `None` where the cache has no entry for the log as it stands."""
-        entry = self.get(attempt)
-        return entry.uuids if entry is not None else None
-
     def keep(self, locations: set[str], running: set[str]) -> "ClassedCache":
         """This cache narrowed to the logs a listing still names and the evals still running."""
         return ClassedCache(
@@ -295,7 +290,7 @@ def sample_uuids(location: str) -> frozenset[str] | None:
 
     **The only stable identity a resumed task has.** A retry writes a new log carrying the samples that already succeeded — same uuid, new file — beside fresh attempts at the ones that failed, and the header records neither set. So *which samples are in the results* is a question only the summaries answer, and answering it any other way is a count that is wrong by exactly the reused population (scheduling.md §4.2).
 
-    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow. A settled log's uuids are kept by the read that classifies it (`ClassedLog.uuids`), so this read is for a log that read has not covered: one still being written, or a settled one whose summaries would not read when it was classified. `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
+    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow: a settled log's uuids are kept by the read that classifies it (`ClassedLog.uuids`), so the caller pays this only for a log that read has not covered (`_tend.turn.reused_samples`). `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
     """
     try:
         summaries = read_eval_log_sample_summaries(location)

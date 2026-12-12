@@ -363,7 +363,6 @@ def test_a_settled_log_s_sample_uuids_are_kept_by_the_read_that_classifies_it(
 
     assert read.logs[attempt.location].uuids == held
     assert (second.hits, remembered.logs) == (1, read.logs)
-    assert second.uuids(attempt) == held
 
 
 def test_a_cache_entry_without_sample_uuids_is_not_used(tmp_path: Path) -> None:

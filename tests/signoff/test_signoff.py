@@ -1905,7 +1905,7 @@ class TestTheCoverageTheSignatureWasTakenOver:
         fed: str | None,
         exceptions: tuple[str, ...],
     ) -> None:
-        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory."""
+        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory, and a `status` before and after it shows the same figure."""
         from inspect_steward._scan import sync_scan
 
         from ..anomaly.test_scan_items import SCAN_ID, record
@@ -1944,10 +1944,13 @@ class TestTheCoverageTheSignatureWasTakenOver:
             )
         sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
 
+        before = status(workspace).coverage.scanners
         result = sign(workspace)
+        after = status(workspace).coverage.scanners
 
         assert result.signature is not None
         assert result.signature.exceptions == exceptions
+        assert before == after == {"scoring_integrity": 0 if exceptions else 4}
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(
