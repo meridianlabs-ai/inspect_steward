@@ -892,45 +892,30 @@ ROLE_CUT: dict[str, object] = {
 """A packed process whose third controller belongs to a role model no row names."""
 
 
-def test_pushback_no_row_can_claim_is_charged_to_every_row(sockets: Path) -> None:
+@pytest.mark.parametrize(
+    "dynamic", [False, True], ids=["a_role_model", "a_dynamic_task_s_model"]
+)
+def test_pushback_no_row_can_claim_is_charged_to_every_row(
+    sockets: Path, dynamic: bool
+) -> None:
     """The gate this feeds must fail closed, which narrowing on the primary model alone does not.
 
     A packed task's role models are invisible from its row, so the grader's cut belongs to nobody and — narrowed — is seen by nobody, leaving every sibling reading clean while the process is being rate-limited. A named sibling's cut still does not leak, which is the precision the narrowing was for.
+
+    A dynamic task's row claims nothing either: a dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
     """
     routes: Routes = {
         **PACKED,
         "/tasks/T1/config": ROLE_CUT,
         "/tasks/T2/config": ROLE_CUT,
     }
-    with worker(sockets / "w.sock", routes) as target:
-        fleet = read_packed(target.socket, CORRELATION)
-
-    assert fleet.tasks["task-1"].scale_downs == (300.0, 400.0)
-    assert fleet.tasks["task-2"].scale_downs == (400.0,)
-
-
-def test_pushback_on_a_dynamic_task_s_own_model_is_charged_to_the_worker_s_tasks(
-    sockets: Path,
-) -> None:
-    """A dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
-
-    The worker's own tasks are the ones whose windows gate a retune, and the connection ceiling they share is the process's. A cut on the dynamic task's model is therefore charged to every one of them, as a cut on a role model is.
-    """
-    dynamic = {
-        **TASK,
-        "eval_id": "E3",
-        "task_id": "T3",
-        "log_location": "logs/three.eval",
-        "model": "openai/grader",
-    }
-    routes: Routes = {
-        **PACKED,
-        "/tasks": [*PACKED_ROWS, dynamic],
-        "/tasks/T1/config": ROLE_CUT,
-        "/tasks/T2/config": ROLE_CUT,
-        "/tasks/T3/config": ROLE_CUT,
-        "/evals/E3/samples": SAMPLES,
-    }
+    if dynamic:
+        grading = {**TASK, "eval_id": "E3", "task_id": "T3", "model": "openai/grader"}
+        routes |= {
+            "/tasks": [*PACKED_ROWS, {**grading, "log_location": "logs/three.eval"}],
+            "/tasks/T3/config": ROLE_CUT,
+            "/evals/E3/samples": SAMPLES,
+        }
     with worker(sockets / "w.sock", routes) as target:
         fleet = read_packed(
             target.socket, {**CORRELATION, "logs/three.eval": "dynamic-1"}
