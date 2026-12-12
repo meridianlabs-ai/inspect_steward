@@ -764,49 +764,27 @@ def _restore(
 ) -> list[str]:
     """Move every restorable log back into the run's directory.
 
-    The logs on the restore rows, then the dynamic task logs that come back to a log already in the directory (`Delta.rejoining`). The delta decided all of them from one observation of the directory as this step leaves it, so nothing is worked out again here.
-
     A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
 
-    **A log is moved once what it needs is in the directory, and a log that needs nothing is moved whatever happens to the others.** The delta says what each log of a restore row needs (`TaskChange.needs`): an attempt made under the settings the run asks for needs nothing, an attempt made under other settings needs one of those, and a dynamic task's log needs a manifest task's log of its `eval()` call. So the rows are gone over in rounds, each moving the logs whose need has landed, a row's logs in the row's own order, which starts with the attempt the next tend elects. Whatever part of the restore has landed, after a failure or in a launch that died half-way, is then a directory the next tend reads as a restore: every task that got a log back has an attempt it carries on from, and no dynamic task's log is there without a log it belongs with.
-
-    **A log whose need never lands is left in the archive, and the launch says so and for how long.** A later launch lists a dynamic task's log again once a manifest task's log of its call is in the directory, and lists a task's own attempts again only while the task has no log in the directory (`_launch.delta`). The tend that ends this launch starts a task that got nothing back, so a log left behind for want of a task's attempt ordinarily stays in the archive.
+    A row's dynamic task logs are moved once one of the task's own logs has landed. With none of those in the directory they would be orphans, which the next tend archives again.
     """
     restored: list[str] = []
-    rows = delta.of(Change.RESTORE)
-    waiting = {location: row for row in rows for location in row.logs}
-    landed: set[str] = set()
-    while ready := [
-        location
-        for location, row in waiting.items()
-        if not (needs := row.needs.get(location)) or not landed.isdisjoint(needs)
-    ]:
-        for location in ready:
-            del waiting[location]
-            try:
-                restored.append(restore_log(location, log_dir))
-            except OSError as ex:
-                _failed(workspace, failures, f"could not restore {location}", ex)
-            else:
-                landed.add(location)
-    for row in rows:
-        if left := sum(1 for held in waiting.values() if held is row):
-            one = left == 1
-            failure = (
-                f"left {left} log{'' if one else 's'} of {row.key} in the archive: "
-                f"{'it is' if one else 'each is'} restored only beside a log that "
-                f"did not come back. A later launch brings "
-                f"{'it' if one else 'them'} back only once such a log is back in "
-                f"logs/, and a launch restores a task's own logs only while the "
-                f"task has none there"
-            )
-            failures.append(failure)
-            steward_log(workspace.log, failure)
-    for location in delta.rejoining:
+
+    def move(location: str) -> None:
         try:
             restored.append(restore_log(location, log_dir))
         except OSError as ex:
             _failed(workspace, failures, f"could not restore {location}", ex)
+
+    for row in delta.of(Change.RESTORE):
+        before = len(restored)
+        for location in row.logs:
+            move(location)
+        if len(restored) > before:
+            for location in row.dynamic_logs:
+                move(location)
+    for location in delta.rejoining:
+        move(location)
     return restored
 
 
