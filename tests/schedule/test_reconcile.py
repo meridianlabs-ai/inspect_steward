@@ -42,7 +42,7 @@ from inspect_steward._schedule import (
     resolve_samples_ramp,
 )
 
-from .._logs import SynthTask, synth_manifest, write_log, write_running_eval
+from .._logs import SynthTask, synth_manifest, write_log, write_unreadable
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -1211,51 +1211,35 @@ def test_a_dynamic_task_s_log_is_neither_archived_nor_run(tmp_path: Path) -> Non
     assert result.summary.states["dynamic"] == 1
 
 
+@pytest.mark.parametrize(
+    ("running", "unreadable", "archived"),
+    [
+        pytest.param(False, False, ["removed", "rollouts"], id="with_its_creator_s"),
+        pytest.param(True, False, [], id="not_while_its_creator_is_running"),
+        pytest.param(False, True, ["removed"], id="not_while_a_log_is_unreadable"),
+    ],
+)
 def test_a_dynamic_task_s_log_is_an_orphan_once_its_creator_leaves_the_manifest(
-    tmp_path: Path,
+    tmp_path: Path, running: bool, unreadable: bool, archived: list[str]
 ) -> None:
-    """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log."""
+    """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log.
+
+    It is archived no sooner than the creator's. No worker is ever given a fed task, so while the creator's worker runs the fed log waits with it and is not a second thing running. It also waits while any log is unreadable, because that log may be the one that ties it to a task the definition still names.
+    """
     removed = SynthTask("removed")
     manifest = synth_manifest([TASK])
     write_log(tmp_path, removed, run_id="run-1")
     write_log(tmp_path, FED, run_id="run-1")
+    if unreadable:
+        write_unreadable(tmp_path)
+    inflight = InFlight(running=[live(removed.identifier)] if running else [])
 
     observed = observe_tasks(manifest, observe_logs(tmp_path))
-    result = reconcile(manifest, InFlight(), observed, pool=POOL)
+    result = reconcile(manifest, inflight, observed, pool=POOL)
 
-    assert {action.identifier for action in archives(result)} == {
-        removed.identifier,
-        FED.identifier,
-    }
-
-
-def test_a_dynamic_task_s_log_is_left_alone_while_its_dropped_creator_is_running(
-    tmp_path: Path,
-) -> None:
-    """A fed log is not archived before its creator's log is.
-
-    A launch that drops the creator asks its worker to stop, does not wait for it to exit, and tends straight away. In that tend the worker is alive and is still writing both logs. No worker is ever given a fed task, so the fed log is held through the worker its creator was given.
-    """
-    removed = SynthTask("removed")
-    manifest = synth_manifest([TASK])
-    write_running_eval(tmp_path, removed, run_id="run-1")
-    write_running_eval(tmp_path, FED, run_id="run-1")
-    observed = observe_tasks(manifest, observe_logs(tmp_path))
-
-    running = reconcile(
-        manifest, InFlight(running=[live(removed.identifier)]), observed, pool=POOL
-    )
-    exited = reconcile(manifest, InFlight(), observed, pool=POOL)
-
-    assert archives(running) == []
-    # one thing is still running, the task a worker was given; the fed log
-    # waits with it and is not a second thing running
-    assert running.summary.orphans_running == [removed.identifier]
-    assert {action.identifier for action in archives(exited)} == {
-        removed.identifier,
-        FED.identifier,
-    }
-    assert exited.summary.orphans_running == []
+    names = {removed.identifier: removed.name, FED.identifier: FED.name}
+    assert sorted(names[action.identifier] for action in archives(result)) == archived
+    assert result.summary.orphans_running == ([removed.identifier] if running else [])
 
 
 def test_actions_are_ordered_reap_then_archive_then_spawn(tmp_path: Path) -> None:
