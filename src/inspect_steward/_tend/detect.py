@@ -72,8 +72,8 @@ class Detection:
     unreadable: list[UnreadableLog]
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
-    abandoned: frozenset[str]
-    """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
+    writing: list[str]
+    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing: one that is not abandoned (`_abandoned`). The run's logs are still changing while there is one, so the signoff gate refuses."""
 
     abandoned_samples: dict[str, SampleCounts]
     """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
@@ -148,7 +148,15 @@ def detect(
     return Detection(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
-        abandoned=abandoned,
+        writing=sorted(
+            task.identifier
+            for task in observed.tasks
+            if task.run_dynamic
+            and any(
+                attempt.status == "started" and attempt.location not in abandoned
+                for attempt in task.attempts
+            )
+        ),
         abandoned_samples={
             location: classed.samples[location]
             for location in abandoned

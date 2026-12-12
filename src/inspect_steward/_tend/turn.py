@@ -294,6 +294,9 @@ class TendResult:
     archived_from: list[str] = field(default_factory=list[str])
     """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
 
+    dynamic_writing: list[str] = field(default_factory=list[str])
+    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing (`Detection.writing`). An unfinished log that its worker left for good is not among them."""
+
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
 
@@ -1358,6 +1361,7 @@ def _turn(
             since_armed=history.since_armed,
         ),
         executed=execute,
+        dynamic_writing=detection.writing,
         progress=progress,
         tuning=plan,
         memory=memory,

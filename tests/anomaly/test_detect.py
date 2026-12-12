@@ -781,12 +781,12 @@ class TestAbandoned:
     def test_errored_samples_are_classed_once_the_worker_is_gone(
         self, tmp_path: Path
     ) -> None:
-        dead = self.killed(tmp_path)
+        self.killed(tmp_path)
 
         detection = run(tmp_path, [self.CREATOR])
 
         assert self.errors(detection) == [(self.KEY, 5)]
-        assert detection.abandoned == {dead.as_uri()}
+        assert detection.writing == []
 
     @pytest.mark.parametrize(
         ("started", "resumed", "unreadable", "reporting", "abandoned"),
@@ -841,8 +841,8 @@ class TestAbandoned:
         reporting: bool,
         abandoned: bool,
     ) -> None:
-        """What keeps an unfinished dynamic log from being abandoned is evidence about that log: a worker that can have written its creator's log, or a live row for the task. A log left unread is read as a running log is, so its errors are not classed."""
-        dead = self.killed(tmp_path)
+        """What keeps an unfinished dynamic log from being abandoned is evidence about that log: a worker that can have written its creator's log, or a live row for the task. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
+        self.killed(tmp_path)
         if resumed:
             write_log(
                 tmp_path,
@@ -871,7 +871,7 @@ class TestAbandoned:
             else None,
         )
 
-        assert detection.abandoned == ({dead.as_uri()} if abandoned else frozenset())
+        assert detection.writing == ([] if abandoned else [self.FED.identifier])
         assert self.errors(detection) == ([(self.KEY, 5)] if abandoned else [])
 
     def respawned(self, root: Path, identifiers: tuple[str, ...]) -> InFlight:
@@ -911,15 +911,15 @@ class TestAbandoned:
         logs = tmp_path / "logs"
         logs.mkdir()
         write_log(logs, other, status="started", run_id="run-1", created=self.EARLY)
-        dead = self.killed(logs)
+        self.killed(logs)
         future = "2099-01-01T00:00:00+00:00"
         worker = self.respawned(tmp_path, (other.identifier, self.CREATOR.identifier))
-        abandoned: list[frozenset[str]] = []
+        writing: list[list[str]] = []
         raised: list[list[tuple[str, int]]] = []
 
         def tend(inflight: InFlight | None) -> None:
             detection = run(logs, [other, self.CREATOR], inflight=inflight)
-            abandoned.append(detection.abandoned)
+            writing.append(detection.writing)
             raised.append(self.errors(detection))
 
         tend(None)
@@ -929,5 +929,5 @@ class TestAbandoned:
         write_log(logs, self.CREATOR, status="started", run_id="run-2", created=future)
         tend(worker)
 
-        assert abandoned == [{dead.as_uri()}] * 4
+        assert writing == [[]] * 4
         assert raised == [[(self.KEY, 5)]] * 4

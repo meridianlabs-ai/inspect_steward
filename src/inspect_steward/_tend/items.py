@@ -1763,6 +1763,8 @@ def _signoff(result: "TendResult") -> list[Item]:
 
     Fires on completeness alone rather than on *completeness and nothing else wrong* — a run that finished with an unreadable file beside it is still finished, and signoff accepts exceptions (workflow.md, *The attestation*) — **with one exception: an open anomaly**. Every anomaly resolved or accepted is workflow.md §12.2's definition of a resolvable run, so the readiness claim is simply false while a window is open, and a late finding un-readies the run for free: the window opens, this returns nothing, and the item disappears until somebody rules.
 
+    **A dynamic task's log that a running worker can still be writing holds it back too** (`TendResult.dynamic_writing`). A task of the definition finishes before the tasks it added, so every task of the definition can be complete while the results are still being written, and the signoff verb refuses in that state (`_signoff.gate`).
+
     An open `limit:` window deliberately does **not** hold this back. Operator kills are adjudication material — the very conversation this item invites — so gating the invitation on them would hide the one line that leads an operator to where they get ruled. The signoff verb itself still refuses while any window is open, which is the other half of the same split: the item invites the conversation, and the signature ends it.
 
     **A task can be settled by observation or by decision, and this counts both** — either decision, an `accept` ruling or an acknowledged stall (`settled_by_decision`). A log that is short-but-accepted stays `INCOMPLETE` forever, deliberately, because it *is* short and rewriting its results to say otherwise would put a number in the record nobody measured. So completeness alone can never be reached by a run with an accepted hole in it, and gating on completeness alone would make the one workflow §13 was written for — *accepting known holes must be explicit, not blocked* — the one workflow this item could never invite. Counted as a set, so a task somebody both ruled on and acknowledged is one settled task rather than two.
@@ -1775,6 +1777,8 @@ def _signoff(result: "TendResult") -> list[Item]:
     if not summary.tasks or settled != summary.tasks:
         return []
     if any(anomaly.kind != "limit" for anomaly in result.anomalies.open):
+        return []
+    if result.dynamic_writing:
         return []
     return [
         Item(

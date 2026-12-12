@@ -3,6 +3,7 @@
 The claims worth defending: the gate names *every* reason at once and each one names the act that answers it; a hole that was ruled on is signed over and one nobody named refuses; curation moves rather than deletes, and moves the superseded attempt rather than the one the run reports; a signature is keyed to the results it covered, so a relaunch un-signs and an unlaunched edit does not; a filesystem that will not cooperate cannot unmake a decision an operator made; and the timer comes down, because a signed run that goes on tending is spending money against an explicit instruction.
 """
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
@@ -16,7 +17,9 @@ from inspect_steward._evalset.archive import archive_dir
 from inspect_steward._evalset.instances import ClassedCache
 from inspect_steward._evalset.manifest import write_manifest
 from inspect_steward._scan import initialize_scan, scan_dir_location
+from inspect_steward._schedule import InFlight, RunningWorker
 from inspect_steward._signoff import (
+    DYNAMIC_WRITING,
     EMPTY,
     FAILED,
     OPEN_WINDOW,
@@ -32,8 +35,9 @@ from inspect_steward._signoff import (
     signoff,
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
-from inspect_steward._tend.items import UNREADABLE, Owner
+from inspect_steward._tend.items import SIGNOFF_READY, UNREADABLE, Owner
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
+from inspect_steward._worker import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
     ACTION,
@@ -52,6 +56,7 @@ from inspect_steward._workspace import (
 from .._logs import SynthSample, SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
+from ..schedule.test_live_rows import reporting
 from ..schedule.test_tend import prepared, turn
 
 TASK = SynthTask("probe", samples=4)
@@ -290,6 +295,94 @@ def test_failures_a_dead_worker_left_in_a_dynamic_log_are_raised_and_signed_once
         for caveat in signed.turn.caveats
     ] == [(key, "score", "5 samples scored as recorded")]
     assert dead.exists()
+
+
+@pytest.mark.parametrize(
+    ("worker", "refused"),
+    [
+        # the worker reports a row for the dynamic task
+        pytest.param("reporting", True, id="its worker reports it"),
+        # a live read can fail for a whole worker for one tend: Inspect lists a
+        # queued task whose sample listing is a 404, and the worker reads as
+        # gone. The worker record still shows the creator's worker running
+        pytest.param("unread", True, id="its worker could not be read"),
+        # no worker: nothing will write the log again
+        pytest.param("gone", False, id="its worker is gone"),
+    ],
+)
+def test_a_dynamic_log_a_running_worker_can_still_be_writing_refuses(
+    worker: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task of the definition finishes before the tasks it added, so every task of the definition can be complete while a worker is still writing a dynamic task's log. Whatever fails in that log is not raised yet, so the run is not signed and is not offered for signing. A log its worker left unfinished for good does not hold the signature back."""
+    creator = SynthTask("search", samples=2)
+    fed = SynthTask("rollouts", samples=8, fed=True)
+    early = "2026-08-23T19:00:00+00:00"
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [creator])
+    write_log(workspace.logs, creator, run_id="run-1", created=early)
+    unfinished = write_log(
+        workspace.logs,
+        fed,
+        status="started",
+        run_id="run-1",
+        created=early,
+        samples=[SynthSample(n, score=1.0) for n in range(1, 4)],
+    )
+    if worker != "gone":
+        inflight = InFlight(
+            running=[
+                RunningWorker(
+                    worker="w1",
+                    identifiers=(creator.identifier,),
+                    pid=os.getpid(),
+                    host="here",
+                    started="2026-08-23T18:59:58.250Z",
+                )
+            ]
+        )
+
+        def resolved(*args: object, **kwargs: object) -> InFlight:
+            return inflight
+
+        monkeypatch.setattr("inspect_steward._tend.turn.resolve_inflight", resolved)
+        reporting(
+            monkeypatch,
+            LiveFleet(
+                tasks={
+                    creator.identifier: LiveTask(
+                        pid=os.getpid(), identifier=creator.identifier, finished=True
+                    ),
+                    fed.identifier: LiveTask(
+                        pid=os.getpid(),
+                        identifier=fed.identifier,
+                        samples=LiveSamples(total=8, in_flight=5),
+                    ),
+                }
+                if worker == "reporting"
+                else {
+                    creator.identifier: LiveTask(
+                        pid=os.getpid(),
+                        identifier=creator.identifier,
+                        unavailable="gone",
+                    )
+                }
+            ),
+        )
+
+    offered = SIGNOFF_READY in {item.kind for item in status(workspace).items}
+    result = sign(workspace)
+
+    assert offered != refused
+    assert kinds(result) == ([DYNAMIC_WRITING] if refused else [])
+    assert (result.signature is None) == refused
+    assert unfinished.exists()
+    if refused:
+        (blocker,) = result.blockers
+        assert str(blocker) == (
+            "the log of 1 dynamic task has not finished and a running worker can "
+            "still be writing it, so the results are not yet settled — wait for "
+            "it to finish, or for its worker to exit"
+        )
 
 
 def test_a_log_that_will_not_read_is_refused_until_somebody_names_it(
