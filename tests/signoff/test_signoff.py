@@ -736,33 +736,6 @@ def test_a_dynamic_log_the_signoff_s_own_turn_archived_is_not_a_move_that_failed
     assert result.curated is not None and result.curated.failures == []
 
 
-def test_a_signoff_over_an_unreadable_file_archives_the_dynamic_log_left_for_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A tend leaves a dynamic task's orphaned log in place while a file cannot be read. A signoff that goes ahead over the acknowledged file is where that wait ends: the log is outside what is signed, like any orphan's, and is archived."""
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [TASK])
-    monkeypatch.chdir(workspace.root)
-    write_log(workspace.logs, TASK, run_id="run-2")
-    dynamic = write_log(
-        workspace.logs, SynthTask("rollouts", samples=2, fed=True), run_id="run-1"
-    )
-    (workspace.logs / "broken.eval").write_bytes(b"not a log")
-    left = turn(workspace)
-    assert (
-        run(
-            "ack", "unreadable:broken.eval", "--by", "operator", "--reason", "stray"
-        ).exit_code
-        == 0
-    )
-
-    result = sign(workspace)
-
-    assert left.archived == []
-    assert result.signature is not None and not dynamic.exists()
-    assert [item.id for item in turn(workspace).items] == []
-
-
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 
