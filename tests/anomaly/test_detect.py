@@ -544,7 +544,7 @@ class TestScanAttempts:
         write_log(tmp_path, task)
         logs = observe_logs(tmp_path)
 
-        mapped = scan_attempts(observe_tasks(synth_manifest([task]), logs), logs)
+        mapped = scan_attempts(observe_tasks(synth_manifest([task]), logs))
 
         assert set(mapped) == {
             log_key(attempt.location)
@@ -562,7 +562,7 @@ class TestScanAttempts:
         logs = observe_logs(tmp_path)
 
         wanted = SynthTask("wanted")
-        assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
+        assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs)) == {}
 
 
 class TestDynamic:
@@ -698,9 +698,7 @@ class TestDynamic:
         fed = write_log(tmp_path, self.FED, run_id="run-1")
 
         logs = observe_logs(tmp_path)
-        attempts = scan_attempts(
-            observe_tasks(synth_manifest([self.CREATOR]), logs), logs
-        )
+        attempts = scan_attempts(observe_tasks(synth_manifest([self.CREATOR]), logs))
 
         assert log_key(str(fed)) not in attempts
         assert len(attempts) == 1

@@ -563,7 +563,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     found = scan_findings(
         directory,
         scanners=plan.scanners,
-        attempts=scan_attempts(observed, logs),
+        attempts=scan_attempts(observed),
     )
     errors.extend(
         f"{one.what} {one.location}: {one.reason}" for one in found.unreadable

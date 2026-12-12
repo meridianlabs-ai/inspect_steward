@@ -332,19 +332,17 @@ def _sight(
     )
 
 
-def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
+def scan_attempts(observed: ObservedTasks) -> dict[str, LogAttempt]:
     """The run's log attempts keyed the way a scan row names them (`_scan.findings.log_key`).
 
-    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
+    The logs of the run's tasks only (`ObservedTasks.counted`), so a row belonging to an orphan finds nothing here and is dropped. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
     **Every attempt, superseded ones included**, which is what `classed_instances` does with a superseded log's errored samples and what `_task_failures` does with its header. The census is the run's whole failure history and the narrowing to *what is in the results* happens exactly once, at the reporting layer (`rulings.affected_refs`) — so a finding on an attempt a re-run replaced still asks for a ruling, exactly as that attempt's errors do, and neither is counted into the denominators.
     """
     return {
         log_key(attempt.location): attempt
-        for attempts in _tracked(
-            observed, logs, include_dynamic=False
-        ).attempts.values()
-        for attempt in attempts
+        for task in observed.counted
+        for attempt in task.attempts
     }
 
 
@@ -355,9 +353,7 @@ def task_health(observed: ObservedTasks) -> dict[str, TaskHealth]:
     """
     unreadable = {entry.location for entry in observed.unreadable}
     health: dict[str, TaskHealth] = {}
-    for task in observed.tasks:
-        if task.task is None:
-            continue
+    for task in observed.counted:
         complete = task.state is TaskState.COMPLETE and not any(
             attempt.location in unreadable
             for attempt in (task.current, *task.superseded)
@@ -530,11 +526,10 @@ def _uniform_zeros(
 ) -> list[Instance]:
     """`score:zero` — a completed task whose every score converts to zero."""
     instances: list[Instance] = []
-    for task in observed.tasks:
+    for task in observed.counted:
         attempt = task.current
         if (
-            task.task is None
-            or task.state is not TaskState.COMPLETE
+            task.state is not TaskState.COMPLETE
             or attempt is None
             or attempt.headline != 0.0
             or attempt.total_samples < UNIFORM_ZERO_MIN

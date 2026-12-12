@@ -76,7 +76,6 @@ from .._scan import (
     scan_findings,
     sync_scan,
 )
-from .._scan.findings import log_key
 from .._schedule import (
     Action,
     ArchiveLog,
@@ -1225,7 +1224,6 @@ def _turn(
         workspace,
         manifest,
         observed,
-        logs,
         inflight,
         log_dir,
         scan_id,
@@ -2592,7 +2590,6 @@ def _findings(
     workspace: Workspace,
     manifest: Manifest,
     observed: ObservedTasks,
-    logs: ObservedLogs,
     inflight: InFlight,
     log_dir: str,
     scan_id: str | None,
@@ -2684,7 +2681,7 @@ def _findings(
     try:
         return (
             scan_findings(
-                scan_dir, scanners=scanners, attempts=scan_attempts(observed, logs)
+                scan_dir, scanners=scanners, attempts=scan_attempts(observed)
             ),
             folded_at,
         )
@@ -2792,15 +2789,7 @@ def scan_coverage(
     Returns:
         The coverage, and one entry for each file that would not read: a scanner's results, or the current log of a task whose coverage is unknown without it. The caller decides what an unread file means before it records anything.
     """
-    found = scan_findings(
-        scan_dir,
-        scanners=scanners,
-        attempts={
-            log_key(attempt.location): attempt
-            for task in observed.counted
-            for attempt in task.attempts
-        },
-    )
+    found = scan_findings(scan_dir, scanners=scanners, attempts=scan_attempts(observed))
     current = {
         task.identifier: task.current
         for task in observed.counted
