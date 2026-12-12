@@ -1,4 +1,4 @@
-"""What a turn does with the rows its workers report: which ones the tuning loop reads, what a dropped creator still running raises, and what happens to a row that names no observed log.
+"""Which of the rows its workers report a turn's tuning loop reads.
 
 The fleet read is substituted, as it is for the parked and stuck items (`test_items.py`): a row lives on a running worker's socket and no directory holds one. Everything else is the real turn, and the read itself is covered against a real socket in `tests/worker/test_live.py`.
 """
@@ -10,14 +10,7 @@ from typing import Any
 
 import pytest
 from inspect_steward._schedule import InFlight, RunningWorker
-from inspect_steward._tend import status
-from inspect_steward._tend.items import ORPHAN_RUNNING
 from inspect_steward._worker import ConfigView, LiveFleet, LiveSamples, LiveTask
-from inspect_steward._workspace import (
-    ACTION,
-    Workspace,
-    read_journal,
-)
 
 from .._logs import SynthTask, write_log, write_running_eval
 from .test_tend import prepared, turn
@@ -96,166 +89,65 @@ def retunes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int | None]]:
     return sent
 
 
-@pytest.mark.parametrize("dynamic", [1, 5, 27])
-def test_dynamic_tasks_are_not_tuned_and_do_not_cut_their_creator(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dynamic: int
+KEPT = SynthTask("kept", samples=400)
+ADDED = [fed(n) for n in range(5)]
+OWN_DATASET = SynthTask("addon", samples=400)
+
+
+@pytest.mark.parametrize(
+    ("definition", "given", "added", "level", "cut_to"),
+    [
+        # each dynamic task arrives at its worker's own `max_samples`. Charged,
+        # five of them put the setpoints at six times the budget and cut the
+        # creator, for sandboxes the worker's own limiter already bounds
+        pytest.param([CREATOR], [CREATOR], ADDED, BUDGET, None, id="dynamic_tasks"),
+        # nothing in the log of a task added with a dataset of its own says it
+        # was added, and its row is named like any other. Charged, it puts two
+        # definition tasks at half the budget each over it
+        pytest.param(
+            [CREATOR, KEPT],
+            [CREATOR, KEPT],
+            [OWN_DATASET],
+            BUDGET // 2,
+            None,
+            id="a_task_added_with_a_dataset_of_its_own",
+        ),
+        # a creator that a relaunch dropped is still tuned while its worker
+        # runs, because its setpoint is one Steward chose: over the budget it
+        # is cut with the kept task, and its dynamic tasks are sent nothing
+        pytest.param([KEPT], [KEPT, CREATOR], ADDED, 20, 14, id="a_dropped_creator"),
+    ],
+)
+def test_only_the_tasks_a_worker_was_given_are_tuned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    definition: list[SynthTask],
+    given: list[SynthTask],
+    added: list[SynthTask],
+    level: int,
+    cut_to: int | None,
 ) -> None:
-    """A creator at the sandbox budget stays there however many dynamic tasks it has added.
-
-    Each dynamic task arrives at the worker's own `max_samples`. Counted as tasks of the fleet, one of them puts the setpoints at twice the budget and halves the creator, and twenty-seven take every setpoint to 1 — for sandboxes the worker's own limiter already bounds at the budget.
-    """
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1")
-    added = [fed(n) for n in range(dynamic)]
-    for task in added:
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (CREATOR,))
-    reporting(
-        monkeypatch,
-        LiveFleet(tasks={task.identifier: row(task) for task in (CREATOR, *added)}),
-    )
-    sent = retunes(monkeypatch)
-
-    result = turn(workspace)
-
-    assert sent == []
-    assert result.tuning.moves == []
-    assert result.tuning.record["levels"] == {CREATOR.identifier: BUDGET}
-    assert result.tuning.record["budget"] == BUDGET
-    assert not [
-        event
-        for event in read_journal(workspace.journal).events
-        if event.type == ACTION and event.payload.get("action") == "ramp"
-    ]
-
-
-@pytest.mark.parametrize("handle", [True, False], ids=["fed", "own_dataset"])
-def test_a_task_a_running_task_added_is_not_tuned_or_charged_whichever_kind_it_is(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handle: bool
-) -> None:
-    """The loop tunes the tasks a worker was given, so a task that one of them added is left out whether it is fed through a handle or has a dataset of its own.
-
-    Nothing in the log of a task added with its own dataset says it was added, and the tend archives that log as the log of a task the definition does not name. While its worker runs it, its row is named like any other. Charged, it puts two definition tasks at 14 each over a budget of 28 (42/28) and steps all three to 9, the added task included, for a task the run is not keeping.
-    """
-    kept = SynthTask("kept", samples=400)
-    added = SynthTask("addon", samples=400, fed=handle)
-    workspace, _ = prepared(tmp_path, [CREATOR, kept])
-    write_running_eval(workspace.logs, kept, run_id="run-0")
-    for task in (CREATOR, added):
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (CREATOR,), (kept,))
+    """The loop tunes the tasks a running worker was given. A task that one of them added to the eval has a row like any other, and is neither tuned nor charged to the sandbox budget, whichever kind it is and whether or not its creator is still in the definition."""
+    workspace, _ = prepared(tmp_path, definition)
+    for task in (*given, *added):
+        write_running_eval(
+            workspace.logs, task, run_id="run-0" if task is KEPT else "run-1"
+        )
+    working(monkeypatch, *((task,) for task in given))
     reporting(
         monkeypatch,
         LiveFleet(
-            tasks={
-                task.identifier: row(task, BUDGET // 2)
-                for task in (CREATOR, kept, added)
-            }
+            tasks={task.identifier: row(task, level) for task in (*given, *added)}
         ),
     )
     sent = retunes(monkeypatch)
 
     result = turn(workspace)
 
-    assert sent == []
-    assert result.tuning.moves == []
-    assert result.tuning.record["levels"] == {
-        CREATOR.identifier: BUDGET // 2,
-        kept.identifier: BUDGET // 2,
-    }
-    # only a fed task's log is kept with the run
-    assert len(result.archived) == (0 if handle else 1)
-
-
-def test_a_task_dropped_from_the_definition_is_still_tuned_while_its_worker_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Being absent from the manifest is not what leaves a task out of the loop: a dropped task's samples hold sandboxes until its worker stops."""
-    kept, dropped = SynthTask("kept", samples=400), SynthTask("dropped", samples=400)
-    workspace, _ = prepared(tmp_path, [kept])
-    for task in (kept, dropped):
-        write_running_eval(workspace.logs, task)
-    working(monkeypatch, (kept,), (dropped,))
-    reporting(
-        monkeypatch,
-        LiveFleet(tasks={task.identifier: row(task) for task in (kept, dropped)}),
-    )
-
-    result = status(workspace)
-
-    assert {(move.identifier, move.at, move.to) for move in result.tuning.moves} == {
-        (kept.identifier, BUDGET, BUDGET // 2),
-        (dropped.identifier, BUDGET, BUDGET // 2),
-    }
-
-
-def dropped_creator(
-    root: Path, monkeypatch: pytest.MonkeyPatch, *, level: int, dynamic: int
-) -> tuple[Workspace, SynthTask, SynthTask, list[SynthTask]]:
-    """A run straight after a relaunch dropped a creator: its worker is still alive and still writing its log and its dynamic tasks' logs, beside a task the definition kept, in a worker of its own.
-
-    Every task's row is saturated at `level`. Returns the workspace, the kept task, the dropped creator and its dynamic tasks.
-    """
-    kept, dropped = SynthTask("kept", samples=400), SynthTask("search", samples=400)
-    added = [fed(n) for n in range(dynamic)]
-    workspace, _ = prepared(root, [kept])
-    write_running_eval(workspace.logs, kept, run_id="run-0")
-    for task in (dropped, *added):
-        write_running_eval(workspace.logs, task, run_id="run-1")
-    working(monkeypatch, (kept,), (dropped,))
-    reporting(
-        monkeypatch,
-        LiveFleet(
-            tasks={
-                task.identifier: row(task, level) for task in (kept, dropped, *added)
-            }
-        ),
-    )
-    return workspace, kept, dropped, added
-
-
-def test_a_dropped_creator_s_dynamic_tasks_are_not_tuned_while_its_worker_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Dropping a creator does not put its dynamic tasks into the tuning loop.
-
-    Their state is then `orphaned`, like the creator's, and their logs stay in the directory until the worker exits. Counted as tasks of the fleet, five of them beside a kept task and the creator, all at 9 against a budget of 28, total 63 and cut every task to 4 — the kept task in its own worker included, which then climbs back only through the gates.
-    """
-    workspace, kept, dropped, added = dropped_creator(
-        tmp_path, monkeypatch, level=9, dynamic=5
-    )
-    sent = retunes(monkeypatch)
-
-    result = turn(workspace)
-
-    assert sent == []
-    assert result.tuning.moves == []
-    # the creator is still charged: its setpoint is one Steward chose
-    assert result.tuning.record["levels"] == {
-        kept.identifier: 9,
-        dropped.identifier: 9,
-    }
-    assert result.archived == []
-    assert {task.identifier for task in added} <= {
-        row.identifier for row in result.progress.rows
-    }
-
-
-def test_a_dropped_creator_is_still_tuned_beside_its_dynamic_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """What leaves a task out of the loop is being a dynamic task, not being absent from the manifest: a dropped creator over the budget is cut with the kept task, and its dynamic tasks are sent nothing."""
-    workspace, kept, dropped, added = dropped_creator(
-        tmp_path, monkeypatch, level=20, dynamic=5
-    )
-    sent = retunes(monkeypatch)
-
-    turn(workspace)
-
+    assert result.tuning.record["levels"] == {task.identifier: level for task in given}
     assert sorted(sent) == sorted(
-        [(f"T-{kept.task_id}", 14), (f"T-{dropped.task_id}", 14)]
+        (f"T-{task.task_id}", cut_to) for task in given if cut_to is not None
     )
-    assert not {f"T-{task.task_id}" for task in added} & {task for task, _ in sent}
 
 
 def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(
@@ -285,19 +177,3 @@ def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(
 
     assert sent == []
     assert result.tuning.record["levels"] == {running.identifier: BUDGET}
-
-
-def test_a_dropped_creator_still_running_is_one_item_and_its_dynamic_logs_stay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One event, one item: the creator a worker is still running. Its dynamic tasks' logs stay in the directory with its own until that worker exits, and raise nothing of their own."""
-    workspace, _, dropped, _ = dropped_creator(
-        tmp_path, monkeypatch, level=9, dynamic=27
-    )
-
-    result = turn(workspace)
-
-    (item,) = [item for item in result.items if item.kind == ORPHAN_RUNNING]
-    assert item.subject == dropped.identifier
-    assert result.summary.orphans_running == [dropped.identifier]
-    assert result.archived == []

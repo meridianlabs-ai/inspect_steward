@@ -14,12 +14,19 @@ import os
 import re
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from inspect_ai.log import HeadlineMetric
 from inspect_steward._evalset.observe import TaskState, observe_logs, observe_tasks
 from inspect_steward._tend import Progress, progress_table, task_progress
-from inspect_steward._tend.progress import LIVE_ONLY, Live, TaskResources, live_totals
+from inspect_steward._tend.progress import (
+    LIVE_ONLY,
+    Live,
+    TaskResources,
+    display_keys,
+    live_totals,
+)
 from inspect_steward._tend.table import clip, resources_cells
 from inspect_steward._worker import (
     Interim,
@@ -467,74 +474,98 @@ def test_the_totals_appear_only_when_there_is_more_than_one_row(
     assert "16/16 samples" in lines[-1]
 
 
-def test_the_totals_are_the_run_s_beside_the_row_of_a_dropped_task(
-    tmp_path: Path,
-) -> None:
-    # a task dropped from the definition keeps its row until its log leaves.
-    # That is a second row, so the line is printed, and it is what says the
-    # dropped task's samples are not the run's
-    dropped = SynthTask("dropped", samples=6)
-    write_log(tmp_path, TASK)
-    write_log(tmp_path, dropped)
-
-    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
-
-    assert [line.split()[0] for line in lines[:2]] == ["✓", "⌫"]
-    assert lines[-1].strip() == "10/10 samples · 100%"
-
-
 FED = SynthTask("rollouts", samples=3, fed=True)
 
 
-def test_a_dynamic_task_s_samples_are_shown_and_not_added_to_the_run_s_totals(
+@pytest.mark.parametrize(
+    ("other", "log", "reported", "totals"),
+    [
+        # a task dropped from the definition keeps its row until its log
+        # leaves. That is a second row, so the line is printed, and it is what
+        # says the dropped task's samples are not the run's
+        pytest.param(
+            SynthTask("dropped", samples=6),
+            {},
+            None,
+            "10/10 samples · 100%",
+            id="a_dropped_task",
+        ),
+        # one creator and the task it added is the ordinary shape of a run
+        # with dynamic tasks. Their samples follow the run's as a clause of
+        # their own, and are in no figure of the run's
+        pytest.param(
+            FED,
+            {"total": 3, "completed": 2},
+            None,
+            "mockllm/model · 10/10 samples · 100% · "
+            "plus 2/3 in 1 dynamic task, 1 errored",
+            id="a_dynamic_task",
+        ),
+        pytest.param(
+            FED,
+            {"status": "started"},
+            {"completed": 1, "total": 6, "in_flight": 2, "queued": 3},
+            "mockllm/model · 10/10 samples · 100% · "
+            "plus 1/6 in 1 dynamic task, 2 running, 3 queued",
+            id="a_dynamic_task_still_running",
+        ),
+    ],
+)
+def test_the_totals_are_over_the_run_s_own_tasks(
     tmp_path: Path,
+    other: SynthTask,
+    log: dict[str, Any],
+    reported: dict[str, int] | None,
+    totals: str,
 ) -> None:
-    # the run's results are the samples of its own tasks. A dynamic task's row
-    # is in the table, and its samples follow the totals as a clause of their own
-    other = SynthTask("other", samples=6)
     write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, other, run_id="run-2")
-    write_log(tmp_path, FED, run_id="run-1", total=3, completed=2)
-
-    progress = rows(tmp_path, [TASK, other], LiveFleet())
-    lines = progress_table(progress)
-
-    assert [row.state for row in progress.rows][-1] is TaskState.DYNAMIC
-    assert (progress.completed, progress.total, progress.errored) == (16, 16, 0)
-    assert any("rollouts" in line and "2/3" in line for line in lines)
-    assert lines[-1].endswith(
-        "16/16 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
-    )
-
-
-def test_a_run_of_one_task_shows_its_dynamic_work_in_the_totals(
-    tmp_path: Path,
-) -> None:
-    # one creator and the tasks it added is the ordinary shape of a run with
-    # dynamic tasks, and the totals line is the one place their samples are
-    # summed -- so it is printed, though the run's own half restates one row
-    write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, FED, run_id="run-1", total=3, completed=2)
-
-    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
-
-    assert lines[-1].endswith(
-        "10/10 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
-    )
-
-
-def test_the_dynamic_clause_says_what_is_running_and_waiting(tmp_path: Path) -> None:
-    # a dynamic task's in-flight and queued samples are in no total of the
-    # run's, so the clause that sums its samples sums these too
-    write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, FED, status="started", run_id="run-1")
-    fleet = live(FED, completed=1, total=6, in_flight=2, queued=3)
+    write_log(tmp_path, other, run_id="run-1", **log)
+    fleet = live(other, **reported) if reported is not None else LiveFleet()
 
     lines = progress_table(rows(tmp_path, [TASK], fleet))
 
-    assert lines[-1].endswith(
-        "10/10 samples · 100% · plus 1/6 in 1 dynamic task, 2 running, 3 queued"
+    assert lines[-1].strip() == totals
+
+
+def test_dynamic_tasks_with_one_name_are_told_apart_by_task_id(tmp_path: Path) -> None:
+    # a creator can add any number of tasks under one name. The only row of
+    # its name is called by the name, and two that share it by the start of
+    # their task ids as well, which is the id `inspect ctl` lists
+    first, second = (SynthTask("rollouts", args={"n": n}, fed=True) for n in (1, 2))
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, first, run_id="run-1")
+    alone = display_keys(rows(tmp_path, [TASK], LiveFleet()))
+    write_log(tmp_path, second, run_id="run-1")
+
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
+
+    assert alone[first.identifier] == "rollouts"
+    assert sorted(line.split("  ")[0] for line in lines[1:3]) == sorted(
+        f"↳ rollouts (task {task.task_id[:12]})" for task in (first, second)
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "shared"),
+    [
+        pytest.param("mockllm/model", True, id="its_creator_s_model"),
+        pytest.param("mockllm/other", False, id="a_model_of_its_own"),
+    ],
+)
+def test_a_dynamic_task_s_row_has_the_model_its_log_records(
+    tmp_path: Path, model: str, shared: bool
+) -> None:
+    # a dynamic task has no manifest row to say which model it ran under. With
+    # its log's model on its row, a run whose every row ran under one model
+    # still names it under the table, and a dynamic task that ran under a
+    # model of its own is a row that does not share it
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, SynthTask("rollouts", model=model, fed=True), run_id="run-1")
+
+    progress = rows(tmp_path, [TASK], LiveFleet())
+
+    assert (progress.rows[-1].name, progress.rows[-1].model) == ("rollouts", model)
+    assert progress_table(progress)[-1].startswith("  mockllm/model ·") is shared
 
 
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:
@@ -696,18 +727,13 @@ def test_a_task_its_worker_has_finished_is_not_in_the_block() -> None:
 
     The block is about what is running now. A finished task still listed is not running and is not unanswered either, and the process's memory belongs to the tasks still running in it.
     """
+    pid = os.getpid()
     listed = LiveFleet(
         tasks={
-            "running": LiveTask(pid=os.getpid(), identifier="running", refusals=2),
-            **{
-                f"finished-{index}": LiveTask(
-                    pid=os.getpid(),
-                    identifier=f"finished-{index}",
-                    refusals=5,
-                    finished=True,
-                )
-                for index in range(3)
-            },
+            "running": LiveTask(pid=pid, identifier="running", refusals=2),
+            "finished": LiveTask(
+                pid=pid, identifier="finished", refusals=5, finished=True
+            ),
         }
     )
 

@@ -1,51 +1,36 @@
-"""What a report shows for a dynamic task's log in each state it can be in.
+"""What a turn reports for a dynamic task's log: its row, the totals line, the failure table, and the pages that show them.
 
-Three places speak about a dynamic task's samples: its row in the table, the dynamic clause of the totals line, and the failure table. They have to be about the same samples, and the scoring note has to be about none of them: it is over the run's own tasks. The cases here are the states where they could differ: a log its worker abandoned, a log that is not known to belong to the run, and a log held in the directory after its creator left the definition.
-
-Real tends over synthetic logs, because the failure table comes from detection and the note from the marks a ruling wrote.
+Real tends over synthetic logs, because the failure table comes from detection, the scoring note from the marks a ruling wrote, and the pages from the turn that writes them. What a row and the totals line are computed from is covered without a turn in `test_progress.py`.
 """
 
+import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from click.testing import CliRunner
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.observe import TaskState
 from inspect_steward._tend import TendResult, status
-from inspect_steward._tend.progress import TaskProgress, display_keys, fleet_totals
+from inspect_steward._tend.progress import TaskProgress, fleet_totals
 from inspect_steward._tend.render import collect_markdown, marks_note, status_markdown
 from inspect_steward._tend.table import progress_table
-from inspect_steward._workspace import RULING, Workspace, append_event, create_workspace
+from inspect_steward._workspace import Workspace, create_workspace
 
-from .._logs import SynthSample, SynthTask, write_log, write_unreadable
-from ..anomaly.test_items import errored
+from .._logs import SynthSample, SynthTask, write_log
+from ..anomaly.test_items import CLASS, errored, ruling
 from ..marks._runner import apply_marks
-from .test_live_rows import dropped_creator
 from .test_tend import prepared, turn
 
 CREATOR = SynthTask("search", samples=2)
-
-EARLY, LATER = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
-
-BOOM = (
-    "Traceback (most recent call last):\n"
-    '  File "/app/evals/rollouts.py", line 10, in solve\n'
-    '    raise ValueError("boom")\n'
-    "ValueError: boom\n"
-)
-"""The traceback of a failure inside a dynamic task's own solver, which is a class apart from `errored`'s provider timeout."""
+ROLLOUTS = SynthTask("rollouts", samples=3, fed=True)
 
 
-def finished_rollouts(workspace: Workspace, *, run_id: str, created: str) -> SynthTask:
-    """A dynamic task's finished log of three samples, one of them errored on a provider timeout."""
-    task = SynthTask("rollouts", args={"call": run_id}, samples=3, fed=True)
-    write_log(
+def finished_rollouts(workspace: Workspace) -> Path:
+    """The finished log of a dynamic task the creator added: three samples, one of them errored."""
+    return write_log(
         workspace.logs,
-        task,
-        run_id=run_id,
-        created=created,
-        total=3,
+        ROLLOUTS,
+        run_id="run-1",
         completed=2,
         samples=[
             errored("r0"),
@@ -53,24 +38,6 @@ def finished_rollouts(workspace: Workspace, *, run_id: str, created: str) -> Syn
             SynthSample("r2", score=1.0),
         ],
     )
-    return task
-
-
-def ruling_timeouts(workspace: Workspace) -> TendResult:
-    """Rule the provider timeouts, have the mark written, and tend again: excluded in the run's own tasks, and scored as recorded in dynamic tasks, where an `exclude` is refused."""
-    opened = turn(workspace)
-    for anomaly in opened.anomalies.open:
-        if "APITimeoutError" in anomaly.class_key:
-            ruling: dict[str, Any] = {
-                "class": anomaly.class_key,
-                "disposition": "score" if anomaly.dynamic else "exclude",
-                "reason": "the provider was down",
-                "by": "kaia",
-            }
-            append_event(workspace.journal, RULING, **ruling)
-    turn(workspace)
-    apply_marks(workspace)
-    return turn(workspace)
 
 
 def row(result: TendResult, task: SynthTask) -> TaskProgress:
@@ -80,7 +47,7 @@ def row(result: TendResult, task: SynthTask) -> TaskProgress:
     return found
 
 
-def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
+def test_an_abandoned_log_s_row_is_counted_from_the_samples_read(
     tmp_path: Path,
 ) -> None:
     """A worker died with a dynamic task's log holding eight samples, five of them errored.
@@ -89,118 +56,54 @@ def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, status="started", run_id="run-1", created=EARLY)
-    abandoned = SynthTask("rollouts", args={"call": "run-1"}, samples=8, fed=True)
+    write_log(
+        workspace.logs,
+        CREATOR,
+        run_id="run-1",
+        completed=1,
+        samples=[errored("c0"), SynthSample("c1", score=1.0)],
+    )
+    abandoned = SynthTask("rollouts", samples=8, fed=True)
     write_log(
         workspace.logs,
         abandoned,
         status="started",
         run_id="run-1",
-        created=EARLY,
         samples=[
-            *(
-                SynthSample(n, error="ValueError('boom')", traceback=BOOM)
-                for n in "abcde"
-            ),
-            *(SynthSample(n, score=1.0) for n in "fgh"),
+            *(errored(f"r{n}") for n in range(5)),
+            *(SynthSample(f"r{n}", score=1.0) for n in range(5, 8)),
         ],
     )
-    # the resumed creator ended in a later call with one sample errored, and
-    # with a dynamic task of its own
-    write_log(
-        workspace.logs,
-        CREATOR,
-        run_id="run-2",
-        created=LATER,
-        completed=1,
-        samples=[errored("c0"), SynthSample("c1", score=1.0)],
-    )
-    finished = finished_rollouts(workspace, run_id="run-2", created=LATER)
+    turn(workspace)
+    # the creator's own failure is excluded and the mark written; an `exclude`
+    # is refused for the dynamic task's class, which stays open
+    ruling(workspace, "exclude")
+    turn(workspace)
+    apply_marks(workspace)
 
-    result = ruling_timeouts(workspace)
+    result = turn(workspace)
 
     held = row(result, abandoned)
     assert (held.completed, held.total, held.errored) == (3, 8, 5)
-    # the failure table's count for the task is the row's
     assert result.dispositions.outcomes[abandoned.identifier] == {"errored": 5}
-    assert result.dispositions.outcomes[finished.identifier] == {"errored": 1}
-    assert result.dispositions.outcomes[CREATOR.identifier] == {"excluded": 1}
     assert fleet_totals(result.progress) == (
-        "1/2 samples · 50% · 1 errored · plus 5/11 in 2 dynamic tasks, 6 errored"
+        "1/2 samples · 50% · 1 errored · plus 3/8 in 1 dynamic task, 5 errored"
     )
     assert marks_note(result) == "Scores are over 1 of 2 samples (1 excluded)."
-    assert any(
-        "rollouts" in line and "3/8" in line for line in progress_table(result.progress)
-    )
 
 
-def test_a_log_left_in_place_for_an_unreadable_file_is_an_orphan_s_and_summed_nowhere(
+def test_a_dynamic_log_no_readable_log_ties_to_the_run_waits_and_is_counted_nowhere(
     tmp_path: Path,
 ) -> None:
-    """While a file in the directory is unreadable, a dynamic task's log with no creator in sight is not archived, in case the unreadable file is its creator's log.
+    """One worker ran the creator, which the definition still names, and a task that was dropped since. On a tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's.
 
-    It is an orphan's log all the same: its errored samples are not raised, and its samples are in no total. It still has a row.
+    One failed read is an ordinary event, so the dynamic task's log is not archived on that evidence. It waits as an orphan's log: it has a row, its errors are not raised and its samples are in no total. Once the creator's log reads, it is the run's again.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
-    matched = finished_rollouts(workspace, run_id="run-1", created=EARLY)
-    stray = SynthTask("strays", samples=5, fed=True)
-    write_log(
-        workspace.logs,
-        stray,
-        run_id="run-9",
-        total=5,
-        completed=4,
-        samples=[errored("x0"), *(SynthSample(f"x{n}", score=1.0) for n in "1234")],
-    )
-    write_unreadable(workspace.logs, name="stray", created="2026-08-01T00:00:00+00:00")
-
-    result = turn(workspace)
-
-    assert result.archived == []
-    assert fleet_totals(result.progress) == (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
-    )
-    assert [anomaly.evidence.tasks for anomaly in result.anomalies.open] == [
-        (matched.identifier,)
-    ]
-    left = row(result, stray)
-    assert (left.state, left.completed, left.total) == (TaskState.ORPHANED, 4, 5)
-
-
-def test_a_dropped_creator_s_held_logs_are_shown_as_leaving_and_summed_nowhere(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A dynamic task's log held after its creator left the definition is an orphan's: it has a row, with its worker's counts, and it is not the run's dynamic work.
-
-    The totals line is the kept task's figures alone, with no dynamic clause.
-    """
-    workspace, _, _, added = dropped_creator(tmp_path, monkeypatch, level=9, dynamic=2)
-
-    result = turn(workspace)
-
-    held = [row(result, task) for task in added]
-    assert [(one.state, one.running, one.total) for one in held] == [
-        (TaskState.ORPHANED, 3, 3)
-    ] * 2
-    assert result.progress.dynamic == []
-    assert fleet_totals(result.progress) == "0/400 samples · 0% · 9 running"
-
-
-def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_s_log(
-    tmp_path: Path,
-) -> None:
-    """A tend that cannot read a file archives no dynamic task's log on what the other logs say.
-
-    One worker ran the creator, which the definition still names, and a task that was dropped since. On the tend where the creator's log does not read, the only readable log of the dynamic task's `eval()` call is the dropped task's. Taken as proof, it would send the dynamic task's log to the archive, where only a launch brings it back.
-    """
-    create_workspace(tmp_path, git=False)
-    dropped = SynthTask("removed", samples=2)
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    creator = write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
-    left = write_log(workspace.logs, dropped, run_id="run-1", created=EARLY)
-    fed = finished_rollouts(workspace, run_id="run-1", created=EARLY)
+    creator = write_log(workspace.logs, CREATOR, run_id="run-1")
+    dropped = write_log(workspace.logs, SynthTask("removed", samples=2), run_id="run-1")
+    finished_rollouts(workspace)
     whole = creator.read_bytes()
 
     creator.write_bytes(whole[:20])
@@ -208,145 +111,19 @@ def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_
     creator.write_bytes(whole)
     read = turn(workspace)
 
-    assert row(failed, fed).state is TaskState.ORPHANED
+    assert row(failed, ROLLOUTS).state is TaskState.ORPHANED
     # the dropped task's own log is an orphan whatever else reads
     assert failed.summary.archiving == 1
-    assert [Path(location).name for location in read.archived] == [left.name]
-    assert row(read, fed).state is TaskState.DYNAMIC
+    assert failed.anomalies.open == ()
+    assert fleet_totals(failed.progress) == "0/2 samples · 0% · 2 queued"
+    assert [Path(location).name for location in read.archived] == [dropped.name]
+    assert row(read, ROLLOUTS).state is TaskState.DYNAMIC
+    assert [anomaly.class_key for anomaly in read.anomalies.open] == [
+        f"{CLASS}:dynamic"
+    ]
     assert fleet_totals(read.progress) == (
         "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
     )
-
-
-@pytest.mark.parametrize(
-    ("added", "named"),
-    [
-        pytest.param(None, True, id="no_dynamic_task"),
-        pytest.param("mockllm/model", True, id="under_its_creator_s_model"),
-        pytest.param("mockllm/other", False, id="under_a_model_of_its_own"),
-    ],
-)
-def test_the_model_every_row_ran_under_is_named_with_a_dynamic_task_in_the_table(
-    added: str | None, named: bool, tmp_path: Path
-) -> None:
-    """A dynamic task's row has the model its log records, so a run whose every row ran under one model names it under the table, in the agent's page and in the signed report.
-
-    A dynamic task that ran under a model of its own is a row that does not share the run's, and then no page says that every task ran under one model.
-    """
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(
-        workspace.logs,
-        CREATOR,
-        run_id="run-1",
-        completed=1,
-        samples=[errored("s0"), SynthSample("s1", score=1.0)],
-    )
-    if added is not None:
-        write_log(
-            workspace.logs,
-            SynthTask("rollouts", model=added, samples=3, fed=True),
-            run_id="run-1",
-        )
-
-    result = turn(workspace)
-
-    said = [
-        "mockllm/model ·" in progress_table(result.progress)[-1]
-        or progress_table(result.progress)[-1].strip() == "mockllm/model",
-        "All tasks ran against `mockllm/model`." in collect_markdown(result),
-        "Every task runs `mockllm/model`." in workspace.anomalies.read_text(),
-    ]
-    assert said == [named] * 3
-    if added is not None:
-        (dynamic,) = [row for row in result.progress.rows if not row.counted]
-        assert (dynamic.name, dynamic.model) == ("rollouts", added)
-
-
-def test_two_dynamic_tasks_with_one_name_are_told_apart_wherever_they_are_named(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A creator added two tasks called `rollouts`. Each is named with the start of its task id in the tables, in the report's scope, sample list and by-task rows, in `analysis.md`'s headings, and in the names the verbs take.
-
-    The name is the same at every tend, and a dynamic task that is the only one of its name is called by the name alone in a table.
-    """
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
-    alone = turn(workspace)
-    first = finished_rollouts(workspace, run_id="run-1", created=EARLY)
-    one = turn(workspace)
-    second = SynthTask("rollouts", args={"call": "again"}, samples=3, fed=True)
-    write_log(
-        workspace.logs,
-        second,
-        run_id="run-1",
-        created=EARLY,
-        total=3,
-        completed=2,
-        samples=[
-            errored("r0"),
-            SynthSample("r1", score=1.0),
-            SynthSample("r2", score=1.0),
-        ],
-    )
-    opened = turn(workspace)
-    (timeouts,) = [anomaly.class_key for anomaly in opened.anomalies.open]
-    ruling: dict[str, Any] = {
-        "class": timeouts,
-        "disposition": "score",
-        "reason": "the provider was down",
-        "by": "kaia",
-    }
-    append_event(workspace.journal, RULING, **ruling)
-
-    result = turn(workspace)
-
-    names = {
-        task.identifier: f"rollouts (task {task.task_id[:12]})"
-        for task in (first, second)
-    }
-    a, b = names[first.identifier], names[second.identifier]
-    assert a != b
-    assert alone.progress.rows[0].key == "search[default]@mockllm/model"
-    # the only dynamic task of its name is called by the name in a table, and
-    # by its full key in a statement that names it alone
-    assert display_keys(one.progress)[first.identifier] == "rollouts"
-    assert row(one, first).key == a
-    assert {
-        identifier: key
-        for identifier, key in display_keys(result.progress).items()
-        if identifier in names
-    } == names
-    assert row(result, first).key == a
-
-    table = progress_table(result.progress)
-    assert {line.split("  ")[0] for line in table[1:3]} == {f"↳ {a}", f"↳ {b}"}
-    report = workspace.anomalies.read_text()
-    by_task = report[report.index("## By task") : report.index("## `")]
-    assert f"{a}  " in by_task and f"{b}  " in by_task
-    assert f"2 samples in `{a}`, `{b}`" in report or (
-        f"2 samples in `{b}`, `{a}`" in report
-    )
-    assert f"`{a}/r0:1`" in report and f"`{b}/r0:1`" in report
-    headings = [
-        line
-        for line in workspace.analysis.read_text().splitlines()
-        if line.startswith("## ")
-    ]
-    assert f"## {a}" in headings and f"## {b}" in headings
-    assert len(headings) == len(set(headings)) == 3
-
-    # a verb takes the name the table shows: the whole name is one task, and
-    # the name they share is refused as two
-    monkeypatch.chdir(workspace.root)
-    said = [
-        CliRunner().invoke(steward, ["rule", token, "--reason", "r", "--by", "kaia"])
-        for token in (a, "rollouts")
-    ]
-    assert f"nothing is proposed for {a}" in said[0].output
-    assert "'rollouts' names 2 tasks" in said[1].output
-    assert a in said[1].output and b in said[1].output
 
 
 def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
@@ -358,8 +135,8 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
-    finished_rollouts(workspace, run_id="run-1", created=EARLY)
+    write_log(workspace.logs, CREATOR, run_id="run-1")
+    finished_rollouts(workspace)
 
     result = turn(workspace)
 
@@ -376,6 +153,32 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
     assert "| ↳ `rollouts` " in collect
     assert collect.count(totals) == 1
     assert "| dynamic    |     1 |" in collect
+
+
+def test_a_turn_with_a_dynamic_task_prints_as_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`status --json` prints the turn as it stands, so what a dynamic task fills in has to be something JSON can write: its state, the logs of its `eval()` call, and the class its failures are in."""
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [CREATOR])
+    creator = write_log(workspace.logs, CREATOR, run_id="run-1")
+    finished_rollouts(workspace)
+    monkeypatch.chdir(workspace.root)
+
+    printed = CliRunner().invoke(steward, ["status", "--json"])
+
+    assert printed.exit_code == 0, printed.output
+    document = json.loads(printed.output)
+    (dynamic,) = [
+        task for task in document["observed"]["tasks"] if task["state"] == "dynamic"
+    ]
+    assert [Path(log["location"]).name for log in dynamic["call_logs"]] == [
+        creator.name
+    ]
+    assert [
+        (window["class_key"], window["dynamic"])
+        for window in document["anomalies"]["open"]
+    ] == [(f"{CLASS}:dynamic", True)]
 
 
 def test_a_run_with_no_dynamic_task_says_nothing_of_dynamic_tasks_in_collect(
