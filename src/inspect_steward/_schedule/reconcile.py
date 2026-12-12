@@ -301,7 +301,7 @@ class Summary:
     """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running."""
 
     orphans_running: list[str]
-    """Orphaned identifiers a live worker was given. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act. One entry is one thing for an operator to act on; the dynamic tasks' logs left in the directory with it are in `held_dynamic`."""
+    """Orphaned identifiers that still have a live worker. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act."""
 
     archiving: int
     """Logs being moved to the archive this turn."""
@@ -333,12 +333,6 @@ class Summary:
     """Identifiers Steward has stopped respawning because an operator accepted the class that keeps them incomplete.
 
     Distinct from `stalled` in the one way that matters: a stall is work that still needs somebody, and this is work somebody has already settled. **Never overlaps `states[COMPLETE]` by construction** — the list is built inside the spawn loop, which `_spawn_order` has already narrowed to tasks that need work — which is what lets the signoff gate add the two rather than reconcile them.
-    """
-
-    held_dynamic: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
-    """Per identifier in `orphans_running`, the dynamic tasks whose orphaned logs are left in the directory with it, in observation order (`_orphans_running`).
-
-    Not archived this turn, like the orphan they are held with, and not a second thing still running: a dynamic task is never given to a worker, and its log here may have finished long ago. It leaves when the worker of the orphan it is listed under exits.
     """
 
 
@@ -516,15 +510,7 @@ def reconcile(
 
     # a paused run makes no changes to itself, and a move is a change. Reaping
     # is not: it records what already happened, which stays true either way
-    held = _orphans_running(observed, running)
-    archiving = (
-        []
-        if paused
-        else _archiving(
-            observed,
-            {*held, *(dynamic for listed in held.values() for dynamic in listed)},
-        )
-    )
+    archiving = [] if paused else _archiving(observed, running)
 
     actions: list[Action] = [ReapWorker(worker) for worker in inflight.departed]
     actions.extend(archiving)
@@ -537,7 +523,6 @@ def reconcile(
         summary=_summarize(
             observed,
             running=running,
-            held_dynamic=held,
             workers=len(inflight.running),
             spawning=spawning,
             queued=len(queued),
@@ -621,41 +606,27 @@ def pour(
     )
 
 
-def _orphans_running(
-    observed: ObservedTasks, running: set[str]
-) -> dict[str, list[str]]:
-    """The orphans a live worker was given, in observation order, and with each the dynamic tasks whose orphaned logs are held with it.
-
-    A dynamic task is never given to a worker: its creator starts it inside its own `eval()` call, so the worker running a task that one of the logs of that call belongs to (`TaskObservation.call_logs`) is the worker that wrote its log. Its log is held for as long as that task is, which is what makes a dynamic task's log leave the directory with the logs it was written with and not before them. That matters most straight after a launch that drops the creator: the launch asks the creator's worker to stop and does not wait for it to exit, so the tend it then runs meets both logs still being written.
-
-    The two are kept apart because they are different facts. The keys are what is still running, one per task a worker was given. A dynamic task's log under a key is only held: nothing says it is still being written, and where one worker runs several dropped tasks it is listed under each of them.
-    """
-    held: dict[str, list[str]] = {
-        task.identifier: []
-        for task in observed.tasks
-        if task.state == TaskState.ORPHANED and task.identifier in running
-    }
-    for task in observed.tasks:
-        if task.state != TaskState.ORPHANED or not task.dynamic:
-            continue
-        # one entry per task of the call, however many of its logs the call wrote
-        for given in dict.fromkeys(log.identifier for log in task.call_logs):
-            if given in held:
-                held[given].append(task.identifier)
-    return held
-
-
-def _archiving(observed: ObservedTasks, held: AbstractSet[str]) -> list[ArchiveLog]:
-    """Every log of every orphan, except the orphans something is still running and the dynamic tasks' logs held with them (`_orphans_running`).
+def _archiving(observed: ObservedTasks, running: set[str]) -> list[ArchiveLog]:
+    """Every log of every orphan, except the orphans that are not archived yet (`_waits`).
 
     All of an orphan's attempts rather than only its current one: the identifier has left the definition entirely, so there is no attempt history left to reason about and leaving the superseded ones behind would defeat the point, which is that `logs/` holds the current definition's results and nothing else.
     """
     return [
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
-        if task.state == TaskState.ORPHANED and task.identifier not in held
+        if task.state == TaskState.ORPHANED and not _waits(task, running)
         for attempt in task.attempts
     ]
+
+
+def _waits(task: TaskObservation, running: set[str]) -> bool:
+    """Whether an orphan's logs stay in the directory this turn.
+
+    An orphan something is still running is left alone. A dynamic task is given to no worker: its log is written by the worker running a task of its `eval()` call (`TaskObservation.call_logs`), so it waits for as long as that worker runs and leaves with the logs it was written with.
+    """
+    return task.identifier in running or any(
+        log.identifier in running for log in task.call_logs
+    )
 
 
 def _stalled(
@@ -1057,7 +1028,6 @@ def _summarize(
     observed: ObservedTasks,
     *,
     running: set[str],
-    held_dynamic: dict[str, list[str]],
     workers: int,
     spawning: list[SpawnWorker],
     queued: int,
@@ -1092,7 +1062,7 @@ def _summarize(
         queued=queued,
         stalled=stalled,
         orphans=orphans,
-        orphans_running=list(held_dynamic),
+        orphans_running=[identifier for identifier in orphans if identifier in running],
         archiving=archiving,
         unreadable=len(observed.unreadable),
         max_workers=pool.max_workers,
@@ -1102,5 +1072,4 @@ def _summarize(
         paused=paused,
         rerunning=rerunning,
         accepted=accepted or [],
-        held_dynamic=held_dynamic,
     )
