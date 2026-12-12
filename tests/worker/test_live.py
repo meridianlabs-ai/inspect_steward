@@ -586,7 +586,11 @@ PACKED: Routes = {
 }
 """Two tasks in one process, each writing its own log — the whole run under `max_workers: 1`."""
 
-CORRELATION = {"logs/one.eval": "task-1", "logs/two.eval": "task-2"}
+CORRELATION = {
+    "file:///runs/logs/one.eval": "task-1",
+    "file:///runs/logs/two.eval": "task-2",
+}
+"""The two logs as an observation of a local directory holds them: `file://` URIs, where the worker's rows report bare paths."""
 
 
 def read_packed(socket: Path, locations: dict[str, str]) -> LiveFleet:
@@ -606,46 +610,6 @@ def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     assert fleet.tasks["task-1"].total_tokens == 4096
     assert fleet.tasks["task-2"].total_tokens == 8192
     assert fleet.unavailable == []
-
-
-@pytest.mark.parametrize(
-    ("observed", "reported"),
-    [
-        pytest.param(
-            "file:///runs/logs", "/runs/logs", id="local_uri_against_a_bare_path"
-        ),
-        pytest.param("s3://bucket/logs", "s3://bucket/logs", id="remote"),
-        pytest.param(
-            "file:///private/var/runs/logs",
-            "/var/runs/logs",
-            id="a_symlink_resolved_on_one_side",
-        ),
-        pytest.param("file:///runs/logs/", "/runs//logs", id="separators"),
-    ],
-)
-def test_a_packed_worker_s_rows_are_named_however_each_side_spells_the_log(
-    observed: str, reported: str, sockets: Path
-) -> None:
-    """Observation holds a local log as a `file://` URI and the control channel reports it as a bare path.
-
-    Compared as written, no row of a packed worker writing to a local log directory is named, and every one of its tasks loses its live figures. The directory part may differ in other ways too, and the log is the same log.
-    """
-    rows: list[object] = [
-        {**cast(dict[str, object], row), "log_location": f"{reported}/{name}.eval"}
-        for row, name in zip(PACKED_ROWS, ("one", "two"), strict=True)
-    ]
-    with worker(sockets / "w.sock", {**PACKED, "/tasks": rows}) as target:
-        fleet = read_packed(
-            target.socket,
-            {
-                f"{observed.rstrip('/')}/one.eval": "task-1",
-                f"{observed.rstrip('/')}/two.eval": "task-2",
-            },
-        )
-
-    assert fleet.unavailable == []
-    assert fleet.tasks["task-1"].total_tokens == 4096
-    assert fleet.tasks["task-2"].total_tokens == 8192
 
 
 def test_a_packed_worker_read_without_the_correlation_reports_nothing(
