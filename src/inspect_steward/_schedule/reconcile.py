@@ -654,16 +654,8 @@ def _archiving(observed: ObservedTasks, held: AbstractSet[str]) -> list[ArchiveL
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
         if task.state == TaskState.ORPHANED and task.identifier not in held
-        for attempt in _attempts(task)
+        for attempt in task.attempts
     ]
-
-
-def _attempts(observation: TaskObservation) -> list[LogAttempt]:
-    """Every log for a task, oldest first."""
-    attempts = list(observation.superseded)
-    if observation.current is not None:
-        attempts.append(observation.current)
-    return sorted(attempts, key=lambda attempt: attempt.created)
 
 
 def _stalled(
@@ -689,7 +681,7 @@ def _stalled(
 
     **An instant that will not read is reported, never counted.** Every unparseable time here weakens the guard in the lenient direction — losing a stall rather than inventing one — and that used to be silent, so a task whose record was damaged looked exactly like one converging. `warnings` collects one line per skipped instant, for the executing turn to log.
     """
-    attempts = _attempts(observation)
+    attempts = observation.attempts
     spent = inflight.spent.get(observation.identifier, [])
 
     if ruled_ts is not None:

@@ -397,8 +397,11 @@ class TaskObservation:
 
     @property
     def attempts(self) -> list[LogAttempt]:
-        """Every log of this task: the current one, then the superseded ones."""
-        return [*([self.current] if self.current is not None else []), *self.superseded]
+        """Every log of this task, oldest first."""
+        attempts = list(self.superseded)
+        if self.current is not None:
+            attempts.append(self.current)
+        return sorted(attempts, key=lambda attempt: attempt.created)
 
     @property
     def key(self) -> str:

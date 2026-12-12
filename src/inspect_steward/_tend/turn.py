@@ -46,7 +46,7 @@ from .._evalset.instances import (
     uuid_reader,
     write_classed_cache,
 )
-from .._evalset.logkey import TasksByLog
+from .._evalset.logkey import TasksByLog, log_key
 from .._evalset.manifest import (
     Manifest,
     ManifestScan,
@@ -77,7 +77,6 @@ from .._scan import (
     scan_findings,
     sync_scan,
 )
-from .._scan.findings import log_key
 from .._schedule import (
     Action,
     ArchiveLog,
@@ -2750,7 +2749,7 @@ def _current_locations(observed: ObservedTasks) -> dict[str, str]:
 
 
 def logs_beside_run(observed: ObservedTasks) -> frozenset[str]:
-    """The logs in the directory that are not a log of one of the run's tasks, keyed the way a scan row names them (`_scan.findings.log_key`).
+    """The logs in the directory that are not a log of one of the run's tasks, keyed the way a scan row names them (`_evalset.logkey.log_key`).
 
     Every log of a task that is not counted: an orphan's and a dynamic task's. The complement of `_tend.detect.scan_attempts` among the logs that read, and what `scan_findings` is told so that it can tell a row about one of these (dropped) from a row naming a log that has left the directory (`ScanFindings.unplaced`). A log that would not read is in neither set, because nothing says which task it is a log of.
     """

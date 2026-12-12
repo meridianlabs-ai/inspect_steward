@@ -21,8 +21,8 @@ from inspect_steward._anomaly.fold import (
 from inspect_steward._anomaly.model import Anomaly, AnomalyState, Evidence
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
+from inspect_steward._evalset.logkey import log_key
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
-from inspect_steward._scan.findings import log_key
 from inspect_steward._schedule.reconcile import (
     DepartedWorker,
     InFlight,

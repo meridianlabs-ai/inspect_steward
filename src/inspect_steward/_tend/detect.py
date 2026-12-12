@@ -46,6 +46,7 @@ from .._evalset.instances import (
     sample_uuids,
     uuid_reader,
 )
+from .._evalset.logkey import log_key
 from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
@@ -54,7 +55,6 @@ from .._evalset.observe import (
     TaskState,
     UnreadableLog,
 )
-from .._scan.findings import log_key
 from .._schedule.reconcile import InFlight
 from .._util.jsonl import unix_time
 from .._worker import TAIL_BYTES
@@ -334,7 +334,7 @@ def _sight(
 
 
 def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
-    """The run's log attempts keyed the way a scan row names them (`_scan.findings.log_key`).
+    """The run's log attempts keyed the way a scan row names them (`_evalset.logkey.log_key`).
 
     Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
