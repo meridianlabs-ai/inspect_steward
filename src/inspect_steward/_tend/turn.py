@@ -1307,9 +1307,7 @@ def _turn(
             ]
         )
     progress = Progress(
-        rows=task_progress(
-            observed, fleet, scanned.by_task, detection.abandoned_samples
-        ),
+        rows=task_progress(observed, fleet, scanned.by_task, detection.logs),
         # the pids come from the in-flight record rather than from the fleet,
         # because they answer a different question: a worker too busy to serve
         # its socket, and one that has not bound one yet, are both costing the

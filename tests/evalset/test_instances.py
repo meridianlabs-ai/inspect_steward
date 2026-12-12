@@ -298,7 +298,7 @@ def test_uniform_zero_confirms_and_mixed_scores_do_not(tmp_path: Path) -> None:
         abandoned=frozenset(),
     )
 
-    by_task = {location: flag for location, flag in classed.zero.items()}
+    by_task = {location: entry.zero for location, entry in classed.logs.items()}
     assert [flag for location, flag in by_task.items() if "zeros" in location] == [True]
     assert [flag for location, flag in by_task.items() if "mixed" in location] == [
         False
@@ -361,8 +361,8 @@ def test_a_settled_log_s_sample_uuids_are_kept_by_the_read_that_classifies_it(
         logs, errored_running=set(), cache=second, abandoned=frozenset()
     )
 
-    assert read.uuids == {attempt.location: held}
-    assert (second.hits, remembered.uuids) == (1, read.uuids)
+    assert read.logs[attempt.location].uuids == held
+    assert (second.hits, remembered.logs) == (1, read.logs)
     assert second.uuids(attempt) == held
 
 

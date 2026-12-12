@@ -20,7 +20,7 @@ Orphaned tasks are skipped whole — their logs are leaving, not failing — and
 **The census holds findings, and `Sight` holds where every log is.** A ruling is about samples, and a ruled sample can have no finding in the census while it is still in the results: its log is unfinished, would not read, or its scan row is missing. Whatever acts on a ruling or reports one places each ruled sample by where its log is (`_tend.placement`), so detection returns what it saw of every log in the directory (`Detection.sight`) and no reader infers anything from an instance being absent.
 """
 
-from collections.abc import Callable, Set
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -39,9 +39,9 @@ from .._evalset.classify import (
 )
 from .._evalset.instances import (
     ClassedCache,
+    ClassedLog,
     Instance,
     InstanceBatch,
-    SampleCounts,
     classed_instances,
     sample_uuids,
     uuid_reader,
@@ -80,8 +80,8 @@ class Detection:
     abandoned: frozenset[str]
     """Locations of the dynamic tasks' logs that their eval left unfinished (`_abandoned`). Their samples are in the census, and no mark can be written into them."""
 
-    abandoned_samples: dict[str, SampleCounts]
-    """Per abandoned log, the samples it holds, counted by the read that classed them. An unfinished log's header has no counts, so these are what its row and the dynamic totals show. An abandoned log whose samples would not read has no entry."""
+    logs: dict[str, ClassedLog]
+    """Per log whose sample summaries were read whole, what that read kept (`ClassedLogs.logs`): every finished log, and every abandoned one. Its sample uuids are what scan coverage counts by, and its counts are what an abandoned log's row shows."""
 
     unwritable: dict[str, UnwritableLog]
     """By eval id, every unfinished log that will never finish, so that no mark can ever be written into it (`_unwritable`): the abandoned logs, and the unfinished log of each manifest task that an operator settled as it stands."""
@@ -154,25 +154,24 @@ def detect(
     instances.extend(
         _departed_without_logs(observed, logs, inflight, workers_dir, context)
     )
-    instances.extend(_uniform_zeros(observed, classed.zero))
+    instances.extend(_uniform_zeros(observed, classed.logs))
     instances.extend(findings or [])
 
     return Detection(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
         abandoned=abandoned,
-        abandoned_samples={
-            location: classed.samples[location]
-            for location in abandoned
-            if location in classed.samples
-        },
+        logs=classed.logs,
         unwritable=_unwritable(observed, inflight, abandoned, settled),
         sight=_sight(
             observed,
             logs,
-            classed.whole,
+            classed.logs.keys(),
             archived=archived,
-            uuids=uuid_reader(classed.uuids, uuids),
+            uuids=uuid_reader(
+                {location: entry.uuids for location, entry in classed.logs.items()},
+                uuids,
+            ),
         ),
     )
 
@@ -284,7 +283,7 @@ def _sight(
     Args:
         observed: The manifest read against the directory, which says what each task is and which of its logs is current.
         logs: The directory, whose unreadable files may each be a log no header here names.
-        whole: Locations of the logs whose every sample was classified (`ClassedLogs.whole`).
+        whole: Locations of the logs whose every sample was classified (`ClassedLogs.logs`).
         archived: Reads the eval id of every log in the run's archive (`placement.Sight.archived`).
         uuids: Reads the sample uuids a log holds (`placement.Sight.uuids`).
     """
@@ -526,7 +525,9 @@ def _departed_without_logs(
     return instances
 
 
-def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Instance]:
+def _uniform_zeros(
+    observed: ObservedTasks, classed: Mapping[str, ClassedLog]
+) -> list[Instance]:
     """`score:zero` — a completed task whose every score converts to zero."""
     instances: list[Instance] = []
     for task in observed.tasks:
@@ -537,7 +538,8 @@ def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Insta
             or attempt is None
             or attempt.headline != 0.0
             or attempt.total_samples < UNIFORM_ZERO_MIN
-            or not zero.get(attempt.location, False)
+            or attempt.location not in classed
+            or not classed[attempt.location].zero
         ):
             continue
         instances.append(
