@@ -9,7 +9,7 @@ Step 23 made an errored class a question with a recorded answer; this module is 
 Standing pre-authorizations (`preauthorized:` in `_steward.yaml`) become ordinary `ruling` events here, `by: policy`, before the applier reads the fold — so a pattern's ruling lands and applies in one turn, and everything downstream (precedent, forgiveness, the pass check) treats it exactly like an operator's.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -967,17 +967,6 @@ class Dispositions:
 
     **The number a window cannot supply.** `Evidence.count` is what the window absorbed, and a sample that failed, was re-run and failed again is two instances of one row: counting it composes *6 samples excluded from scoring* over three excluded samples, three lines above a denominator line that says three. Computed here because this is the one fold that already holds both the census and the current-attempt map, and read by `composed_effect` so that an operator's ruling and a policy's compose the same sentence from the same number.
     """
-
-    def marked(self, mark: str, tasks: Iterable[str]) -> int:
-        """Samples of these tasks that a ruling excluded (`excluded`) or zeroed (`zeroed`), one per sample row.
-
-        Per task and summed by the caller's choice of tasks, because there is no one population every reader means: the "Scores are over n of m" note counts the run's own tasks, and says the marks in dynamic tasks apart (`_tend.render.marks_note`). Read off `outcomes`, where a marked row is in the cell of its strongest mark, so a row both excluded and zeroed counts once, as excluded.
-
-        Args:
-            mark: One of `MARKS`.
-            tasks: The identifiers of the tasks to count over.
-        """
-        return sum(self.outcomes.get(task, {}).get(mark, 0) for task in tasks)
 
 
 BUCKETS = {
