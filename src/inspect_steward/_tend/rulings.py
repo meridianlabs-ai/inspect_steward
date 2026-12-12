@@ -433,11 +433,6 @@ def _mark(
             deferred.append(_deferral(instance, "a worker was just spawned for it"))
         elif observation is None or observation.current is None:
             deferred.append(_deferral(instance, "no current attempt to write into"))
-        elif observation.current.status == "started":
-            # a dynamic task is never in `running`, which holds manifest tasks,
-            # and a runner sent to a log that is still being written finishes
-            # without writing and counts as a spent attempt
-            deferred.append(_deferral(instance, "its log is still being written"))
         else:
             targets.append(
                 Target.of(
