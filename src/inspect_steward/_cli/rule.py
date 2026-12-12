@@ -14,7 +14,6 @@ from typing import Any
 
 import click
 
-from .._anomaly.fold import MarkReach
 from .._anomaly.model import (
     AGENT,
     Anomalies,
@@ -26,22 +25,18 @@ from .._anomaly.model import (
 )
 from .._evalset.classify import kind_of
 from .._tend import status
-from .._tend.items import display_tasks, finding_label
+from .._tend.items import finding_label
 from .._tend.progress import display_keys
 from .._workspace import RULING, append_event
 from .anomalies import (
     listed,
     match_class,
     match_task,
-    not_covered,
-    open_beyond,
-    open_classes,
+    open_class,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
-    refuse_out_of_reach,
-    settled_exactly,
-    settled_ruling,
+    refuse_for_dynamic_tasks,
 )
 from .turn import TURN_ERRORS, decided_by, find_workspace
 
@@ -120,22 +115,15 @@ def rule_command(
     # the doctrine and the effects are per disposition, and one answer can
     # now carry two -- a finding overridden beside its proposal's remainder
     effects: dict[str, str] = {}
-    # per class, the samples an `exclude` or a `zero` is recorded for and can
-    # never be written for: said at the ruling, and left out of its effect
-    partly: dict[str, MarkReach] = {}
     for decided in dict.fromkeys(decision.decided for decision in decisions.values()):
         keys = [
             key for key, decision in decisions.items() if decision.decided is decided
         ]
         _refuse_agent(decider, decided, keys)
         refuse_dishonest(keys, decided)
-        partly.update(
-            refuse_out_of_reach(anomalies, result.unwritable, named, keys, decided)
-        )
+        refuse_for_dynamic_tasks(anomalies, named, keys, decided)
         effects.update(
-            _effects(
-                anomalies, keys, decided, effect, result.dispositions.affected, partly
-            )
+            _effects(anomalies, keys, decided, effect, result.dispositions.affected)
         )
 
     persist_windows(workspace.journal, result.anomaly_pending, targets)
@@ -163,7 +151,6 @@ def rule_command(
                             "by": decider,
                             "effect": effects.get(key, ""),
                             "proposal": decision.proposal,
-                            **_not_covered(partly, key, named),
                         }
                         for key, decision in decisions.items()
                     ]
@@ -191,8 +178,6 @@ def rule_command(
             click.echo(f"  answers {decision.proposal} {how}")
         if effects.get(key):
             click.echo(f"  effect: {effects[key]}")
-        if key in partly:
-            click.echo(f"  not covered: {not_covered(partly[key], named)}")
         for window in _open_windows(anomalies, key):
             standing = window.ruling
             if window.state.value == "ruled" and standing is not None:
@@ -224,7 +209,16 @@ def _targets(
     for token in tokens:
         task = match_task(named, token)
         if task is None:
-            keys = [_matched(anomalies, token)]
+            keys = [
+                open_class(
+                    anomalies,
+                    token,
+                    lambda ruling: (
+                        f": {ruling.reason}. Recurrence opens a new window; "
+                        f"nothing is open now"
+                    ),
+                )
+            ]
         else:
             keys = _proposed_for(anomalies, task)
             if not keys:
@@ -338,36 +332,14 @@ def _from_proposal(
     )
 
 
-def _matched(anomalies: Anomalies, token: str) -> str:
-    settled = settled_exactly(anomalies, token)
-    if settled is None:
-        matched = match_class(open_classes(anomalies), token)
-        if matched is not None:
-            return matched
-        settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}: {settled.reason}. Recurrence "
-            f"opens a new window; nothing is open now" + open_beyond(anomalies, token)
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
-
-
 def _effects(
     anomalies: Anomalies,
     targets: list[str],
     decided: Disposition,
     effect: str | None,
     affected: Mapping[str, frozenset[str]],
-    partly: Mapping[str, MarkReach],
 ) -> dict[str, str]:
-    """The report-facing sentence per class, under the per-disposition rules.
-
-    A composed sentence counts the samples the ruling can be carried out for: those `partly` names as in a log nothing can be written into are handed back for an answer of their own, and are counted by that answer.
-    """
+    """The report-facing sentence per class, under the per-disposition rules."""
     if decided in (Disposition.RERUN, Disposition.DISMISS):
         if effect is not None:
             raise click.ClickException(
@@ -386,35 +358,7 @@ def _effects(
         return {key: effect for key in targets}
     # the shared composition, so an operator's ruling and a policy's cannot word
     # the same mark differently
-    return {
-        key: composed_effect(
-            anomalies,
-            key,
-            decided,
-            affected,
-            stranded=partly[key].stranded if key in partly else (),
-        )
-        for key in targets
-    }
-
-
-def _not_covered(
-    partly: Mapping[str, MarkReach], key: str, named: Mapping[str, str]
-) -> dict[str, Any]:
-    """The `not_covered` field of a ruled class in `--json`: the samples its `exclude` or `zero` will not be carried out for, and the tasks whose log holds them.
-
-    Present only for a ruling that leaves samples out, so the record of a ruling that covers all it was made for reads as it always has.
-    """
-    if key not in partly:
-        return {}
-    reach = partly[key]
-    return {
-        "not_covered": {
-            "count": len(reach.stranded),
-            "tasks": display_tasks(reach.tasks, named),
-            "note": not_covered(reach, named),
-        }
-    }
+    return {key: composed_effect(anomalies, key, decided, affected) for key in targets}
 
 
 def _open_windows(anomalies: Anomalies, key: str) -> list[Anomaly]:

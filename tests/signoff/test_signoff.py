@@ -3,6 +3,7 @@
 The claims worth defending: the gate names *every* reason at once and each one names the act that answers it; a hole that was ruled on is signed over and one nobody named refuses; curation moves rather than deletes, and moves the superseded attempt rather than the one the run reports; a signature is keyed to the results it covered, so a relaunch un-signs and an unlaunched edit does not; a filesystem that will not cooperate cannot unmake a decision an operator made; and the timer comes down, because a signed run that goes on tending is spending money against an explicit instruction.
 """
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
@@ -15,10 +16,10 @@ from inspect_steward._cli.main import steward
 from inspect_steward._evalset.archive import archive_dir
 from inspect_steward._evalset.instances import ClassedCache
 from inspect_steward._evalset.manifest import write_manifest
-from inspect_steward._evalset.observe import observe_logs, observe_tasks
 from inspect_steward._scan import initialize_scan, scan_dir_location
-from inspect_steward._schedule.reconcile import InFlight, RunningWorker
+from inspect_steward._schedule import InFlight, RunningWorker
 from inspect_steward._signoff import (
+    DYNAMIC_WRITING,
     EMPTY,
     FAILED,
     OPEN_WINDOW,
@@ -35,17 +36,14 @@ from inspect_steward._signoff import (
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
 from inspect_steward._tend.coverage import TaskCoverage
-from inspect_steward._tend.detect import detect
-from inspect_steward._tend.items import UNREADABLE, Owner
+from inspect_steward._tend.items import SIGNOFF_READY, UNREADABLE, Owner
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
-from inspect_steward._worker.live import LiveFleet, LiveSamples, LiveTask
+from inspect_steward._worker import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
     ACTION,
     AGENT_ARMED,
     ARMED,
-    INSTANCE,
-    OPENED,
     PAUSED,
     RULING,
     Workspace,
@@ -56,9 +54,10 @@ from inspect_steward._workspace import (
     read_signoff,
 )
 
-from .._logs import SynthSample, SynthTask, synth_manifest, write_log
+from .._logs import SynthSample, SynthTask, write_log
 from ..anomaly.test_items import CLASS, erroring
 from ..marks._runner import apply_marks
+from ..schedule.test_live_rows import reporting
 from ..schedule.test_tend import prepared, turn
 
 TASK = SynthTask("probe", samples=4)
@@ -237,12 +236,12 @@ def test_an_exclusion_not_yet_in_the_log_refuses_until_the_runner_lands_it(
     assert signed.signature is not None
 
 
-def test_an_exclusion_of_samples_in_a_log_its_worker_left_unfinished_is_not_signed_as_made(
+def test_failures_a_dead_worker_left_in_a_dynamic_log_are_raised_and_signed_once_scored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A mark that can never be written is handed back for a decision, and the signature names the decision that was carried out.
+    """The errored samples in the log of a dynamic task whose worker died are raised by the next tend and refuse the signoff until they are ruled. Ruled `score`, the run signs with the log kept where it is.
 
-    The `exclude` was recorded while the worker was alive and reporting the errors. The worker was then killed, which leaves the dynamic task's log `started` for good: a resumed creator feeds a fresh dynamic task under a new identifier, so nothing finishes this log and no mark run can write into it.
+    The worker was killed, which leaves the dynamic task's log `started` for good: a resumed creator adds a fresh dynamic task under a new identifier, so nothing finishes this log.
     """
     creator = SynthTask("search", samples=2)
     fed = SynthTask("rollouts", samples=8, fed=True)
@@ -253,10 +252,11 @@ def test_an_exclusion_of_samples_in_a_log_its_worker_left_unfinished_is_not_sign
         '    raise ValueError("boom")\n'
         "ValueError: boom\n"
     )
+    key = "error:ValueError@evals/rollouts.py:solve:dynamic"
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [creator])
     write_log(workspace.logs, creator, status="started", run_id="run-1", created=early)
-    write_log(
+    dead = write_log(
         workspace.logs,
         fed,
         status="started",
@@ -268,82 +268,25 @@ def test_an_exclusion_of_samples_in_a_log_its_worker_left_unfinished_is_not_sign
         ]
         + [SynthSample(n, score=1.0) for n in range(6, 9)],
     )
-    # what the tends recorded while the worker was alive and its live row
-    # reported the five errors, and the operator's answer to them
-    observed_logs = observe_logs(workspace.logs)
-    alive = detect(
-        observe_tasks(synth_manifest([creator]), observed_logs),
-        observed_logs,
-        InFlight(
-            running=[
-                RunningWorker(
-                    worker="w1", identifiers=(creator.identifier,), pid=4242, host="h"
-                )
-            ]
-        ),
-        LiveFleet(
-            tasks={
-                creator.identifier: LiveTask(pid=4242, identifier=creator.identifier),
-                fed.identifier: LiveTask(
-                    pid=4242, identifier=fed.identifier, samples=LiveSamples(errored=5)
-                ),
-            }
-        ),
-        workers_dir=workspace.workers,
-        cache=ClassedCache(),
-    )
-    (batch,) = [batch for batch in alive.batches if batch.kind == "error"]
-    key = batch.class_key
-    recorded: list[tuple[str, dict[str, Any]]] = [
-        (OPENED, {"kind": "error", "substrate": False, "dynamic": True}),
-        (
-            INSTANCE,
-            {
-                "count": 5,
-                "refs": [instance.ref for instance in batch.instances],
-                "tasks": [fed.identifier],
-                "exemplar": "ValueError('boom')",
-            },
-        ),
-        (
-            RULING,
-            {
-                "disposition": "exclude",
-                "reason": "rollouts that hit the bug",
-                "by": "kaia",
-                "effect": "5 samples excluded from scoring",
-            },
-        ),
-    ]
-    for event, fields in recorded:
-        payload: dict[str, Any] = {"class": key, **fields}
-        append_event(workspace.journal, event, **payload)
-    # the worker was killed; the creator was resumed in a second `eval()` call
-    # and finished
+    # the creator was resumed in a second `eval()` call and finished
     write_log(workspace.logs, creator, run_id="run-2", created=later)
-    turn(workspace)
     turn(workspace)
 
     refused = sign(workspace)
 
-    assert OPEN_WINDOW in kinds(refused)
-    assert refused.signature is None
-    assert [caveat.decision for caveat in refused.turn.caveats] == []
-    assert not list(workspace.marks_runs.glob("*"))
-    assert "handed back for a fresh decision" in workspace.log.read_text()
+    assert kinds(refused) == [OPEN_WINDOW, UNDECIDED]
+    assert [
+        (window.class_key, window.evidence.count)
+        for window in refused.turn.anomalies.open
+    ] == [(key, 5)]
 
     monkeypatch.chdir(workspace.root)
-    excluded = run(
-        "rule", key, "--disposition", "exclude", "--by", "kaia", "--reason", "why"
-    )
     scored = run(
         "rule", key, "--disposition", "score", "--by", "kaia", "--reason", "why"
     )
     turn(workspace)
     signed = sign(workspace)
 
-    assert excluded.exit_code != 0
-    assert "a log that never finished" in " ".join(excluded.output.split())
     assert scored.exit_code == 0, scored.output
     assert signed.blockers == []
     assert signed.signature is not None
@@ -352,7 +295,95 @@ def test_an_exclusion_of_samples_in_a_log_its_worker_left_unfinished_is_not_sign
         (caveat.subject, caveat.decision, caveat.effect)
         for caveat in signed.turn.caveats
     ] == [(key, "score", "5 samples scored as recorded")]
-    assert "excluded" not in workspace.anomalies.read_text()
+    assert dead.exists()
+
+
+@pytest.mark.parametrize(
+    ("worker", "refused"),
+    [
+        # the worker reports a row for the dynamic task
+        pytest.param("reporting", True, id="its worker reports it"),
+        # a live read can fail for a whole worker for one tend: Inspect lists a
+        # queued task whose sample listing is a 404, and the worker reads as
+        # gone. The worker record still shows the creator's worker running
+        pytest.param("unread", True, id="its worker could not be read"),
+        # no worker: nothing will write the log again
+        pytest.param("gone", False, id="its worker is gone"),
+    ],
+)
+def test_a_dynamic_log_a_running_worker_can_still_be_writing_refuses(
+    worker: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task of the definition finishes before the tasks it added, so every task of the definition can be complete while a worker is still writing a dynamic task's log. Whatever fails in that log is not raised yet, so the run is not signed and is not offered for signing. A log its worker left unfinished for good does not hold the signature back."""
+    creator = SynthTask("search", samples=2)
+    fed = SynthTask("rollouts", samples=8, fed=True)
+    early = "2026-08-23T19:00:00+00:00"
+    create_workspace(tmp_path, git=False)
+    workspace, _ = prepared(tmp_path, [creator])
+    write_log(workspace.logs, creator, run_id="run-1", created=early)
+    unfinished = write_log(
+        workspace.logs,
+        fed,
+        status="started",
+        run_id="run-1",
+        created=early,
+        samples=[SynthSample(n, score=1.0) for n in range(1, 4)],
+    )
+    if worker != "gone":
+        inflight = InFlight(
+            running=[
+                RunningWorker(
+                    worker="w1",
+                    identifiers=(creator.identifier,),
+                    pid=os.getpid(),
+                    host="here",
+                    started="2026-08-23T18:59:58.250Z",
+                )
+            ]
+        )
+
+        def resolved(*args: object, **kwargs: object) -> InFlight:
+            return inflight
+
+        monkeypatch.setattr("inspect_steward._tend.turn.resolve_inflight", resolved)
+        reporting(
+            monkeypatch,
+            LiveFleet(
+                tasks={
+                    creator.identifier: LiveTask(
+                        pid=os.getpid(), identifier=creator.identifier, finished=True
+                    ),
+                    fed.identifier: LiveTask(
+                        pid=os.getpid(),
+                        identifier=fed.identifier,
+                        samples=LiveSamples(total=8, in_flight=5),
+                    ),
+                }
+                if worker == "reporting"
+                else {
+                    creator.identifier: LiveTask(
+                        pid=os.getpid(),
+                        identifier=creator.identifier,
+                        unavailable="gone",
+                    )
+                }
+            ),
+        )
+
+    offered = SIGNOFF_READY in {item.kind for item in status(workspace).items}
+    result = sign(workspace)
+
+    assert offered != refused
+    assert kinds(result) == ([DYNAMIC_WRITING] if refused else [])
+    assert (result.signature is None) == refused
+    assert unfinished.exists()
+    if refused:
+        (blocker,) = result.blockers
+        assert str(blocker) == (
+            "the log of 1 dynamic task has not finished and a running worker can "
+            "still be writing it, so the results are not yet settled — wait for "
+            "it to finish, or for its worker to exit"
+        )
 
 
 def test_a_log_that_will_not_read_is_refused_until_somebody_names_it(

@@ -15,9 +15,8 @@ The cache (`.steward/classed.json`) follows `cache.py`'s discipline exactly: ver
 import json
 import os
 import tempfile
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -132,38 +131,8 @@ def in_results(
 
 
 def sample_ref(eval_id: str, sample_id: str, epoch: int, uuid: str) -> str:
-    """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`.
-
-    The one place the format is written for a log read, and `ref_eval`, `ref_uuid` and `ref_sample` below are the one place it is read back. A sample id is free dataset text and may hold a `:`, so the ref is read from its two ends inwards: an eval id, an epoch and a sample uuid are values Inspect generates, and none holds one.
-    """
+    """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`. A log read and a scan row compose it for the same sample here, so a ruling on one covers the other."""
     return f"{eval_id}:{sample_id}:{epoch}:{uuid}"
-
-
-def ref_eval(ref: str) -> str:
-    """The eval id of the log a sample-level instance was read from (`sample_ref`).
-
-    What places a sample the census does not hold this turn: the journal keeps a window's refs, and a log's header carries its eval id, so a ruled sample can be matched to its log without the log's samples being read.
-    """
-    return ref.partition(":")[0]
-
-
-def ref_uuid(ref: str) -> str:
-    """The sample uuid in a sample-level instance's ref (`sample_ref`), or empty for a sample that has none.
-
-    What the journal's record of a written mark names its samples by (`_anomaly.applied.Applied.edited_uuids`), so a ruled sample can be checked against that record without the census.
-    """
-    return ref.rpartition(":")[2]
-
-
-def ref_sample(ref: str) -> tuple[str, int] | None:
-    """The sample id and epoch in a sample-level instance's ref (`sample_ref`), or `None` for a ref of another shape.
-
-    How a ruled sample is named and addressed when the census does not hold it this turn: the journal keeps a ruling's refs, a report names a sample by `id:epoch`, and a mark is written into the sample with that id and epoch (`_marks.edit.locate`). The eval id is the first field and the epoch and the uuid are the last two, so whatever lies between is the sample id, colons included.
-    """
-    parts = ref.partition(":")[2].rsplit(":", 2)
-    if len(parts) != 3 or not parts[1].isdecimal():
-        return None
-    return parts[0], int(parts[1])
 
 
 @dataclass(frozen=True)
@@ -304,31 +273,6 @@ def _uuids(summaries: list[Any]) -> frozenset[str]:
     return frozenset(
         summary.uuid for summary in summaries if isinstance(summary.uuid, str)
     )
-
-
-def uuid_reader(
-    kept: Mapping[str, frozenset[str]],
-    read: Callable[[str], frozenset[str] | None],
-) -> Callable[[str], frozenset[str] | None]:
-    """A reader of the sample uuids a log holds, by its location, that reads a log only where no classification has.
-
-    **The uuids of a settled log are already in hand.** Classification reads every settled log's summaries once and keeps the uuids with what it classified (`ClassedLog.uuids`, and the cache between turns), so asking about such a log reads nothing and cannot fail. That covers the current log of every task that has results, which is every log scan coverage counts over.
-
-    A log classification has not covered costs one summaries read, at most once however often it is asked about, so two askers in one turn never read one log twice or get two answers about it.
-
-    Args:
-        kept: Per log location, the sample uuids a classification kept.
-        read: Reads the sample uuids of one log, or `None` where its summaries will not read.
-
-    Returns:
-        A function from a log's location to the sample uuids it holds, or to `None` where they are not kept and will not read.
-    """
-
-    @cache
-    def uuids(location: str) -> frozenset[str] | None:
-        return kept[location] if location in kept else read(location)
-
-    return uuids
 
 
 def _settled(attempt: LogAttempt) -> tuple[ClassedLog, bool] | UnreadableLog:
@@ -649,11 +593,7 @@ __all__ = [
     "classed_instances",
     "in_results",
     "read_classed_cache",
-    "ref_eval",
-    "ref_sample",
-    "ref_uuid",
     "sample_ref",
     "sample_uuids",
-    "uuid_reader",
     "write_classed_cache",
 ]

@@ -36,12 +36,10 @@ from .items import (
 )
 from .progress import (
     LIVE_ONLY,
-    TaskProgress,
     display_keys,
     fleet_totals,
     short_keys,
 )
-from .rulings import Dispositions
 from .table import (
     budget_cell,
     dynamic_mark,
@@ -536,32 +534,19 @@ def marks_note(result: "TendResult") -> str | None:
 
     The qualification beside the number, never a recomputed number: headline scores still come off the log verbatim, and this line says what population they describe.
 
-    **One sentence for the run's own tasks, and a second for its dynamic tasks where a mark is in force there.** The samples and the marks in each sentence are counted over the same rows (`Progress.counted`, `Progress.dynamic`), so a dynamic task's samples are never in the run's denominator and a mark on one is never subtracted from it. The second sentence is over the dynamic tasks whose logs are known to belong to the run, which are the ones a ruling can have marked: a log kept only because another is unreadable has no classed samples, so it adds nothing to either number.
+    **Over the run's own tasks** (`Progress.total`): a dynamic task's samples are not in the denominator, and no sample of one is excluded or zeroed, because both rulings are refused for a class of dynamic tasks' samples.
     """
-    progress = result.progress
-    sentences = [
-        _scored_over("Scores are", progress.counted, result.dispositions),
-        _scored_over(
-            "Scores of dynamic tasks are", progress.dynamic, result.dispositions
-        ),
-    ]
-    return " ".join(sentence for sentence in sentences if sentence) or None
-
-
-def _scored_over(
-    subject: str, rows: list[TaskProgress], dispositions: Dispositions
-) -> str | None:
-    """`{subject} over n of m samples (k excluded, j zeroed).` for these rows, or `None` where none of their samples is marked."""
-    tasks = [row.identifier for row in rows]
-    excluded = dispositions.marked("excluded", tasks)
-    zeroed = dispositions.marked("zeroed", tasks)
+    excluded = result.dispositions.excluded
+    zeroed = result.dispositions.zeroed
     if not excluded and not zeroed:
         return None
-    total = sum(row.total for row in rows)
+    total = result.progress.total
     parts = [
         f"{n} {name}" for n, name in ((excluded, "excluded"), (zeroed, "zeroed")) if n
     ]
-    return f"{subject} over {total - excluded} of {total} samples ({', '.join(parts)})."
+    return (
+        f"Scores are over {total - excluded} of {total} samples ({', '.join(parts)})."
+    )
 
 
 def coverage_note(result: "TendResult") -> str | None:
@@ -665,8 +650,7 @@ def _anomalies(result: "TendResult") -> list[str]:
         command = answer_command(
             anomalies, [window.class_key for window in windows], named
         )
-        summary = proposal_summary(proposal, windows, named, result.unwritable)
-        lines.append(f"- {summary} — `{command}`")
+        lines.append(f"- {proposal_summary(proposal, windows, named)} — `{command}`")
     # one line each here against the five fields there — two lengths of one
     # list, so the glance and the quotation cannot disagree about which windows
     # left a mark or what their effect sentence says

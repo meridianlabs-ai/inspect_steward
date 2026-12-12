@@ -357,22 +357,27 @@ class TestRule:
         ("verb", "disposition", "dynamic", "refused"),
         [
             # Steward runs a re-run and a zero's scorer through a manifest
-            # task, so both commands refuse them for a class of dynamic tasks'
-            # samples. The class is an ordinary error class, so the other
-            # dispositions are recorded
+            # task, and writes an exclusion into a log it can run to its
+            # finish, so both commands refuse them for a class of dynamic
+            # tasks' samples. The class is an ordinary error class, so the
+            # other dispositions are recorded
             ("rule", "rerun", True, True),
             ("propose", "rerun", True, True),
             ("rule", "zero", True, True),
-            ("rule", "exclude", True, False),
+            ("propose", "zero", True, True),
+            ("rule", "exclude", True, True),
+            ("propose", "exclude", True, True),
             ("rule", "score", True, False),
-            ("propose", "exclude", True, False),
+            ("propose", "score", True, False),
+            ("rule", "dismiss", True, False),
             # what is refused is the class the window was opened as, not the
             # ending of its key: a manifest task's error raised in a function
-            # named `dynamic` has such a key, and is re-run
+            # named `dynamic` has such a key, and is re-run or excluded
             ("rule", "rerun", False, False),
+            ("rule", "exclude", False, False),
         ],
     )
-    def test_rerun_and_zero_are_refused_for_a_dynamic_task(
+    def test_rerun_exclude_and_zero_are_refused_for_a_dynamic_task(
         self,
         verb: str,
         disposition: str,
@@ -411,10 +416,10 @@ class TestRule:
             if event.type == (RULING if verb == "rule" else PROPOSAL)
         ]
         if refused:
+            said = " ".join(output.split())
             assert code != 0
-            assert "its samples are in a dynamic task (rollouts)" in " ".join(
-                output.split()
-            )
+            assert "its samples are in a dynamic task (rollouts)" in said
+            assert said.endswith("— score and dismiss are the answers that fit")
             assert recorded == []
         else:
             assert code == 0, output
@@ -1115,134 +1120,6 @@ class TestDynamicTaskLogs:
         assert [
             (entry["class"], entry["disposition"]) for entry in rulings(workspace)
         ] == [("limit:operator", "rerun"), ("limit:operator:dynamic", "score")]
-
-    @pytest.mark.parametrize("verb", ["rule", "propose"])
-    def test_a_mark_is_refused_for_samples_in_a_log_its_worker_left_unfinished(
-        self, verb: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Nothing can be written into the log of a dynamic task whose worker died, so an `exclude` could never be carried out. `score` writes nothing and is recorded."""
-        create_workspace(tmp_path, git=False)
-        workspace, _ = prepared(tmp_path, [self.CREATOR])
-        traceback = (
-            "Traceback (most recent call last):\n"
-            '  File "/app/evals/rollouts.py", line 10, in solve\n'
-            '    raise ValueError("boom")\n'
-            "ValueError: boom\n"
-        )
-        # the first `eval()` call was killed, and the creator was resumed in a
-        # second one and finished
-        write_log(
-            workspace.logs,
-            self.CREATOR,
-            status="started",
-            run_id="run-1",
-            created="2026-08-23T19:00:00+00:00",
-        )
-        write_log(
-            workspace.logs,
-            self.FED,
-            status="started",
-            run_id="run-1",
-            created="2026-08-23T19:00:00+00:00",
-            samples=[
-                SynthSample(1, error="ValueError('boom')", traceback=traceback),
-                SynthSample(2, score=1.0),
-            ],
-        )
-        write_log(
-            workspace.logs,
-            self.CREATOR,
-            run_id="run-2",
-            created="2026-08-23T21:00:00+00:00",
-        )
-        monkeypatch.chdir(workspace.root)
-        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
-
-        if verb == "rule":
-            code, output = self.rule(key, "exclude")
-        else:
-            code, output = run("propose", key, "--action", "exclude", "--reason", "why")
-            output = " ".join(output.split())
-
-        assert code != 0
-        assert f"exclude is refused for {key}" in output
-        assert "a log that never finished (rollouts)" in output
-        assert rulings(workspace) == []
-        assert self.rule(key, "score")[0] == 0
-        assert [entry["disposition"] for entry in rulings(workspace)] == ["score"]
-
-    @pytest.mark.parametrize("earlier", ["settled by a score", "still open"])
-    def test_a_later_failure_in_a_finished_log_can_be_excluded(
-        self, earlier: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The abandoned log stays in the directory for good, and a later failure of the same class in a finished log can be excluded whatever became of the sample in it. Settled by an earlier ruling, that sample is not covered again. Still open, it is in the window the `exclude` closes: the `exclude` is recorded for the later failure and says the earlier sample is not covered, and once that sample is all the class has open, an `exclude` is refused."""
-        create_workspace(tmp_path, git=False)
-        other = SynthTask("survey", samples=2)
-        later = SynthTask("rollouts", args={"n": 2}, samples=2, fed=True)
-        workspace, _ = prepared(tmp_path, [self.CREATOR, other])
-        traceback = (
-            "Traceback (most recent call last):\n"
-            '  File "/app/evals/rollouts.py", line 10, in solve\n'
-            '    raise ValueError("boom")\n'
-            "ValueError: boom\n"
-        )
-        failed = SynthSample(1, error="ValueError('boom')", traceback=traceback)
-        early, resumed = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
-        # the first `eval()` call was killed with a failed rollout in its
-        # unfinished log, and the creator was resumed and finished
-        write_log(
-            workspace.logs,
-            self.CREATOR,
-            status="started",
-            run_id="run-1",
-            created=early,
-        )
-        write_log(
-            workspace.logs,
-            self.FED,
-            status="started",
-            run_id="run-1",
-            created=early,
-            samples=[failed, SynthSample(2, score=1.0)],
-        )
-        write_log(workspace.logs, self.CREATOR, run_id="run-2", created=resumed)
-        monkeypatch.chdir(workspace.root)
-        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
-        if earlier == "settled by a score":
-            assert self.rule(key, "score")[0] == 0
-        else:
-            turn(workspace)
-        # the same failure, in a rollout of another task that finished
-        write_log(workspace.logs, other, run_id="run-9", created=resumed)
-        write_log(
-            workspace.logs,
-            later,
-            run_id="run-9",
-            created=resumed,
-            samples=[failed, SynthSample(2, score=1.0)],
-        )
-
-        code, output = self.rule(key, "exclude")
-        again, why = self.rule(key, "exclude")
-
-        assert code == 0, output
-        # two dynamic tasks have the name `rollouts` here, so each is named with its task id
-        left_out = (
-            "not covered: 1 sample is in a log that never finished "
-            f"(rollouts (task {self.FED.task_id[:12]}))"
-        )
-        assert (left_out in output) == (earlier == "still open")
-        assert [
-            (entry["disposition"], entry["effect"]) for entry in rulings(workspace)
-        ] == [
-            *([("score", "1 sample scored as recorded")] * (earlier != "still open")),
-            ("exclude", "1 sample excluded from scoring"),
-        ]
-        if earlier == "still open":
-            assert again != 0
-            assert "every sample it would cover is in a log that never finished" in why
-        else:
-            assert "already settled" in why
 
     @pytest.mark.parametrize("verb", ["rule", "propose", "investigate"])
     def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(

@@ -1,6 +1,6 @@
 """What a report shows for a dynamic task's log in each state it can be in.
 
-Four places speak about a dynamic task's samples: its row in the table, the dynamic clause of the totals line, the scoring note's sentence about dynamic tasks, and the failure table. They have to be about the same samples. The cases here are the states where they could differ: a log its worker abandoned, a log that is not known to belong to the run, and a log held in the directory after its creator left the definition.
+Three places speak about a dynamic task's samples: its row in the table, the dynamic clause of the totals line, and the failure table. They have to be about the same samples, and the scoring note has to be about none of them: it is over the run's own tasks. The cases here are the states where they could differ: a log its worker abandoned, a log that is not known to belong to the run, and a log held in the directory after its creator left the definition.
 
 Real tends over synthetic logs, because the failure table comes from detection and the note from the marks a ruling wrote.
 """
@@ -57,21 +57,18 @@ def finished_rollouts(workspace: Workspace, *, run_id: str, created: str) -> Syn
     return task
 
 
-def excluding_timeouts(workspace: Workspace) -> TendResult:
-    """Rule the provider timeouts in dynamic tasks excluded, have the mark written, and tend again."""
+def ruling_timeouts(workspace: Workspace) -> TendResult:
+    """Rule the provider timeouts, have the mark written, and tend again: excluded in the run's own tasks, and scored as recorded in dynamic tasks, where an `exclude` is refused."""
     opened = turn(workspace)
-    (timeouts,) = [
-        anomaly.class_key
-        for anomaly in opened.anomalies.open
-        if "APITimeoutError" in anomaly.class_key
-    ]
-    ruling: dict[str, Any] = {
-        "class": timeouts,
-        "disposition": "exclude",
-        "reason": "the provider was down",
-        "by": "kaia",
-    }
-    append_event(workspace.journal, RULING, **ruling)
+    for anomaly in opened.anomalies.open:
+        if "APITimeoutError" in anomaly.class_key:
+            ruling: dict[str, Any] = {
+                "class": anomaly.class_key,
+                "disposition": "score" if anomaly.dynamic else "exclude",
+                "reason": "the provider was down",
+                "by": "kaia",
+            }
+            append_event(workspace.journal, RULING, **ruling)
     turn(workspace)
     apply_marks(workspace)
     return turn(workspace)
@@ -89,7 +86,7 @@ def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
 ) -> None:
     """A worker died with a dynamic task's log holding eight samples, five of them errored.
 
-    The log never finishes, so its header has no counts, and nothing is running it. Its counts are the samples that were read to class its errors, so the row, the dynamic clause, the scoring note's denominator and the failure table all describe those eight.
+    The log never finishes, so its header has no counts, and nothing is running it. Its counts are the samples that were read to class its errors, so the row, the dynamic clause and the failure table all describe those eight. The scoring note counts the samples of the run's own task and none of a dynamic task.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
@@ -109,23 +106,30 @@ def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
             *(SynthSample(n, score=1.0) for n in "fgh"),
         ],
     )
-    # the resumed creator finished in a later call, with a dynamic task of its own
-    write_log(workspace.logs, CREATOR, run_id="run-2", created=LATER)
+    # the resumed creator ended in a later call with one sample errored, and
+    # with a dynamic task of its own
+    write_log(
+        workspace.logs,
+        CREATOR,
+        run_id="run-2",
+        created=LATER,
+        completed=1,
+        samples=[errored("c0"), SynthSample("c1", score=1.0)],
+    )
     finished = finished_rollouts(workspace, run_id="run-2", created=LATER)
 
-    result = excluding_timeouts(workspace)
+    result = ruling_timeouts(workspace)
 
     held = row(result, abandoned)
     assert (held.completed, held.total, held.errored) == (3, 8, 5)
     # the failure table's count for the task is the row's
     assert result.dispositions.outcomes[abandoned.identifier] == {"errored": 5}
-    assert result.dispositions.outcomes[finished.identifier] == {"excluded": 1}
+    assert result.dispositions.outcomes[finished.identifier] == {"errored": 1}
+    assert result.dispositions.outcomes[CREATOR.identifier] == {"excluded": 1}
     assert fleet_totals(result.progress) == (
-        "2/2 samples · 100% · plus 5/11 in 2 dynamic tasks, 6 errored"
+        "1/2 samples · 50% · 1 errored · plus 5/11 in 2 dynamic tasks, 6 errored"
     )
-    assert marks_note(result) == (
-        "Scores of dynamic tasks are over 10 of 11 samples (1 excluded)."
-    )
+    assert marks_note(result) == "Scores are over 1 of 2 samples (1 excluded)."
     assert any(
         "rollouts" in line and "3/8" in line for line in progress_table(result.progress)
     )
@@ -136,7 +140,7 @@ def test_a_log_not_known_to_be_the_run_s_is_shown_and_summed_nowhere(
 ) -> None:
     """While a log in the directory is unreadable, a dynamic task's log with no creator in sight is kept in case the unreadable log is its creator's.
 
-    Its errored samples are not classed, so it is in no figure a class feeds: not the dynamic clause, not the scoring note, not the failure table. It still has a row, and the totals line says there is one such row and what ends it.
+    Its errored samples are not classed, so it is in no figure a class feeds: not the dynamic clause, not the failure table. It still has a row, and the totals line says there is one such row and what ends it.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
@@ -153,14 +157,11 @@ def test_a_log_not_known_to_be_the_run_s_is_shown_and_summed_nowhere(
     )
     write_unreadable(workspace.logs, name="stray", created="2026-08-01T00:00:00+00:00")
 
-    result = excluding_timeouts(workspace)
+    result = turn(workspace)
 
     assert fleet_totals(result.progress) == (
         "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored · "
         "1 dynamic task not counted until every log reads"
-    )
-    assert marks_note(result) == (
-        "Scores of dynamic tasks are over 2 of 3 samples (1 excluded)."
     )
     assert stray.identifier not in result.dispositions.outcomes
     assert row(result, matched).run_match is RunMatch.MATCHED

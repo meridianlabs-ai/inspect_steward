@@ -21,23 +21,16 @@ They cannot drift, because they are the same code path with one flag. That is wo
 import hashlib
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .._anomaly.applied import Applied, read_applied
-from .._anomaly.fold import (
-    Pending,
-    UnwritableLog,
-    absorb,
-    as_events,
-    read_anomalies,
-)
-from .._anomaly.model import Anomalies, Outcome
-from .._evalset.archive import archive_dir, archive_log
+from .._anomaly.applied import read_applied
+from .._anomaly.fold import Pending, absorb, as_events, read_anomalies
+from .._anomaly.model import Anomalies
+from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
     ClassedCache,
@@ -159,7 +152,6 @@ from .items import (
     Item,
     Supervision,
     Verdict,
-    settled_by_decision,
     signed_off,
     tend_items,
     unfinished,
@@ -300,6 +292,9 @@ class TendResult:
     archived_from: list[str] = field(default_factory=list[str])
     """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
 
+    dynamic_writing: list[str] = field(default_factory=list[str])
+    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing (`Detection.writing`). An unfinished log that its worker left for good is not among them."""
+
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
 
@@ -438,14 +433,6 @@ class TendResult:
 
     dispositions: Dispositions = field(default_factory=Dispositions)
     """Per task, what each errored sample's class has been ruled — the errored cell's split and the "Scores are over n of m" note (`_tend.rulings.dispositions`)."""
-
-    unwritable: dict[str, UnwritableLog] = field(
-        default_factory=dict[str, UnwritableLog]
-    )
-    """By eval id, every unfinished log that will never finish (`detect.Detection.unwritable`).
-
-    Such a log is one a dynamic task's worker left unfinished, or the unfinished log of a manifest task an operator settled as it stands. Nothing can be written into it. A sample is in one when its ref names the log's eval id, which is how `steward rule` and `steward propose` find the samples an `exclude` or a `zero` could not be carried out for (`_anomaly.fold.mark_reach`), and how a tend finds the ruled samples to hand back.
-    """
 
     stuck_cancel: bool | tuple[str, ...] | None = None
     """Which stuck pending tool calls the agent may cancel, normalized — `True` for any, a tuple of function names, `None` for none (a withdrawn grant, or a degraded turn whose file could not be read). What routes a `stuck` item's owner at rung 1."""
@@ -1241,9 +1228,6 @@ def _turn(
         cache=classed,
         findings=found.instances,
         memory_before=history.memory[-1] if history.memory else None,
-        settled=settled_by_decision(decision.summary, history.acknowledged),
-        archived=_archived_evals(log_dir),
-        uuids=sample_uuids,
     )
     if detection.unreadable or found.unreadable:
         # summaries damage joins the header damage on the item surface; the
@@ -1271,13 +1255,7 @@ def _turn(
         unread=found.unread,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
-    pending = absorb(
-        anomalies,
-        detection.batches,
-        task_health(observed),
-        applied,
-        unwritable=detection.unwritable,
-    )
+    pending = absorb(anomalies, detection.batches, task_health(observed), applied)
     if pending:
         anomalies = read_anomalies([*history.events, *as_events(pending, utc_now())])
     # standing pre-authorizations are part of the turn's decision, so they are
@@ -1289,9 +1267,7 @@ def _turn(
     # the narrowed per-class counts, so a policy's composed effect sentence
     # says what an operator's would (`rulings.affected_refs`)
     affected = affected_refs(detection.batches, _current_locations(observed), reused)
-    policy, declined = policy_rulings(
-        anomalies, settings.preauthorized, affected, unwritable=detection.unwritable
-    )
+    policy, declined = policy_rulings(anomalies, settings.preauthorized, affected)
     if policy:
         anomalies = read_anomalies(
             [
@@ -1345,35 +1321,16 @@ def _turn(
         # baseline from before it
         plan = replace(plan, moves=[], proposals=[], lines=[])
 
-    def reported(
-        anomalies: Anomalies, applied: Applied
-    ) -> tuple[Dispositions, list[Caveat]]:
-        """The dispositions and the caveats over one state of the journal.
-
-        Folded together, for the table, the gate and the report: the marks not yet written are read off the applied fold, and the caveat that says *not yet written* must count the same samples the gate refuses over. Every re-read of the journal later in the turn folds both again, so the two never describe different states.
-        """
-        folded = dispositions(
-            detection.batches,
-            anomalies,
-            _current_locations(observed),
-            reused,
-            applied=applied,
-            sight=detection.sight,
-        )
-        listed = caveats(
-            anomalies,
-            history.acknowledged,
-            detection.batches,
-            display_keys(progress),
-            _current_locations(observed),
-            _cleared(observed),
-            reused,
-            marks=folded.marks,
-            sight=detection.sight,
-        )
-        return folded, listed
-
-    folded, listed = reported(anomalies, applied)
+    # the dispositions fold once, for the table, the gate and the caveats: the
+    # marks not yet written are read off the applied fold, and the caveat that
+    # says *pending* must count the same samples the gate refuses over
+    folded = dispositions(
+        detection.batches,
+        anomalies,
+        _current_locations(observed),
+        reused,
+        applied=applied,
+    )
 
     result = TendResult(
         summary=decision.summary,
@@ -1396,6 +1353,7 @@ def _turn(
             since_armed=history.since_armed,
         ),
         executed=execute,
+        dynamic_writing=detection.writing,
         progress=progress,
         tuning=plan,
         memory=memory,
@@ -1416,14 +1374,22 @@ def _turn(
         anomalies=anomalies,
         anomaly_pending=pending,
         dispositions=folded,
-        unwritable=detection.unwritable,
         stuck_cancel=_cancel_authority(settings.stuck_cancel),
         stuck_action=settings.stuck_action,
         retried=history.retried,
         observed=observed,
         acknowledged=dict(history.acknowledged),
         current_logs=_current_locations(observed),
-        caveats=listed,
+        caveats=caveats(
+            anomalies,
+            history.acknowledged,
+            detection.batches,
+            display_keys(progress),
+            _current_locations(observed),
+            _cleared(observed),
+            reused,
+            folded.pending,
+        ),
         signature=history.signature,
         launched=history.launched,
     )
@@ -1473,15 +1439,6 @@ def _turn(
     # whatever did not land rather than double-counting what did
     for entry in pending:
         append_event(workspace.journal, entry.type, **entry.fields)
-        if entry.fields.get("outcome") == Outcome.UNWRITABLE.value:
-            steward_log(
-                workspace.log,
-                f"handed back for a fresh decision on {entry.fields['class']}: "
-                f"{entry.fields['detail']}",
-            )
-            # part of what happened to this run, which the history this turn
-            # writes reports (`history._describe`), so the journal is read again
-            acted.journalled = True
 
     # the standing pre-authorizations the shared path computed become ordinary
     # rulings now, before the applier reads the fold, so a pattern's ruling
@@ -1501,9 +1458,16 @@ def _turn(
         # `utc_now()` here would make `ruling_applied.for` name a ruling the
         # journal does not contain, and the next turn would apply it again
         anomalies = read_anomalies(read_journal(workspace.journal).events)
-        folded, listed = reported(anomalies, applied)
         result = replace(
-            result, anomalies=anomalies, dispositions=folded, caveats=listed
+            result,
+            anomalies=anomalies,
+            dispositions=dispositions(
+                detection.batches,
+                anomalies,
+                _current_locations(observed),
+                reused,
+                applied=applied,
+            ),
         )
 
     # the executor: warm requeues and landed invalidations, applied against the
@@ -1526,7 +1490,6 @@ def _turn(
         acted=acted,
         reused=reused,
         paused=history.paused is not None,
-        sight=detection.sight,
     )
     retuned = _retune(workspace, plan, acted)
 
@@ -1544,8 +1507,16 @@ def _turn(
         history = replace(history, events=_reread(workspace, history.events))
         # and the marks with it: a runner's application lands between turns,
         # but a signoff's own tend must see what this turn's re-read holds
-        folded, listed = reported(anomalies, read_applied(history.events))
-        result = replace(result, dispositions=folded, caveats=listed)
+        result = replace(
+            result,
+            dispositions=dispositions(
+                detection.batches,
+                anomalies,
+                _current_locations(observed),
+                reused,
+                applied=read_applied(history.events),
+            ),
+        )
     result = _projected(
         replace(
             result,
@@ -2708,24 +2679,6 @@ def _findings(
             ),
             folded_at,
         )
-
-
-def _archived_evals(log_dir: str) -> Callable[[], frozenset[str]]:
-    """A reader of the eval id of every log in the run's archive, for placing a ruled sample (`placement.Sight.archived`).
-
-    The archive is not read on an ordinary turn. The reader is called only for a ruled sample whose log is not in the log directory while a file there cannot be read, where the archive is what says the sample's log is not that file. It reads the headers once however often it is called. A run with no archive has nothing in it, and a file in the archive whose header will not read names no log.
-    """
-
-    @cache
-    def read() -> frozenset[str]:
-        archived = observe_logs(archive_dir(log_dir))
-        return frozenset(
-            attempt.eval_id
-            for attempts in archived.attempts.values()
-            for attempt in attempts
-        )
-
-    return read
 
 
 def _current_locations(observed: ObservedTasks) -> dict[str, str]:

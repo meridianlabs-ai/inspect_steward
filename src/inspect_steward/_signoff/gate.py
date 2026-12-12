@@ -21,6 +21,7 @@ EMPTY = "empty"
 
 UNSETTLED = "unsettled"
 ORPHANS = "orphans"
+DYNAMIC_WRITING = "dynamic_writing"
 OPEN_WINDOW = "open_window"
 UNREAD = "unread"
 UNFINALIZED = "unfinalized"
@@ -110,6 +111,30 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                 ),
             )
         )
+    if writing := len(result.dynamic_writing):
+        # a task of the definition finishes before the tasks it added do, so
+        # every task of the definition can be complete while its worker is
+        # still writing a dynamic task's log. Whatever fails in that log is
+        # raised only once it is written, which a signature taken now would
+        # not have seen. A log its worker left unfinished for good does not
+        # hold the signature back: nothing will write it again
+        one = writing == 1
+        blockers.append(
+            Blocker(
+                kind=DYNAMIC_WRITING,
+                summary=(
+                    f"the log{'' if one else 's'} of {writing} dynamic "
+                    f"task{'' if one else 's'} {'has' if one else 'have'} not "
+                    f"finished and a running worker can still be writing "
+                    f"{'it' if one else 'them'}, so the results are not yet "
+                    f"settled"
+                ),
+                remedy=(
+                    f"wait for {'it' if one else 'them'} to finish, or for "
+                    f"{'its worker' if one else 'their workers'} to exit"
+                ),
+            )
+        )
     if open_windows := list(result.anomalies.open):
         # **including `limit:`, where the readiness item deliberately excludes
         # it.** The item is an invitation to the adjudication conversation and
@@ -167,19 +192,11 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                 ),
             )
         )
-    if owed := result.dispositions.owed:
+    if unwritten := sum(result.dispositions.pending.values()):
         # **a mark is a decision whose effect has not landed.** The journal
         # says excluded; the log still scores the sample; the headline is
         # over the wrong population until the runner writes it. Signing now
-        # would sign numbers the ruling itself says are not the numbers.
-        # Counted from the journal's record of what was written, each sample
-        # once, so a ruled sample this turn could not place is owed here and
-        # not passed over
-        unwritten = len(owed)
-        hidden: dict[str, int] = {}
-        for why in owed.values():
-            if why:
-                hidden[why] = hidden.get(why, 0) + 1
+        # would sign numbers the ruling itself says are not the numbers
         blockers.append(
             Blocker(
                 kind=UNWRITTEN,
@@ -187,25 +204,11 @@ def check(result: "TendResult", signature: Signature | None) -> list[Blocker]:
                     f"{unwritten} ruled sample{'s' if unwritten != 1 else ''} "
                     f"{'are' if unwritten != 1 else 'is'} not yet written into "
                     f"the logs"
-                    + (
-                        ": " + ", ".join(f"{n} {why}" for why, n in hidden.items())
-                        if hidden
-                        else ""
-                    )
                 ),
                 remedy=(
                     "tend again — an exclusion is written within a turn, a zero "
                     "when its side run lands; one that keeps failing is an "
                     "`action_failed` item"
-                    + (
-                        ". A sample in a log that has not finished is written "
-                        "once that log finishes, and needs no write once a "
-                        "later attempt of its task replaces the log. Where a "
-                        "log that cannot be read is the reason, repair that "
-                        "log or move it out of the log directory"
-                        if hidden
-                        else ""
-                    )
                 ),
             )
         )

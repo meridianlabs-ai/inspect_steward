@@ -2,36 +2,29 @@
 
 Three verbs take class keys — `rule` decides them, `propose` groups them, `investigate` holds one — and all three match the same way `ack` matches items: an exact key wins outright, then any unambiguous prefix, and guessing between two classes somebody is about to record a decision against is the one outcome worth refusing.
 
-The failure messages are composed per verb, because the three ways a token can fail to name a class say different things depending on the act attempted — except the two shared here, which mean the same thing everywhere: *ambiguous* and *already settled*.
+The three ways a token can fail to name a class are told apart in one place (`open_class`). *Ambiguous* and *no such class* mean the same thing for every verb, and *already settled* ends with what the verb says of it, because that depends on the act attempted.
 
 The disposition matrix is shared too, because `propose` must not put in front of an operator a question `rule` would refuse to answer. And so is `persist_windows`, the step every deciding verb takes first: a `status` computes newly detected windows without writing them, so the fold a verb consulted can be ahead of the journal — and a decision recorded against a window the journal does not hold would be skipped by the next fold, reported successful, and ignored.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import click
 
-from .._anomaly.fold import MarkReach, Pending, UnwritableLog, mark_reach
+from .._anomaly.fold import Pending
 from .._anomaly.model import (
     SAMPLE_MARKS,
-    WRITTEN_MARKS,
     Anomalies,
     Anomaly,
     Disposition,
-    Outcome,
     Ruling,
     honest,
     needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
-from .._tend.items import (
-    display_tasks,
-    finding_label,
-    never_finished,
-    precedent_line,
-)
-from .._workspace import INSTANCE, OPENED, RESOLUTION, append_event
+from .._tend.items import finding_label, precedent_line
+from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
     "an errored sample has exactly four honest answers — rerun, exclude, zero, "
@@ -69,85 +62,40 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
     )
 
 
-def refuse_out_of_reach(
+def refuse_for_dynamic_tasks(
     anomalies: Anomalies,
-    unwritable: Mapping[str, UnwritableLog],
     named: Mapping[str, str],
     targets: list[str],
     decided: Disposition,
-) -> dict[str, MarkReach]:
-    """Refuse a disposition that Steward cannot carry out for the samples of a class, and say which samples an accepted one will not cover.
+) -> None:
+    """Refuse a disposition that Steward cannot carry out for a class of dynamic tasks' samples.
 
-    `refuse_dishonest` checks a disposition against the kind of the class. This checks it against where the samples are. A `rerun` or a `zero` needs a task in the definition to run, and a class of dynamic tasks' samples has none (`needs_manifest_task`). An `exclude` or a `zero` is written into the sample's log, and nothing can be written into an unfinished log that will never finish (`_tend.detect.Detection.unwritable`).
-
-    The second question is asked sample by sample (`fold.mark_reach`), over the samples the ruling would cover: those of the class's open windows. A ruling that could be written for none of them is refused. One that could be written for some is accepted: it is carried out for those, and the next tend hands the others back for a decision of their own, which is what happens to a ruling made before their log stopped being writable. So the same decisions end in the same state in either order, and a sample in a log that finished can always be excluded, whatever else its window holds. A sample of the class that an earlier ruling settled is not covered again, so where it is refuses nothing.
+    `refuse_dishonest` checks a disposition against the kind of the class; this checks it against the tasks the samples of the class are in (`needs_manifest_task`).
 
     Args:
         anomalies: The run's anomalies.
-        unwritable: By eval id, the logs no mark can ever be written into (`TendResult.unwritable`).
         named: Task identifier to the display key an operator reads.
         targets: The class keys the disposition is about to be recorded for.
         decided: The disposition.
 
-    Returns:
-        Per class the disposition will be recorded for and not carried out in full, the samples it covers and those among them it can never be written for. Empty for a disposition that writes nothing into a log.
-
     Raises:
         click.ClickException: Naming the first class the disposition cannot be carried out for, and the tasks its samples are in.
     """
-    partly: dict[str, MarkReach] = {}
-    for key in targets:
-        windows = [anomaly for anomaly in anomalies.open if anomaly.class_key == key]
-        for anomaly in windows:
-            if needs_manifest_task(anomaly, decided):
-                cannot = (
-                    "re-run samples"
-                    if decided is Disposition.RERUN
-                    else "run the scorer for a zero"
-                )
-                raise click.ClickException(
-                    f"{decided.value} is refused for {key}: its samples are in a "
-                    f"dynamic task ({_tasks(anomaly.evidence.tasks, named)}), "
-                    f"which was added while the run was running and is not in "
-                    f"the run's definition, and Steward can only {cannot} of a "
-                    f"task in the definition — score and dismiss are the answers "
-                    f"that fit, and exclude if the task has a scorer"
-                )
-        if decided not in WRITTEN_MARKS:
-            continue
-        reach = mark_reach(windows, unwritable)
-        if reach.nowhere:
+    only = {
+        Disposition.RERUN: "re-runs samples only",
+        Disposition.ZERO: "runs the scorer for a zero only",
+        Disposition.EXCLUDE: "writes an exclusion only into the log",
+    }
+    for anomaly in anomalies.open:
+        if anomaly.class_key in targets and needs_manifest_task(anomaly, decided):
+            tasks = ", ".join(named.get(task, task) for task in anomaly.evidence.tasks)
             raise click.ClickException(
-                f"{decided.value} is refused for {key}: every sample it would "
-                f"cover is in {never_finished(reach, named)}. The worker writing "
-                f"it stopped and its task is not started again: a dynamic task "
-                f"never is, and a task from the definition is left as it stands "
-                f"once its failure was accepted or its stall acknowledged. "
-                f"Steward does not write into an unfinished log, so the ruling "
-                f"could never be carried out — score and dismiss are the "
-                f"answers that fit"
+                f"{decided.value} is refused for {anomaly.class_key}: its "
+                f"samples are in a dynamic task ({tasks}), which was added "
+                f"while the run was running and is not in the run's "
+                f"definition, and Steward {only[decided]} of a task in the "
+                f"definition — score and dismiss are the answers that fit"
             )
-        if reach.stranded:
-            partly[key] = reach
-    return partly
-
-
-def not_covered(reach: MarkReach, named: Mapping[str, str]) -> str:
-    """What a ruling's echo says about the samples an accepted `exclude` or `zero` will not be carried out for."""
-    count = len(reach.stranded)
-    one = count == 1
-    return (
-        f"{count} sample{'' if one else 's'} {'is' if one else 'are'} in "
-        f"{never_finished(reach, named)}, which nothing can be written into. "
-        f"The next tend hands {'it' if one else 'them'} back as an open finding "
-        f"of {'its' if one else 'their'} own, where score and dismiss are the "
-        f"answers that fit"
-    )
-
-
-def _tasks(identifiers: Sequence[str], named: Mapping[str, str]) -> str:
-    """Tasks by display key, each said once: two dynamic tasks can have one display key."""
-    return ", ".join(display_tasks(identifiers, named))
 
 
 def persist_windows(
@@ -155,15 +103,10 @@ def persist_windows(
 ) -> None:
     """Put the windows a decision applies to on the record, before the decision.
 
-    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write — and their pending `unwritable` resolutions, which open a window too (the generation that holds samples an earlier mark could not be written for). Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, an `instance` whose refs are all absorbed changes nothing, and an `unwritable` whose refs have already left the ruled window moves nothing.
+    Appends the target classes' pending `opened`/`instance` events — the ones a `status` folded in memory and did not write. Safe beside a concurrent tend appending the same events: an `opened` with an absorbing window standing is skipped by the fold, and an `instance` whose refs are all absorbed changes nothing.
     """
     for entry in pending:
-        if entry.fields.get("class") not in targets:
-            continue
-        if entry.type in (OPENED, INSTANCE) or (
-            entry.type == RESOLUTION
-            and entry.fields.get("outcome") == Outcome.UNWRITABLE.value
-        ):
+        if entry.type in (OPENED, INSTANCE) and entry.fields.get("class") in targets:
             append_event(journal, entry.type, **entry.fields)
 
 
@@ -235,31 +178,52 @@ def settled_ruling(anomalies: Anomalies, token: str) -> Ruling | None:
     return max(matched, key=lambda anomaly: anomaly.generation).ruling
 
 
-def settled_exactly(anomalies: Anomalies, token: str) -> Ruling | None:
-    """The ruling in force on the class whose whole key is this token, where that class has no open window.
+def open_class(
+    anomalies: Anomalies, token: str, settled: Callable[[Ruling], str]
+) -> str:
+    """The one open class a token names, for a verb that acts on an open class.
 
-    Asked before a token is matched against the open classes. A token that is a class's whole key names that class, open or settled. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named.
+    A token that is a class's whole key names that class, open or settled, so that is asked first. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named. Any other token is matched against the open classes (`match_class`).
+
+    Args:
+        anomalies: The run's anomalies.
+        token: What names the class (`match_class`).
+        settled: What the verb says of a class that is already settled, given the ruling in force on it. It follows the sentence that says who ruled.
+
+    Returns:
+        The key of the open class.
+
+    Raises:
+        click.ClickException: If the token names a settled class, saying who ruled it and listing the open classes whose key begins with its key; if it names no class, listing the open ones; or if it names more than one (`match_class`).
     """
-    if any(anomaly.class_key == token for anomaly in anomalies.open):
-        return None
-    matched = [
+    keys = open_classes(anomalies)
+    exact = [
         anomaly
         for anomaly in anomalies.settled
         if anomaly.class_key == token and anomaly.ruling is not None
     ]
-    if not matched:
-        return None
-    return max(matched, key=lambda anomaly: anomaly.generation).ruling
-
-
-def open_beyond(anomalies: Anomalies, token: str) -> str:
-    """What a refusal over a settled class adds where open classes have keys that begin with its key: those classes, to be named whole. Empty where there are none."""
-    longer = [key for key in open_classes(anomalies) if key.startswith(f"{token}:")]
-    if not longer:
-        return ""
-    return (
-        "\nThese open classes are different classes whose key begins with it; "
-        "name one by its whole key:\n" + "\n".join(listed(longer))
+    if exact and token not in keys:
+        ruling = max(exact, key=lambda anomaly: anomaly.generation).ruling
+    else:
+        matched = match_class(keys, token)
+        if matched is not None:
+            return matched
+        ruling = settled_ruling(anomalies, token)
+    if ruling is None:
+        shown = "\n".join(listed(keys)) if keys else "  (none are open)"
+        raise click.ClickException(
+            f"no open class matches '{token}' — open now:\n{shown}"
+        )
+    longer = [key for key in keys if key.startswith(f"{token}:")]
+    raise click.ClickException(
+        f"'{token}' is already settled — ruled {ruling.disposition.value} "
+        f"by {ruling.by} at {ruling.ts}{settled(ruling)}"
+        + (
+            "\nThese open classes are different classes whose key begins with "
+            "it; name one by its whole key:\n" + "\n".join(listed(longer))
+            if longer
+            else ""
+        )
     )
 
 
@@ -274,13 +238,11 @@ __all__ = [
     "listed",
     "match_class",
     "match_task",
-    "not_covered",
-    "open_beyond",
+    "open_class",
     "open_classes",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
-    "refuse_out_of_reach",
-    "settled_exactly",
+    "refuse_for_dynamic_tasks",
     "settled_ruling",
 ]

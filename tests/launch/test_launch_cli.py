@@ -625,7 +625,7 @@ BOOM = (
 def test_a_launch_brings_back_one_copy_of_a_dynamic_log(workspace: Workspace) -> None:
     """An archive can hold several copies of one fed log, and the launch brings back the finished one only.
 
-    A Steward release that does not recognise dynamic tasks archives a fed log while its worker is still writing it, and again after the next flush. Brought back together, the earlier copy reads as a second log of the task that nothing is writing: its errored samples are counted a second time, and an `exclude` for them is refused because that log can never be marked.
+    A Steward release that does not recognise dynamic tasks archives a fed log while its worker is still writing it, and again after the next flush. Brought back together, the earlier copy reads as a second log of the task that nothing is writing: its errored samples are counted a second time.
     """
     failed = [
         SynthSample(name, error="ValueError('boom')", traceback=BOOM) for name in "ab"
@@ -659,7 +659,6 @@ def test_a_launch_brings_back_one_copy_of_a_dynamic_log(workspace: Workspace) ->
     assert [item.summary for item in tended.items if item.kind == "anomaly"] == [
         "2 samples in rollouts errored the same way (ValueError)"
     ]
-    assert tended.unwritable == {}
     assert tended.archived == []
 
 

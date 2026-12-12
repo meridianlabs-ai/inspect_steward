@@ -198,7 +198,7 @@ class TaskProgress:
     def run_dynamic(self) -> bool:
         """Whether this row's samples are the run's dynamic work: the row of a dynamic task whose log is known to belong to the run (`TaskObservation.run_dynamic`).
 
-        These are the rows whose errored samples are classed, so they are the rows the dynamic clause of the totals line and the scoring note's sentence about dynamic tasks are over. Never true of a row that is `counted`: only a dynamic task has a match, and its state is `DYNAMIC` whenever the match says it belongs.
+        These are the rows whose errored samples are classed, so they are the rows the dynamic clause of the totals line is over. Never true of a row that is `counted`: only a dynamic task has a match, and its state is `DYNAMIC` whenever the match says it belongs.
         """
         return belongs_to_run(self.run_match)
 
@@ -571,7 +571,7 @@ class Progress:
 
     @property
     def dynamic(self) -> list[TaskProgress]:
-        """The rows of the run's dynamic work (`TaskProgress.run_dynamic`), which `fleet_totals` and `marks_note` report apart from the run's totals.
+        """The rows of the run's dynamic work (`TaskProgress.run_dynamic`), which `fleet_totals` reports apart from the run's totals.
 
         The dynamic tasks whose errored samples are classed, so a figure over these rows and the failure table beside it are about the same samples.
         """
