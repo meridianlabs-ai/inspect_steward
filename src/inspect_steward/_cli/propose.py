@@ -22,16 +22,11 @@ from .._tend.items import (
 from .._tend.progress import display_keys
 from .._workspace import PROPOSAL, append_event
 from .anomalies import (
-    listed,
-    match_class,
-    open_beyond,
-    open_classes,
+    open_class,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
     refuse_for_dynamic_tasks,
-    settled_exactly,
-    settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
 
@@ -83,7 +78,12 @@ def propose_command(
     decided = Disposition(action)
     # deduped, because two prefixes naming one class are one covered class --
     # and because duplicates would shift the id's digest
-    targets = list(dict.fromkeys(_matched(anomalies, token) for token in classes))
+    targets = list(
+        dict.fromkeys(
+            open_class(anomalies, token, lambda _: ". There is nothing to propose")
+            for token in classes
+        )
+    )
     named = display_keys(result.progress)
     _refused(anomalies, named, targets, decided)
     _cautioned(targets, decided)
@@ -156,24 +156,6 @@ def _generation(anomalies: Anomalies, key: str) -> int:
         (anomaly.generation for anomaly in anomalies.open if anomaly.class_key == key),
         default=1,
     )
-
-
-def _matched(anomalies: Anomalies, token: str) -> str:
-    settled = settled_exactly(anomalies, token)
-    if settled is None:
-        matched = match_class(open_classes(anomalies), token)
-        if matched is not None:
-            return matched
-        settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}. There is nothing to propose"
-            + open_beyond(anomalies, token)
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
 
 
 def _refused(

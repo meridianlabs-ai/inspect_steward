@@ -32,14 +32,11 @@ from .anomalies import (
     listed,
     match_class,
     match_task,
-    open_beyond,
-    open_classes,
+    open_class,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
     refuse_for_dynamic_tasks,
-    settled_exactly,
-    settled_ruling,
 )
 from .turn import TURN_ERRORS, decided_by, find_workspace
 
@@ -212,7 +209,16 @@ def _targets(
     for token in tokens:
         task = match_task(named, token)
         if task is None:
-            keys = [_matched(anomalies, token)]
+            keys = [
+                open_class(
+                    anomalies,
+                    token,
+                    lambda ruling: (
+                        f": {ruling.reason}. Recurrence opens a new window; "
+                        f"nothing is open now"
+                    ),
+                )
+            ]
         else:
             keys = _proposed_for(anomalies, task)
             if not keys:
@@ -324,24 +330,6 @@ def _from_proposal(
     return targets, (
         Disposition(disposition) if disposition is not None else proposal.action
     )
-
-
-def _matched(anomalies: Anomalies, token: str) -> str:
-    settled = settled_exactly(anomalies, token)
-    if settled is None:
-        matched = match_class(open_classes(anomalies), token)
-        if matched is not None:
-            return matched
-        settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}: {settled.reason}. Recurrence "
-            f"opens a new window; nothing is open now" + open_beyond(anomalies, token)
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
 
 
 def _effects(

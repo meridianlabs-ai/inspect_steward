@@ -2,12 +2,12 @@
 
 Three verbs take class keys — `rule` decides them, `propose` groups them, `investigate` holds one — and all three match the same way `ack` matches items: an exact key wins outright, then any unambiguous prefix, and guessing between two classes somebody is about to record a decision against is the one outcome worth refusing.
 
-The failure messages are composed per verb, because the three ways a token can fail to name a class say different things depending on the act attempted — except the two shared here, which mean the same thing everywhere: *ambiguous* and *already settled*.
+The three ways a token can fail to name a class are told apart in one place (`open_class`). *Ambiguous* and *no such class* mean the same thing for every verb, and *already settled* ends with what the verb says of it, because that depends on the act attempted.
 
 The disposition matrix is shared too, because `propose` must not put in front of an operator a question `rule` would refuse to answer. And so is `persist_windows`, the step every deciding verb takes first: a `status` computes newly detected windows without writing them, so the fold a verb consulted can be ahead of the journal — and a decision recorded against a window the journal does not hold would be skipped by the next fold, reported successful, and ignored.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import click
@@ -179,31 +179,52 @@ def settled_ruling(anomalies: Anomalies, token: str) -> Ruling | None:
     return max(matched, key=lambda anomaly: anomaly.generation).ruling
 
 
-def settled_exactly(anomalies: Anomalies, token: str) -> Ruling | None:
-    """The ruling in force on the class whose whole key is this token, where that class has no open window.
+def open_class(
+    anomalies: Anomalies, token: str, settled: Callable[[Ruling], str]
+) -> str:
+    """The one open class a token names, for a verb that acts on an open class.
 
-    Asked before a token is matched against the open classes. A token that is a class's whole key names that class, open or settled. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named.
+    A token that is a class's whole key names that class, open or settled, so that is asked first. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named. Any other token is matched against the open classes (`match_class`).
+
+    Args:
+        anomalies: The run's anomalies.
+        token: What names the class (`match_class`).
+        settled: What the verb says of a class that is already settled, given the ruling in force on it. It follows the sentence that says who ruled.
+
+    Returns:
+        The key of the open class.
+
+    Raises:
+        click.ClickException: If the token names a settled class, saying who ruled it and listing the open classes whose key begins with its key; if it names no class, listing the open ones; or if it names more than one (`match_class`).
     """
-    if any(anomaly.class_key == token for anomaly in anomalies.open):
-        return None
-    matched = [
+    keys = open_classes(anomalies)
+    exact = [
         anomaly
         for anomaly in anomalies.settled
         if anomaly.class_key == token and anomaly.ruling is not None
     ]
-    if not matched:
-        return None
-    return max(matched, key=lambda anomaly: anomaly.generation).ruling
-
-
-def open_beyond(anomalies: Anomalies, token: str) -> str:
-    """What a refusal over a settled class adds where open classes have keys that begin with its key: those classes, to be named whole. Empty where there are none."""
-    longer = [key for key in open_classes(anomalies) if key.startswith(f"{token}:")]
-    if not longer:
-        return ""
-    return (
-        "\nThese open classes are different classes whose key begins with it; "
-        "name one by its whole key:\n" + "\n".join(listed(longer))
+    if exact and token not in keys:
+        ruling = max(exact, key=lambda anomaly: anomaly.generation).ruling
+    else:
+        matched = match_class(keys, token)
+        if matched is not None:
+            return matched
+        ruling = settled_ruling(anomalies, token)
+    if ruling is None:
+        shown = "\n".join(listed(keys)) if keys else "  (none are open)"
+        raise click.ClickException(
+            f"no open class matches '{token}' — open now:\n{shown}"
+        )
+    longer = [key for key in keys if key.startswith(f"{token}:")]
+    raise click.ClickException(
+        f"'{token}' is already settled — ruled {ruling.disposition.value} "
+        f"by {ruling.by} at {ruling.ts}{settled(ruling)}"
+        + (
+            "\nThese open classes are different classes whose key begins with "
+            "it; name one by its whole key:\n" + "\n".join(listed(longer))
+            if longer
+            else ""
+        )
     )
 
 
@@ -218,12 +239,11 @@ __all__ = [
     "listed",
     "match_class",
     "match_task",
-    "open_beyond",
+    "open_class",
     "open_classes",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
     "refuse_for_dynamic_tasks",
-    "settled_exactly",
     "settled_ruling",
 ]
