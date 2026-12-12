@@ -98,7 +98,6 @@ DRIFT = "drift"
 DEGRADED = "degraded"
 ORPHAN_RUNNING = "orphan_running"
 UNREADABLE = "unreadable"
-KEPT_DYNAMIC = "kept_dynamic"
 ACTION_FAILED = "action_failed"
 UNSUPERVISED = "unsupervised"
 TIMER_DRIFT = "timer_drift"
@@ -120,7 +119,6 @@ OWNERS = {
     DEGRADED: Owner.OPERATOR,
     ORPHAN_RUNNING: Owner.OPERATOR,
     UNREADABLE: Owner.AGENT,
-    KEPT_DYNAMIC: Owner.AGENT,
     ACTION_FAILED: Owner.AGENT,
     UNSUPERVISED: Owner.OPERATOR,
     TIMER_DRIFT: Owner.OPERATOR,
@@ -275,7 +273,6 @@ def tend_items(
         *_degraded(result),
         *_orphans(result, lookup),
         *_unreadable(observed),
-        *_kept_dynamic(observed),
         *_unwritten(result),
         *_supervision(result),
         *_failures(result),
@@ -901,48 +898,6 @@ def _unreadable(observed: ObservedTasks) -> list[Item]:
         )
         for log in observed.unreadable
     ]
-
-
-def _kept_dynamic(observed: ObservedTasks) -> list[Item]:
-    """One item per unreadable file that dynamic task logs are kept for, saying how many and what ends the wait.
-
-    While a log cannot be read, a dynamic task's log that no manifest task's log was read for is kept in the directory and counted nowhere, because the unreadable log may be the one it belongs with (`TaskObservation.waiting_on`). Nothing else says why such a log is still there.
-
-    **An item of its own, beside the file's.** That the file does not read and that logs are kept for it are two facts with two lifetimes. The file's item is what a signoff refuses over and what `anomalies.md` quotes once it is acknowledged, so it says only what stays true of the file. Logs can start to be kept for a file that was acknowledged long before, and they stop being kept at a signoff that leaves the file where it is. With an id of its own this item appears when the first log is kept, whatever was acknowledged about the file, and acknowledging it accepts the wait and nothing about the file.
-
-    **Per file, and not per count**, as the file's item is: a creator's dynamic tasks arrive one by one, and a count in the id would say the same thing again for each.
-    """
-    items: list[Item] = []
-    for log in observed.unreadable:
-        kept = sum(1 for task in observed.tasks if log.location in task.waiting_on)
-        if not kept:
-            continue
-        one = kept == 1
-        items.append(
-            Item(
-                id=f"{KEPT_DYNAMIC}:{_basename(log.location)}",
-                kind=KEPT_DYNAMIC,
-                owner=OWNERS[KEPT_DYNAMIC],
-                level=Level.ATTENTION,
-                subject=log.location,
-                # the fact first and the explanation after it, so that a post
-                # that trims the sentence (`notify.SAID`) keeps the fact
-                summary=(
-                    f"the log{'' if one else 's'} of {kept} dynamic "
-                    f"task{'' if one else 's'} stay{'s' if one else ''} in the "
-                    f"log directory and {'is' if one else 'are'} counted nowhere "
-                    f"while {_basename(log.location)} cannot be read, because "
-                    f"that file may be the log of a task "
-                    f"{'it' if one else 'they'} ran with; once every log reads "
-                    f"or the unreadable ones are moved out, a tend counts "
-                    f"{'it' if one else 'them'} with the run or archives "
-                    f"{'it' if one else 'them'} as a dropped task's, and a "
-                    f"signoff that goes ahead without the unreadable ones "
-                    f"archives {'it' if one else 'them'}"
-                ),
-            )
-        )
-    return items
 
 
 def _unwritten(result: "TendResult") -> list[Item]:

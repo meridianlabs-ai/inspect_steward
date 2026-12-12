@@ -51,7 +51,6 @@ from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
     ObservedTasks,
-    RunMatch,
     TaskState,
     UnreadableLog,
 )
@@ -184,12 +183,12 @@ def _abandoned(
 
     A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs. During that time an `exclude` or a `zero` is accepted for its samples, and is handed back once more when the worker exits.
 
-    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that is known to belong to the run is judged (`TaskObservation.run_dynamic`): one kept because the log it belongs with may be the unreadable one has no log of a manifest task to judge it by, and its samples are not in the census either way (`_tracked`).
+    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that belongs to the run is judged: an orphan's samples are not in the census (`_tracked`).
     """
     return frozenset(
         attempt.location
         for task in observed.tasks
-        if task.run_dynamic
+        if task.state is TaskState.DYNAMIC
         for attempt in task.attempts
         if attempt.status == "started"
         and not _being_written(attempt, task.call_logs, inflight, fleet)
@@ -279,7 +278,7 @@ def _sight(
 ) -> Sight:
     """What this turn saw of every log in the directory, for placing a ruled sample.
 
-    One entry per log whose header read. The current log of a task the run has is the only log whose samples are results: a superseded attempt's are not, an orphan's log is leaving the run, and a dynamic task's log that is not known to belong to the run is not counted. A current log whose samples were not all read says why, because a ruled sample the census does not hold may still be in it.
+    One entry per log whose header read. The current log of a task the run has is the only log whose samples are results: a superseded attempt's are not, and an orphan's log is leaving the run. A current log whose samples were not all read says why, because a ruled sample the census does not hold may still be in it.
 
     Args:
         observed: The manifest read against the directory, which says what each task is and which of its logs is current.
@@ -290,15 +289,15 @@ def _sight(
     """
     seen: dict[str, Seen] = {}
     for task in observed.tasks:
-        undetermined = (
-            task.state is TaskState.DYNAMIC and task.run_match is not RunMatch.MATCHED
-        )
-        in_run = task.state is not TaskState.ORPHANED and not undetermined
+        in_run = task.state is not TaskState.ORPHANED
+        # a dynamic task's orphaned log is not archived while a file cannot be
+        # read (`_schedule.reconcile`), and that file may be what ties it to the run
+        waiting = not in_run and task.dynamic and bool(logs.unreadable)
         for attempt in task.attempts:
             current = attempt is task.current
             name = log_key(attempt.location)
             unread = ""
-            if current and undetermined:
+            if current and waiting:
                 unread = (
                     f"in a log that is not known to belong to the run while a log "
                     f"in the directory cannot be read ({name})"
@@ -378,7 +377,7 @@ def _tracked(
 ) -> ObservedLogs:
     """The directory narrowed to the run's own identifiers.
 
-    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve. The same goes for a dynamic task's log that is kept only because a log in the directory could not be read (`RunMatch.UNDETERMINED`): it is not known to belong to the run, and once the directory reads cleanly it may be an orphan.
+    An orphan's logs are on their way to the archive; classifying their failures would open windows nothing can ever resolve.
 
     Args:
         observed: The manifest read against the directory, which says what each identifier is.
@@ -389,10 +388,7 @@ def _tracked(
         task.identifier
         for task in observed.tasks
         if task.state is TaskState.ORPHANED
-        or (
-            task.state is TaskState.DYNAMIC
-            and (not include_dynamic or task.run_match is not RunMatch.MATCHED)
-        )
+        or (task.state is TaskState.DYNAMIC and not include_dynamic)
     }
     if not dropped:
         return logs

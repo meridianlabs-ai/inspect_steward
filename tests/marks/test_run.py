@@ -18,7 +18,6 @@ from inspect_steward._anomaly.model import Anomalies, AnomalyState, Disposition
 from inspect_steward._evalset.instances import Instance
 from inspect_steward._evalset.observe import (
     ObservedTasks,
-    RunMatch,
     TaskObservation,
     TaskState,
 )
@@ -530,7 +529,6 @@ def test_a_log_still_being_written_defers_the_run(tmp_path: Path) -> None:
                 call_logs=(
                     replace(attempt("logs/creator.eval"), identifier="creator"),
                 ),
-                run_match=RunMatch.MATCHED,
             )
         ]
     )

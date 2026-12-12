@@ -35,6 +35,7 @@ from .._evalset.manifest import (
 from .._evalset.observe import (
     LogAttempt,
     ObservedLogs,
+    TaskState,
     answers_shape,
     call_logs,
     current_attempt,
@@ -596,7 +597,7 @@ def _dynamic_moves(
         attempts = sorted(
             task.attempts, key=lambda attempt: (attempt.created, attempt.location)
         )
-        if task.run_dynamic:
+        if task.state is TaskState.DYNAMIC:
             coming = [
                 attempt.location for attempt in attempts if attempt.location not in here
             ]

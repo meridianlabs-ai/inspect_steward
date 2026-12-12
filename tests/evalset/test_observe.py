@@ -22,7 +22,6 @@ from inspect_steward._evalset.manifest import Manifest
 from inspect_steward._evalset.observe import (
     IncompleteReason,
     ObservedLogs,
-    RunMatch,
     TaskState,
     observe_logs,
     observe_tasks,
@@ -185,41 +184,27 @@ FED = SynthTask("rollouts", fed=True)
 
 
 @pytest.mark.parametrize(
-    ("creator", "creator_run", "fed", "expected", "match", "creators"),
+    ("creator", "creator_run", "fed", "expected", "creators"),
     [
         pytest.param(
             TASK,
             "run-1",
             FED,
             TaskState.DYNAMIC,
-            RunMatch.MATCHED,
             [TASK.identifier],
             id="creator_in_the_manifest",
         ),
         pytest.param(
-            TASK,
-            "run-1",
-            SynthTask("added"),
-            TaskState.ORPHANED,
-            None,
-            [],
-            id="not_fed",
+            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, [], id="not_fed"
         ),
         pytest.param(
-            TASK,
-            "run-2",
-            FED,
-            TaskState.ORPHANED,
-            RunMatch.UNMATCHED,
-            [],
-            id="no_log_with_its_run_id",
+            TASK, "run-2", FED, TaskState.ORPHANED, [], id="no_log_with_its_run_id"
         ),
         pytest.param(
             SynthTask("removed"),
             "run-1",
             FED,
             TaskState.ORPHANED,
-            RunMatch.UNMATCHED,
             [SynthTask("removed").identifier],
             id="creator_not_in_the_manifest",
         ),
@@ -231,12 +216,11 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
     creator_run: str,
     fed: SynthTask,
     expected: TaskState,
-    match: RunMatch | None,
     creators: list[str],
 ) -> None:
     """A fed task's log matches no manifest task, so it is matched to its creator's log by the `run_id` they share.
 
-    The observation carries the logs it was matched to and what they say. A creator that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that creator's worker is alive.
+    The observation carries the logs it was matched to. A creator that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that creator's worker is alive.
 
     The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
     """
@@ -247,110 +231,28 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
     added = next(task for task in observed.tasks if task.identifier == fed.identifier)
 
     assert added.state is expected
-    assert added.run_match is match
     assert [log.identifier for log in added.call_logs] == creators
     assert added.task is None and added.required_samples is None
-
-
-@pytest.mark.parametrize(
-    ("creator", "creator_run", "state", "match"),
-    [
-        pytest.param(
-            TASK,
-            "run-1",
-            TaskState.DYNAMIC,
-            RunMatch.MATCHED,
-            id="a_manifest_task_s_log_of_its_call_was_read",
-        ),
-        pytest.param(
-            TASK,
-            "run-2",
-            TaskState.DYNAMIC,
-            RunMatch.UNDETERMINED,
-            id="no_log_of_its_call_was_read",
-        ),
-        pytest.param(
-            SynthTask("removed"),
-            "run-1",
-            TaskState.DYNAMIC,
-            RunMatch.UNDETERMINED,
-            id="only_a_dropped_task_s_log_of_its_call_was_read",
-        ),
-    ],
-)
-def test_a_log_that_cannot_be_read_holds_every_fed_log_no_manifest_task_s_log_was_read_for(
-    tmp_path: Path,
-    creator: SynthTask,
-    creator_run: str,
-    state: TaskState,
-    match: RunMatch,
-) -> None:
-    """The log that cannot be read may be the log of a manifest task of the fed log's `eval()` call, and an orphan is archived. So a fed log that nothing read ties to the run is kept, marked as not known to belong to the run, and says which file it is kept for.
-
-    That holds where another log of its call was read and belongs to a dropped task. A worker that runs several tasks writes all their logs in one call, so the dropped task's log does not show that the unreadable one is not the creator's.
-    """
-    broken = write_unreadable(tmp_path)
-    write_log(tmp_path, creator, run_id=creator_run)
-    write_log(tmp_path, FED, run_id="run-1")
-
-    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
-    fed = next(task for task in observed.tasks if task.identifier == FED.identifier)
-
-    assert (fed.state, fed.run_match) == (state, match)
-    assert [Path(location).name for location in fed.waiting_on] == (
-        [broken.name] if match is RunMatch.UNDETERMINED else []
-    )
-
-
-def test_a_fed_log_is_an_orphan_only_once_every_log_reads(tmp_path: Path) -> None:
-    """One failed read never archives a fed log: the tend that cannot read the creator's log keeps the fed log, and the next one counts it again.
-
-    One worker ran the creator and a task that has since been dropped, so a log of the fed log's call is readable and is an orphan's. Read as proof that the fed log is an orphan too, it would send the fed log to the archive on the one tend the creator's log did not read, and only a launch would bring it back.
-    """
-    dropped = SynthTask("removed")
-    creator = write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, dropped, run_id="run-1")
-    write_log(tmp_path, FED, run_id="run-1")
-    manifest = synth_manifest([TASK])
-    whole = creator.read_bytes()
-
-    creator.write_bytes(whole[:20])
-    failed = observe_tasks(manifest, observe_logs(tmp_path))
-    creator.write_bytes(whole)
-    read = observe_tasks(manifest, observe_logs(tmp_path))
-
-    def states(observed: Any) -> dict[str, tuple[TaskState, RunMatch | None]]:
-        return {
-            task.identifier: (task.state, task.run_match) for task in observed.tasks
-        }
-
-    assert states(failed)[FED.identifier] == (
-        TaskState.DYNAMIC,
-        RunMatch.UNDETERMINED,
-    )
-    assert states(failed)[dropped.identifier] == (TaskState.ORPHANED, None)
-    assert states(read)[FED.identifier] == (TaskState.DYNAMIC, RunMatch.MATCHED)
 
 
 def test_a_dynamic_task_is_named_by_its_task_id_whatever_the_state_of_its_log(
     tmp_path: Path,
 ) -> None:
-    """Two tasks a creator added under one name have different keys, and each keeps its key while its log is kept, is held for an unreadable file, and is on its way to the archive.
+    """Two tasks a creator added under one name have different keys, and each keeps its key while its log is kept and while it is on its way to the archive.
 
     The key carries the start of the task id, which is what Inspect gives each added task afresh and what `inspect ctl` takes as `TASK`. An orphan, which is a task that was in the definition, is still named by its log's task name alone.
     """
     first = SynthTask("rollouts", args={"n": 1}, fed=True)
     second = SynthTask("rollouts", args={"n": 2}, fed=True)
     dropped = SynthTask("removed")
-    creator = write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, TASK, run_id="run-1")
     write_log(tmp_path, dropped, run_id="run-0")
     write_log(tmp_path, first, run_id="run-1")
     write_log(tmp_path, second, status="started", run_id="run-1")
-    whole = creator.read_bytes()
 
-    def keys(manifest: Manifest) -> dict[str, tuple[str, TaskState, RunMatch | None]]:
+    def keys(manifest: Manifest) -> dict[str, tuple[str, TaskState]]:
         return {
-            task.identifier: (task.key, task.state, task.run_match)
+            task.identifier: (task.key, task.state)
             for task in observe_tasks(manifest, observe_logs(tmp_path)).tasks
         }
 
@@ -361,28 +263,12 @@ def test_a_dynamic_task_is_named_by_its_task_id_whatever_the_state_of_its_log(
     assert named[first.identifier] != named[second.identifier]
 
     kept = keys(synth_manifest([TASK]))
-    creator.write_bytes(whole[:20])
-    undetermined = keys(synth_manifest([TASK]))
-    creator.write_bytes(whole)
     leaving = keys(synth_manifest([dropped]))
 
     for task in (first, second):
-        assert kept[task.identifier] == (
-            named[task.identifier],
-            TaskState.DYNAMIC,
-            RunMatch.MATCHED,
-        )
-        assert undetermined[task.identifier] == (
-            named[task.identifier],
-            TaskState.DYNAMIC,
-            RunMatch.UNDETERMINED,
-        )
-        assert leaving[task.identifier] == (
-            named[task.identifier],
-            TaskState.ORPHANED,
-            RunMatch.UNMATCHED,
-        )
-    assert kept[dropped.identifier] == ("removed", TaskState.ORPHANED, None)
+        assert kept[task.identifier] == (named[task.identifier], TaskState.DYNAMIC)
+        assert leaving[task.identifier] == (named[task.identifier], TaskState.ORPHANED)
+    assert kept[dropped.identifier] == ("removed", TaskState.ORPHANED)
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(

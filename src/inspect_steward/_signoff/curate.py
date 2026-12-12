@@ -46,9 +46,7 @@ def plan(observed: ObservedTasks) -> list[Superseded]:
 
     **A superseded attempt stays if a dynamic task's log that belongs to the run was written with it.** A dynamic task's log is kept with the run because a manifest task's log was written by the same `eval()` call (`TaskObservation.call_logs`). Its samples are not copied into any later attempt, so it has to stay in the signed directory, and it only stays `DYNAMIC` while that manifest log is there too. Archiving the superseded attempt would turn the dynamic task's log into an orphan, and the next tend would archive it after the signature was recorded. An attempt kept this way is still superseded and is not one of the run's results: signoff withdraws it from a log store that holds it (`kept_superseded`) and leaves its samples out of the coverage it records.
 
-    **A dynamic task's log that is not known to belong to the run goes.** While a log in the directory cannot be read, a tend keeps every dynamic task's log that no manifest task's log was read for, because the unreadable log may be the one it belongs with (`RunMatch.UNDETERMINED`), and a tend never archives on a read that failed. A signature is where that wait ends. The gate refuses while an unreadable log is unacknowledged, so by the time this runs an operator has accepted every such log as unreadable and the signature says its numbers are over what could be read. A dynamic task's log that nothing readable ties to the run is then outside what is signed, like an orphan's, and it is moved out of the directory the signature covers. The next launch brings it back if a log it was written with is in the directory by then.
-
-    **Every log of a dynamic task that does belong to the run stays.** Superseded means a later attempt replaced an earlier one, and that never happens to a dynamic task: it is never retried, and a resumed creator adds a fresh dynamic task under an identifier of its own. Two logs under one dynamic identifier are therefore two copies of the one log its eval wrote, taken at different moments, which is what a move that met the file while it was being written, or one interrupted between its copy and its delete, leaves behind. An observation takes the most complete copy for the task's log (`ObservedLogs.current`), but what the other holds is not checked against it, so neither is moved out of the directory the signature covers.
+    **Every log of a dynamic task that belongs to the run stays.** Superseded means a later attempt replaced an earlier one, and that never happens to a dynamic task: it is never retried, and a resumed creator adds a fresh dynamic task under an identifier of its own. Two logs under one dynamic identifier are therefore two copies of the one log its eval wrote, taken at different moments, which is what a move that met the file while it was being written, or one interrupted between its copy and its delete, leaves behind. An observation takes the most complete copy for the task's log (`ObservedLogs.current`), but what the other holds is not checked against it, so neither is moved out of the directory the signature covers.
 
     Pure — no filesystem, no clock.
 
@@ -93,7 +91,7 @@ def _kept_with_dynamic(observed: ObservedTasks) -> set[str]:
     return {
         log.location
         for task in observed.tasks
-        if task.run_dynamic
+        if task.state is TaskState.DYNAMIC
         for log in task.call_logs
     }
 
@@ -108,7 +106,7 @@ def _leaving(task: TaskObservation, kept: set[str]) -> list[LogAttempt]:
     if task.state is TaskState.ORPHANED:
         return task.attempts
     if task.state is TaskState.DYNAMIC:
-        return [] if task.run_dynamic else task.attempts
+        return []
     return [attempt for attempt in task.superseded if attempt.location not in kept]
 
 

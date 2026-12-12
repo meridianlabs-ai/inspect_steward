@@ -520,7 +520,7 @@ def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
 ) -> None:
     """While a file in the directory cannot be read, a fed log is not archived on what the other files say, because the unreadable one may be the log of a task it ran with that the definition still names.
 
-    The creator was dropped, so its own log is archived at once. The fed log is on the same row of the preview, so `--accept-archive` is asked about it before the commit that makes it leave, and it leaves by the first tend after the unreadable file is gone. Until then the item for that file says what is waiting on it.
+    The creator was dropped, so its own log is archived at once. The fed log is on the same row of the preview, so `--accept-archive` is asked about it before the commit that makes it leave, and it leaves by the first tend after the unreadable file is gone.
     """
     search = SynthTask("search", samples=3)
     edited = SynthTask("search", args={"depth": 2}, samples=3)
@@ -538,7 +538,6 @@ def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
     accepted = run("--no-timer", "--accept-archive")
     held = {path.name for path in workspace.logs_archive.iterdir()}
     kept = rollouts.exists()
-    (item,) = [item for item in status(workspace).items if item.kind == "kept_dynamic"]
     stray.unlink()
     tended = CliRunner().invoke(steward, ["tend"])
 
@@ -546,7 +545,6 @@ def test_a_dropped_creator_s_dynamic_log_waits_for_a_log_that_cannot_be_read(
     assert line.endswith("(3 samples, 2 logs)")
     assert accepted.exit_code == 0, accepted.output
     assert held == {creator.name} and kept
-    assert "the log of 1 dynamic task stays in the log directory" in item.summary
     assert tended.exit_code == 0, tended.output
     assert {path.name for path in workspace.logs_archive.iterdir()} == {
         creator.name,
@@ -846,7 +844,7 @@ def test_a_dynamic_log_lands_beside_any_task_of_its_eval_call_that_came_back(
     observed = status(workspace).observed
     assert observed is not None
     (dynamic,) = [task for task in observed.tasks if task.dynamic]
-    assert dynamic.run_dynamic
+    assert dynamic.state is TaskState.DYNAMIC
 
 
 def test_the_launch_document_says_which_restored_logs_wait_for_another(

@@ -1295,8 +1295,8 @@ def test_what_a_launch_restores_is_what_the_next_tend_elects_and_keeps(
         assert echo.current is not None and echo.task is not None
         assert Path(echo.current.location).name == Path(row.logs[0]).name
         assert answers_shape(new, echo.task, echo.current)
-    assert [(task.run_dynamic, len(task.attempts)) for task in dynamic] == [
-        (True, 1) for _ in dynamic
+    assert [(task.state, len(task.attempts)) for task in dynamic] == [
+        (TaskState.DYNAMIC, 1) for _ in dynamic
     ]
     assert not [
         action

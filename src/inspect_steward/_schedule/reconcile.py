@@ -614,18 +614,22 @@ def _archiving(observed: ObservedTasks, running: set[str]) -> list[ArchiveLog]:
     return [
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
-        if task.state == TaskState.ORPHANED and not _waits(task, running)
+        if task.state == TaskState.ORPHANED and not _waits(task, observed, running)
         for attempt in task.attempts
     ]
 
 
-def _waits(task: TaskObservation, running: set[str]) -> bool:
+def _waits(task: TaskObservation, observed: ObservedTasks, running: set[str]) -> bool:
     """Whether an orphan's logs stay in the directory this turn.
 
-    An orphan something is still running is left alone. A dynamic task is given to no worker: its log is written by the worker running a task of its `eval()` call (`TaskObservation.call_logs`), so it waits for as long as that worker runs and leaves with the logs it was written with.
+    An orphan something is still running is left alone. A dynamic task is given to no worker: its log is written by the worker running a task of its `eval()` call (`TaskObservation.call_logs`), so it waits for as long as that worker runs and leaves with the logs it was written with. It also waits while any file in the directory cannot be read, because that file may be the log of a manifest task of its call, and one failed read is an ordinary event.
     """
-    return task.identifier in running or any(
-        log.identifier in running for log in task.call_logs
+    return task.identifier in running or (
+        task.dynamic
+        and (
+            bool(observed.unreadable)
+            or any(log.identifier in running for log in task.call_logs)
+        )
     )
 
 
