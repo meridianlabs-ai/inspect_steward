@@ -266,10 +266,7 @@ def test_the_json_output_of_a_run_that_has_been_through_everything_is_a_document
     assert printed.exit_code == 0, printed.output
     document = json.loads(printed.output)
     result = document["turn"] if command[0] == "launch" else document
-    assert [
-        (counts["class_key"], counts["written"], counts["waiting"])
-        for counts in result["dispositions"]["marks"]
-    ] == [(error_class("excluded"), 1, 0), (error_class("zeroed"), 0, 1)]
+    assert result["dispositions"]["pending"] == {error_class("zeroed"): 1}
     assert sorted(handed_back(window) for window in result["anomalies"]["open"]) == [
         (error_class("rerun"), "ruled", False),
         (f"{error_class('rollout')}:dynamic", "proposed", True),

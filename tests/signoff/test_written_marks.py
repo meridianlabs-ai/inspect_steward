@@ -4,19 +4,15 @@ End to end over a run with dynamic tasks, whose logs are the ones a mark can fai
 """
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_ai.log import read_eval_log
 from inspect_steward._evalset.instances import ClassedCache, InstanceBatch
-from inspect_steward._evalset.manifest import read_manifest, write_manifest
 from inspect_steward._evalset.observe import observe_logs, observe_tasks
-from inspect_steward._scan import sync_scan
 from inspect_steward._schedule.reconcile import InFlight, RunningWorker
-from inspect_steward._signoff import OPEN_WINDOW, UNDECIDED, UNWRITTEN
+from inspect_steward._signoff import OPEN_WINDOW, UNDECIDED
 from inspect_steward._tend import collect_markdown, status
 from inspect_steward._tend.detect import detect
 from inspect_steward._tend.items import ANOMALY, Item, Owner
@@ -29,17 +25,12 @@ from inspect_steward._workspace import (
     Workspace,
     append_event,
     create_workspace,
-    read_journal,
-    read_signoff,
 )
 
 from .._logs import SynthSample, SynthTask, synth_manifest, write_log
-from ..anomaly.test_scan_items import SCAN_ID, record
-from ..anomaly.test_scan_items import rule as rule_scan
 from ..anomaly.test_verbs import rulings
-from ..marks._runner import apply_marks
 from ..schedule.test_tend import prepared, turn
-from .test_signoff import kinds, run, scanning, sign
+from .test_signoff import kinds, run, sign
 
 TRACEBACK = (
     "Traceback (most recent call last):\n"
@@ -176,77 +167,6 @@ def test_a_file_that_will_not_read_does_not_hide_what_a_dead_worker_left(
     assert refused.turn.dispositions.by_task[FED.identifier] == {"undecided": 5}
 
 
-def test_a_ruled_sample_the_turn_cannot_place_is_owed_and_not_signed_as_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A ruled sample that left the census is not thereby written.
-
-    The dynamic task finished, and the creator's first attempt was killed and replaced. The log of that first attempt then stops reading. It is what tied the dynamic task's log to the run, so the dynamic log is no longer read for samples, and the `exclude` recorded for five of them has not been written. The signature must wait, and say why. Once the file is out of the directory the dynamic log is known to be no part of the run, and the exclusion is no longer a caveat on its results.
-    """
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    first = write_log(
-        workspace.logs, CREATOR, status="started", run_id="run-1", created=EARLY
-    )
-    write_log(
-        workspace.logs,
-        FED,
-        run_id="run-1",
-        created=EARLY,
-        samples=[failed(n) for n in range(1, 6)]
-        + [SynthSample(n, score=1.0) for n in range(6, 9)],
-    )
-    write_log(workspace.logs, CREATOR, run_id="run-2", created=LATER)
-    monkeypatch.chdir(workspace.root)
-    ruling = run(
-        "rule",
-        ERROR_CLASS,
-        "--disposition",
-        "exclude",
-        "--by",
-        "kaia",
-        "--reason",
-        "rollouts that hit the bug",
-    )
-    assert ruling.exit_code == 0, ruling.output
-    first.write_bytes(b"not a log")
-    turn(workspace)
-    acknowledged = run(
-        "ack",
-        f"unreadable:{first.name}",
-        "--by",
-        "operator",
-        "--reason",
-        "the upload was cut short",
-    )
-    assert acknowledged.exit_code == 0, acknowledged.output
-
-    refused = sign(workspace)
-
-    assert kinds(refused) == [UNWRITTEN]
-    (blocker,) = refused.blockers
-    assert blocker.summary.startswith(
-        "5 ruled samples are not yet written into the logs: 5 in a log that is "
-        "not known to belong to the run"
-    )
-    assert "move it out of the log directory" in blocker.remedy
-    assert [(caveat.decision, caveat.written) for caveat in refused.turn.caveats] == [
-        ("exclude", False),
-        ("acknowledged", None),
-    ]
-    assert "not yet written into the log" in workspace.anomalies.read_text()
-    assert not list(workspace.marks_runs.glob("*"))
-
-    first.unlink()
-    signed = sign(workspace)
-
-    assert signed.blockers == []
-    assert signed.signature is not None
-    # the acknowledgment stays a caveat; the exclusion is about no sample in
-    # the results any more
-    assert [caveat.decision for caveat in signed.turn.caveats] == ["acknowledged"]
-
-
 def partly_handed_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, limit: bool
 ) -> tuple[Workspace, str, TendResult]:
@@ -291,27 +211,6 @@ def partly_handed_back(
     return workspace, key, turn(workspace)
 
 
-@pytest.mark.parametrize("limit", [False, True])
-def test_the_report_counts_the_samples_an_exclusion_still_covers(
-    limit: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The effect was recorded as three samples when the ruling was made. Two went back, so the entry a signature refers to says one, in the one task that still holds it, on the scope line and the effect line alike."""
-    workspace, _, result = partly_handed_back(tmp_path, monkeypatch, limit=limit)
-    # the two dynamic tasks have one name, so the entry names the one that
-    # finished by its task id
-    kept = SynthTask("rollouts", args={"of": "survey"}, samples=2, fed=True)
-
-    (caveat,) = result.caveats
-    assert (caveat.decision, caveat.scope, caveat.effect) == (
-        "exclude",
-        f"1 sample in `rollouts (task {kept.task_id[:12]})`",
-        "1 sample excluded from scoring",
-    )
-    report = workspace.anomalies.read_text()
-    assert "1 sample excluded from scoring" in report
-    assert "3 samples excluded from scoring" not in report
-
-
 def test_the_history_says_which_samples_went_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,282 +238,11 @@ def test_the_window_the_samples_went_back_into_raises_an_item(
     assert item.id.rpartition(":")[2].startswith("back")
 
 
-@pytest.mark.parametrize("damaged", [False, True])
-def test_a_written_exclusion_in_a_log_that_stopped_reading_says_the_totals_miss_it(
-    damaged: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An `exclude` was written into a dynamic task's finished log, and the file was then damaged and the damage acknowledged. The run signs, because a dynamic task's log is not one of its results. The write is on the record, so the report says the exclusion is written, and it says that the totals do not count the two samples, which are read from the logs and show nothing excluded."""
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [CREATOR])
-    write_log(workspace.logs, CREATOR, run_id="run-1", created=EARLY)
-    fed = write_log(
-        workspace.logs,
-        FED,
-        run_id="run-1",
-        created=EARLY,
-        completed=6,
-        samples=[failed(1), failed(2)]
-        + [SynthSample(n, score=1.0) for n in range(3, 9)],
-    )
-    monkeypatch.chdir(workspace.root)
-    excluded = run(
-        "rule", ERROR_CLASS, "--disposition", "exclude", "--by", "kaia", "--reason", "x"
-    )
-    assert excluded.exit_code == 0, excluded.output
-    turn(workspace)
-    apply_marks(workspace)
-    if damaged:
-        fed.write_bytes(b"not a log")
-        turn(workspace)
-        acknowledged = run(
-            "ack", f"unreadable:{fed.name}", "--by", "operator", "--reason", "known"
-        )
-        assert acknowledged.exit_code == 0, acknowledged.output
-
-    signed = sign(workspace)
-
-    assert signed.signature is not None
-    unseen = f"2 in no log that could be read, while {fed.name} cannot be read"
-    (counts,) = signed.turn.dispositions.marks
-    assert (counts.written, counts.unseen) == (2, {unseen[2:]: 2} if damaged else {})
-    assert signed.turn.dispositions.marked("excluded", [FED.identifier]) == (
-        0 if damaged else 2
-    )
-    (caveat,) = [
-        caveat for caveat in signed.turn.caveats if caveat.decision == "exclude"
-    ]
-    assert (caveat.written, caveat.unseen) == (True, unseen if damaged else "")
-    effect = "- **Effect on the data** — 2 samples excluded from scoring, written into the log"
-    assert (
-        effect + (f"; not counted in the totals: {unseen}\n" if damaged else "\n")
-        in workspace.anomalies.read_text()
-    )
-
-
 # --- a ruled sample is placed by where its log is --------------------------
 
 PROBE = SynthTask("probe", samples=4)
 OTHER = SynthTask("other", samples=2)
 PROBE_CLASS = "error:ValueError@evals/rollouts.py:solve"
-
-
-def ruled_in_a_first_attempt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    disposition: str,
-    *,
-    broken: bool,
-    written: bool = False,
-) -> tuple[Workspace, Path]:
-    """A run with a ruling on the one errored sample of `PROBE`'s first attempt.
-
-    Args:
-        tmp_path: Where the workspace goes.
-        monkeypatch: Moves the process into the workspace, where the commands find it.
-        disposition: What the operator ruled.
-        broken: Whether a file that is not a log is in the log directory, acknowledged.
-        written: Whether the tends that write an `exclude` into the log have run.
-
-    Returns:
-        The workspace and the first attempt's log.
-    """
-    create_workspace(tmp_path, git=False)
-    workspace, _ = prepared(tmp_path, [PROBE, OTHER])
-    write_log(workspace.logs, OTHER, created=EARLY)
-    first = write_log(
-        workspace.logs,
-        PROBE,
-        run_id="run-1",
-        created=EARLY,
-        samples=[failed(1)] + [SynthSample(n, score=1.0) for n in range(2, 5)],
-        scores={"exact": {"accuracy": 1.0}},
-    )
-    if broken:
-        (workspace.logs / "broken.eval").write_bytes(b"not a log")
-    monkeypatch.chdir(workspace.root)
-    turn(workspace)
-    if broken:
-        acknowledged = run(
-            "ack", "unreadable:broken.eval", "--by", "operator", "--reason", "stray"
-        )
-        assert acknowledged.exit_code == 0, acknowledged.output
-    ruling = run(
-        "rule",
-        PROBE_CLASS,
-        "--disposition",
-        disposition,
-        "--by",
-        "kaia",
-        "--reason",
-        "the sample hit the bug",
-    )
-    assert ruling.exit_code == 0, ruling.output
-    if written:
-        turn(workspace)
-        apply_marks(workspace)
-        (counts,) = turn(workspace).dispositions.marks
-        assert counts.written == 1
-    return workspace, first
-
-
-def retried(workspace: Workspace) -> None:
-    """A second attempt of `PROBE` lands, in which every sample finished."""
-    write_log(
-        workspace.logs,
-        PROBE,
-        run_id="run-2",
-        created=LATER,
-        samples=[SynthSample(1, score=1.0, attempt=2)]
-        + [SynthSample(n, score=1.0) for n in range(2, 5)],
-    )
-
-
-def dropped(workspace: Workspace) -> None:
-    """`PROBE` leaves the definition, and a tend archives its log."""
-    manifest = read_manifest(workspace.manifest)
-    write_manifest(
-        manifest.model_copy(
-            update={
-                "tasks": [
-                    task
-                    for task in manifest.tasks
-                    if task.identifier != PROBE.identifier
-                ]
-            }
-        ),
-        workspace.manifest,
-    )
-    turn(workspace)
-
-
-@pytest.mark.parametrize("broken", [False, True])
-@pytest.mark.parametrize("leaves", [retried, dropped])
-@pytest.mark.parametrize("written", [False, True])
-def test_a_sample_whose_log_was_archived_is_out_of_the_results_and_owes_nothing(
-    written: bool,
-    leaves: Callable[[Workspace], None],
-    broken: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An `exclude` covers a sample in a log that then leaves the results: a retry replaces the attempt and signoff archives it, or its task is dropped from the definition and a tend archives it. The sample is out of the results once its log is, wherever the log is kept, so the run signs, stays signed, and reports no exclusion. A file in the log directory that cannot be read, which an operator acknowledged, changes none of that: the archived log is not that file."""
-    workspace, first = ruled_in_a_first_attempt(
-        tmp_path, monkeypatch, "exclude", broken=broken, written=written
-    )
-    leaves(workspace)
-    acknowledged = ["acknowledged"] * broken
-
-    signed = sign(workspace)
-
-    assert kinds(signed) == []
-    assert signed.signature is not None
-    assert not (workspace.logs / first.name).exists()
-    assert (workspace.logs_archive / first.name).exists()
-    assert [caveat.decision for caveat in signed.turn.caveats] == acknowledged
-
-    again = sign(workspace, again=True)
-
-    assert kinds(again) == []
-    assert read_signoff(read_journal(workspace.journal).events) is not None
-    assert [caveat.decision for caveat in again.turn.caveats] == acknowledged
-    assert all(
-        counts.owed == 0 and counts.written == 0
-        for counts in again.turn.dispositions.marks
-    )
-    assert "excluded from scoring" not in workspace.anomalies.read_text()
-
-
-def test_a_ruled_sample_in_a_log_that_stopped_reading_is_still_owed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The log that holds a ruled sample stops reading before the mark is written. The sample is then in no log that could be read, and the file that cannot be read may be its log, so the mark stays owed. Acknowledging the file does not change that."""
-    workspace, first = ruled_in_a_first_attempt(
-        tmp_path, monkeypatch, "exclude", broken=False
-    )
-    first.write_bytes(b"not a log")
-    turn(workspace)
-    acknowledged = run(
-        "ack", f"unreadable:{first.name}", "--by", "operator", "--reason", "cut short"
-    )
-    assert acknowledged.exit_code == 0, acknowledged.output
-
-    refused = sign(workspace)
-
-    assert refused.signature is None
-    (blocker,) = [blocker for blocker in refused.blockers if blocker.kind == UNWRITTEN]
-    assert blocker.summary == (
-        "1 ruled sample is not yet written into the logs: 1 in no log that could "
-        f"be read, while {first.name} cannot be read"
-    )
-    assert "repair that log or move it out of the log directory" in blocker.remedy
-
-
-def test_a_decision_is_not_reported_again_once_its_samples_are_archived(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A decision that writes nothing into a log is reported while a sample it covers is in the results, like one that does. Once a retry replaced the attempt, its entry is dropped, and it stays dropped after signoff moved the replaced attempt to the archive."""
-    workspace, _ = ruled_in_a_first_attempt(
-        tmp_path, monkeypatch, "score", broken=False
-    )
-    reported = [caveat.decision for caveat in turn(workspace).caveats]
-    retried(workspace)
-
-    signed = sign(workspace)
-    again = sign(workspace, again=True)
-
-    assert reported == ["score"]
-    assert signed.signature is not None and again.signature is not None
-    assert signed.turn.caveats == [] and again.turn.caveats == []
-    assert "No caveats" in workspace.anomalies.read_text()
-
-
-def test_a_written_scan_exclusion_is_reported_after_its_scanned_attempt_is_archived(
-    tmp_path: Path,
-) -> None:
-    """A retry reused the flagged sample, so the sample is in the task's current log under its own uuid while its scan row names the first attempt. The exclusion is written into the current log. Signoff then archives the first attempt, and the row names a log that is no longer in the directory. The excluded sample is still in the results, so the exclusion stays counted and reported."""
-    workspace = scanning(tmp_path)
-    samples = [SynthSample(f"s{n}", score=1.0) for n in range(1, 5)]
-    scores = {"exact": {"accuracy": 1.0}}
-    first = write_log(
-        workspace.logs, PROBE, created=EARLY, samples=samples, scores=scores
-    )
-    for sample in samples:
-        record(
-            workspace,
-            str(first),
-            uuid=sample.uuid,
-            sample_id=str(sample.id),
-            value=sample.id == "s1",
-            label="reward_hacking" if sample.id == "s1" else None,
-        )
-    current = write_log(
-        workspace.logs, PROBE, created=LATER, samples=samples, scores=scores
-    )
-    sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
-    turn(workspace)
-    rule_scan(workspace, "exclude", effect="1 sample is out of the scores")
-    turn(workspace)
-    apply_marks(workspace)
-
-    signed = sign(workspace)
-    again = sign(workspace, again=True)
-
-    assert signed.signature is not None and again.signature is not None
-    assert not first.exists() and (workspace.logs_archive / first.name).exists()
-    excluded = {
-        str(sample.id)
-        for sample in read_eval_log(str(current)).samples or []
-        if (sample.scores or {})["exact"].reason == "excluded"
-    }
-    assert excluded == {"s1"}
-    for result in (signed.turn, again.turn):
-        (counts,) = result.dispositions.marks
-        assert (counts.written, counts.owed, counts.gone) == (1, 0, 0)
-        assert result.dispositions.marked("excluded", [PROBE.identifier]) == 1
-        assert [
-            (caveat.decision, caveat.members, caveat.written)
-            for caveat in result.caveats
-        ] == [("exclude", ("s1:1",), True)]
 
 
 # --- a task settled as it stands -------------------------------------------
@@ -750,65 +378,6 @@ def settle_as_it_stands() -> None:
     """Accept `probe` as its dead worker left it, so its unfinished log stays its result and nothing is ever written into it."""
     accepted = decide(*ACCEPT)
     assert accepted.exit_code == 0, accepted.output
-
-
-@pytest.mark.parametrize("first", ["the exclude", "the task settled as it stands"])
-def test_an_exclude_ends_the_same_made_before_or_after_a_log_was_left_unfinished(
-    first: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One failure hit two samples of a task whose worker then died and one sample of a task that finished. The operator makes two decisions: exclude the failure, and accept the dead task as it stands, which leaves its unfinished log as its result for good. In either order the `exclude` is recorded and written for the one sample in the finished log, and the two it can never be written for are an open finding of their own, where an `exclude` is then refused."""
-    run_ = spanning(tmp_path, monkeypatch)
-    workspace, key = run_.workspace, run_.key
-
-    decisions = [(key, "--disposition", "exclude"), ACCEPT]
-    if first != "the exclude":
-        decisions.reverse()
-    said: dict[str, str] = {}
-    for finding, *decision in decisions:
-        ruled = decide(finding, *decision)
-        assert ruled.exit_code == 0, ruled.output
-        said[finding] = " ".join(ruled.output.split())
-    turn(workspace)
-    apply_marks(workspace)
-    turn(workspace)
-    refused = sign(workspace)
-
-    # an `exclude` made after the log was left for good says what it leaves
-    # out; one made before could not know
-    told = "not covered: 2 samples are in a log that never finished (probe)"
-    assert (told in said[key]) == (first != "the exclude")
-    assert kinds(refused) == [OPEN_WINDOW]
-    assert [
-        (window.class_key, window.state.value, window.refs)
-        for window in refused.turn.anomalies.open
-    ] == [(key, "open", run_.stuck)]
-    assert sorted(
-        (window.ruling.disposition.value, len(window.refs))
-        for window in refused.turn.anomalies.settled
-        if window.ruling is not None
-    ) == [("accept", 1), ("exclude", 1)]
-    assert [
-        (counts.class_key, counts.written, counts.waiting)
-        for counts in refused.turn.dispositions.marks
-    ] == [(key, 1, 0)]
-    assert sorted(
-        (caveat.decision, caveat.effect, caveat.written)
-        for caveat in refused.turn.caveats
-    ) == [
-        ("accept", "probe is reported over the samples that finished", None),
-        ("exclude", "1 sample excluded from scoring", True),
-    ]
-    (sample, *_) = read_eval_log(str(run_.finished)).samples or []
-    assert sample.scores is not None
-    assert [score.history[-1].reason for score in sample.scores.values()] == [
-        "excluded"
-    ]
-    again = decide(key, "--disposition", "exclude")
-    assert again.exit_code != 0
-    assert (
-        "every sample it would cover is in a log that never finished (probe)"
-        in " ".join(again.output.split())
-    )
 
 
 PROPOSED = f"{ANOMALY}:prop:"

@@ -3,7 +3,6 @@
 Sample-level classification is `test_instances.py`'s subject; here the claims are the ones only composition can make: an errored log classes on its header, a started log with no worker is `vanished`, a departure with no log classes on its tail, a zero headline needs its confirming read, and an orphan's failures are nobody's anomaly.
 """
 
-import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -38,7 +37,6 @@ from inspect_steward._tend.detect import (
     task_health,
 )
 from inspect_steward._tend.memory import MemoryPoint
-from inspect_steward._tend.placement import GONE, Placed
 from inspect_steward._tend.rulings import policy_rulings
 from inspect_steward._worker import (
     ScannedWorker,
@@ -92,7 +90,6 @@ def run(
     memory_before: MemoryPoint | None = None,
     fleet: LiveFleet | None = None,
     settled: frozenset[str] = frozenset(),
-    archived: frozenset[str] = frozenset(),
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
     return detect(
@@ -105,7 +102,6 @@ def run(
         findings=findings,
         memory_before=memory_before,
         settled=settled,
-        archived=lambda: archived,
     )
 
 
@@ -1039,86 +1035,4 @@ class TestUnwritable:
         # a sample is found in such a log by its ref, read or not
         assert list(mark_reach([window], detection.unwritable).stranded) == (
             [ruled] if unwritable else []
-        )
-
-
-class TestSight:
-    """What a turn saw of each log places a ruled sample the census holds no finding for."""
-
-    TASK = SynthTask("probe", samples=4)
-    DROPPED = SynthTask("dropped", samples=2)
-    EARLY, LATER = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
-
-    @pytest.mark.parametrize(
-        ("asked", "broken", "archived", "expected"),
-        [
-            # the current log was read whole and holds no such failure
-            pytest.param("current", False, False, GONE, id="current, read whole"),
-            pytest.param("superseded", True, False, GONE, id="superseded"),
-            pytest.param("orphan", True, False, GONE, id="a task the run dropped"),
-            pytest.param("absent", False, False, GONE, id="no such log, all read"),
-            pytest.param("absent", True, True, GONE, id="in the archive"),
-            pytest.param(
-                "absent",
-                True,
-                False,
-                Placed(
-                    unknown=(
-                        "in no log that could be read, while broken.eval cannot be read"
-                    )
-                ),
-                id="in no log, one unreadable",
-            ),
-        ],
-    )
-    def test_a_sample_is_out_of_the_results_only_on_what_its_log_shows(
-        self,
-        asked: str,
-        broken: bool,
-        archived: bool,
-        expected: Placed,
-        tmp_path: Path,
-    ) -> None:
-        logs = {
-            "superseded": write_log(tmp_path, self.TASK, created=self.EARLY),
-            "current": write_log(tmp_path, self.TASK, created=self.LATER),
-            "orphan": write_log(tmp_path, self.DROPPED, created=self.EARLY),
-        }
-        ids = {name: eval_id(log) for name, log in logs.items()} | {"absent": "gone"}
-        if broken:
-            (tmp_path / "broken.eval").write_bytes(b"not a log")
-
-        detection = run(
-            tmp_path,
-            [self.TASK],
-            archived=frozenset({"gone"}) if archived else frozenset(),
-        )
-
-        ref = f"{ids[asked]}:1:1:uuid-1-1"
-        assert detection.sight.place("error", ref) == expected
-
-    @pytest.mark.parametrize("copy", ["2026-08-23T20-59-59+00-00", "2099-01-01"])
-    def test_two_copies_of_one_log_are_placed_by_the_copy_that_is_current(
-        self, copy: str, tmp_path: Path
-    ) -> None:
-        """A move interrupted between its copy and its delete leaves one log in two files. Whichever of them is read first, the log's samples are where the current copy is."""
-        log = write_log(tmp_path, self.TASK, created=self.LATER)
-        shutil.copy(log, tmp_path / f"{copy}_probe_copy.json")
-
-        detection = run(tmp_path, [self.TASK])
-
-        seen = detection.sight.logs[eval_id(log)]
-        assert seen.results and seen.task == self.TASK.identifier
-
-    def test_an_unfinished_current_log_may_still_hold_the_sample(
-        self, tmp_path: Path
-    ) -> None:
-        log = write_log(tmp_path, self.TASK, status="started")
-
-        detection = run(tmp_path, [self.TASK])
-
-        placed = detection.sight.place("error", f"{eval_id(log)}:1:1:uuid-1-1")
-        assert placed == Placed(
-            task=self.TASK.identifier,
-            unknown=f"in a log that has not finished ({log.name})",
         )

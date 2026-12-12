@@ -268,11 +268,9 @@ class ClassedLogs:
 
     samples: dict[str, SampleCounts] = field(default_factory=dict[str, SampleCounts])
     """Per settled log location: the samples its summaries hold. What gives an abandoned log its counts, since its header has none."""
-    whole: set[str] = field(default_factory=set[str])
-    """Locations of the logs whose every sample was classified: each settled log whose summaries read, this turn or on the turn the cache remembers. `instances` holds every instance such a log has, so a sample missing from them is not in the log. A running log is never here, even when its worker's error gate had it read: its instances are a memo that only grows."""
 
     uuids: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
-    """Per settled log location: the uuid of every sample its summaries hold. One entry for each log in `whole`. A sample keeps its uuid when a retry copies it into a new log, so this is what says whether a scan row recorded under another log is about a sample of this one (`_tend.coverage`)."""
+    """Per settled log location: the uuid of every sample its summaries hold. A sample keeps its uuid when a retry copies it into a new log, so this is what says whether a scan row recorded under another log is about a sample of this one (`_tend.coverage`)."""
 
 
 def classed_instances(
@@ -315,7 +313,6 @@ def classed_instances(
             out.instances.extend(entry.instances)
             out.zero[attempt.location] = entry.zero
             out.samples[attempt.location] = entry.samples
-            out.whole.add(attempt.location)
             out.uuids[attempt.location] = entry.uuids
     return out
 

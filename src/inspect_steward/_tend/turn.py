@@ -24,11 +24,10 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .._anomaly.applied import Applied, read_applied
+from .._anomaly.applied import read_applied
 from .._anomaly.fold import (
     Pending,
     UnwritableLog,
@@ -37,7 +36,7 @@ from .._anomaly.fold import (
     read_anomalies,
 )
 from .._anomaly.model import Anomalies, Outcome
-from .._evalset.archive import archive_dir, archive_log
+from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
     ClassedCache,
@@ -1245,15 +1244,13 @@ def _turn(
         findings=found.instances,
         memory_before=history.memory[-1] if history.memory else None,
         settled=settled_by_decision(decision.summary, history.acknowledged),
-        archived=_archived_evals(log_dir),
         uuids=sample_uuids,
     )
     # one set, two readers: the uuids a task's current log actually holds are
     # both what coverage counts its scanned samples by and the narrowing every
     # scan-shaped report needs -- and computing it twice is how the two come to
-    # disagree. Asked of the reader that places a ruled scan finding, so that
-    # is a third reader with the same answer
-    reused, unverified = reused_samples(observed, found, detection.sight.uuids)
+    # disagree
+    reused, unverified = reused_samples(observed, found, detection.uuids)
     if detection.unreadable or found.unreadable:
         # summaries damage joins the header damage on the item surface; the
         # summary's count was taken by reconcile before this read and stays a
@@ -1353,35 +1350,16 @@ def _turn(
         # baseline from before it
         plan = replace(plan, moves=[], proposals=[], lines=[])
 
-    def reported(
-        anomalies: Anomalies, applied: Applied
-    ) -> tuple[Dispositions, list[Caveat]]:
-        """The dispositions and the caveats over one state of the journal.
-
-        Folded together, for the table, the gate and the report: the marks not yet written are read off the applied fold, and the caveat that says *not yet written* must count the same samples the gate refuses over. Every re-read of the journal later in the turn folds both again, so the two never describe different states.
-        """
-        folded = dispositions(
-            detection.batches,
-            anomalies,
-            _current_locations(observed),
-            reused,
-            applied=applied,
-            sight=detection.sight,
-        )
-        listed = caveats(
-            anomalies,
-            history.acknowledged,
-            detection.batches,
-            display_keys(progress),
-            _current_locations(observed),
-            _cleared(observed),
-            reused,
-            marks=folded.marks,
-            sight=detection.sight,
-        )
-        return folded, listed
-
-    folded, listed = reported(anomalies, applied)
+    # the dispositions fold once, for the table, the gate and the caveats: the
+    # marks not yet written are read off the applied fold, and the caveat that
+    # says *pending* must count the same samples the gate refuses over
+    folded = dispositions(
+        detection.batches,
+        anomalies,
+        _current_locations(observed),
+        reused,
+        applied=applied,
+    )
 
     result = TendResult(
         summary=decision.summary,
@@ -1431,7 +1409,16 @@ def _turn(
         observed=observed,
         acknowledged=dict(history.acknowledged),
         current_logs=_current_locations(observed),
-        caveats=listed,
+        caveats=caveats(
+            anomalies,
+            history.acknowledged,
+            detection.batches,
+            display_keys(progress),
+            _current_locations(observed),
+            _cleared(observed),
+            reused,
+            folded.pending,
+        ),
         signature=history.signature,
         launched=history.launched,
     )
@@ -1509,9 +1496,16 @@ def _turn(
         # `utc_now()` here would make `ruling_applied.for` name a ruling the
         # journal does not contain, and the next turn would apply it again
         anomalies = read_anomalies(read_journal(workspace.journal).events)
-        folded, listed = reported(anomalies, applied)
         result = replace(
-            result, anomalies=anomalies, dispositions=folded, caveats=listed
+            result,
+            anomalies=anomalies,
+            dispositions=dispositions(
+                detection.batches,
+                anomalies,
+                _current_locations(observed),
+                reused,
+                applied=applied,
+            ),
         )
 
     # the executor: warm requeues and landed invalidations, applied against the
@@ -1534,7 +1528,6 @@ def _turn(
         acted=acted,
         reused=reused,
         paused=history.paused is not None,
-        sight=detection.sight,
     )
     retuned = _retune(workspace, plan, acted)
 
@@ -1552,8 +1545,16 @@ def _turn(
         history = replace(history, events=_reread(workspace, history.events))
         # and the marks with it: a runner's application lands between turns,
         # but a signoff's own tend must see what this turn's re-read holds
-        folded, listed = reported(anomalies, read_applied(history.events))
-        result = replace(result, dispositions=folded, caveats=listed)
+        result = replace(
+            result,
+            dispositions=dispositions(
+                detection.batches,
+                anomalies,
+                _current_locations(observed),
+                reused,
+                applied=read_applied(history.events),
+            ),
+        )
     result = _projected(
         replace(
             result,
@@ -2720,24 +2721,6 @@ def _findings(
             ),
             folded_at,
         )
-
-
-def _archived_evals(log_dir: str) -> Callable[[], frozenset[str]]:
-    """A reader of the eval id of every log in the run's archive, for placing a ruled sample (`placement.Sight.archived`).
-
-    The archive is not read on an ordinary turn. The reader is called only for a ruled sample whose log is not in the log directory while a file there cannot be read, where the archive is what says the sample's log is not that file. It reads the headers once however often it is called. A run with no archive has nothing in it, and a file in the archive whose header will not read names no log.
-    """
-
-    @cache
-    def read() -> frozenset[str]:
-        archived = observe_logs(archive_dir(log_dir))
-        return frozenset(
-            attempt.eval_id
-            for attempts in archived.attempts.values()
-            for attempt in attempts
-        )
-
-    return read
 
 
 def _current_locations(observed: ObservedTasks) -> dict[str, str]:
