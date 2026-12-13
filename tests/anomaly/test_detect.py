@@ -33,7 +33,7 @@ from inspect_steward._worker import (
     record_launched,
     resolve_inflight,
 )
-from inspect_steward._worker.live import LiveFleet, LiveTask
+from inspect_steward._worker.live import LiveFleet
 
 from .._logs import (
     SynthSample,
@@ -76,14 +76,13 @@ def run(
     workers_dir: Path | None = None,
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
-    fleet: LiveFleet | None = None,
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
     return detect(
         observe_tasks(synth_manifest(tasks), logs),
         logs,
         inflight or InFlight(),
-        fleet or LiveFleet(),
+        LiveFleet(),
         workers_dir=workers_dir or (log_dir / "workers"),
         cache=ClassedCache(),
         findings=findings,
@@ -788,27 +787,24 @@ class TestAbandoned:
         assert detection.writing == []
 
     @pytest.mark.parametrize(
-        ("started", "resumed", "unreadable", "reporting", "abandoned"),
+        ("started", "resumed", "unreadable", "abandoned"),
         [
             # nothing is running the creator
-            pytest.param(None, False, False, False, True, id="no worker"),
+            pytest.param(None, False, False, True, id="no worker"),
             # the worker that was spawned before the logs were created wrote them
-            pytest.param(BEFORE, False, False, False, False, id="its own worker"),
+            pytest.param(BEFORE, False, False, False, id="its own worker"),
             # a worker the record lost has no spawn instant to compare
-            pytest.param("", False, False, False, False, id="spawn instant unknown"),
+            pytest.param("", False, False, False, id="spawn instant unknown"),
             # a worker spawned after the log was created is a respawn, and it
             # did not write its predecessor's logs, whether or not it has
             # created its own yet
-            pytest.param(
-                BETWEEN, False, False, False, True, id="respawned, no log yet"
-            ),
-            pytest.param(BETWEEN, True, False, False, True, id="respawned, new log"),
+            pytest.param(BETWEEN, False, False, True, id="respawned, no log yet"),
+            pytest.param(BETWEEN, True, False, True, id="respawned, new log"),
             # a log's creation instant is kept to the second, so a worker spawned
             # within that second can have written it, and one spawned in the
             # next second cannot
             pytest.param(
                 "2026-08-23T19:00:00.900Z",
-                False,
                 False,
                 False,
                 False,
@@ -818,29 +814,23 @@ class TestAbandoned:
                 "2026-08-23T19:00:01.000Z",
                 False,
                 False,
-                False,
                 True,
                 id="spawned the next second",
             ),
             # an unrelated file that will not read changes neither answer
-            pytest.param(None, False, True, False, True, id="unreadable, no worker"),
-            pytest.param(
-                BEFORE, False, True, False, False, id="unreadable, own worker"
-            ),
-            # a worker reporting the dynamic task itself is writing its log
-            pytest.param(None, False, False, True, False, id="live row"),
+            pytest.param(None, False, True, True, id="unreadable, no worker"),
+            pytest.param(BEFORE, False, True, False, id="unreadable, own worker"),
         ],
     )
-    def test_a_log_is_abandoned_unless_something_shows_its_writer_alive(
+    def test_a_log_is_abandoned_unless_a_running_worker_can_have_written_it(
         self,
         tmp_path: Path,
         started: str | None,
         resumed: bool,
         unreadable: bool,
-        reporting: bool,
         abandoned: bool,
     ) -> None:
-        """What keeps an unfinished dynamic log from being abandoned is evidence about that log: a worker that can have written its creator's log, or a live row for the task. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
+        """What keeps an unfinished dynamic log from being abandoned is a running worker that can have written its creator's log. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
         self.killed(tmp_path)
         if resumed:
             write_log(
@@ -859,15 +849,6 @@ class TestAbandoned:
             tmp_path,
             [self.CREATOR],
             inflight=self.worker(started) if started is not None else None,
-            fleet=LiveFleet(
-                tasks={
-                    self.FED.identifier: LiveTask(
-                        pid=4242, identifier=self.FED.identifier
-                    )
-                }
-            )
-            if reporting
-            else None,
         )
 
         assert detection.writing == ([] if abandoned else [self.FED.identifier])
