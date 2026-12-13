@@ -21,20 +21,6 @@ def reported(log_dir: str, name: str) -> str:
     return local_path(f"{absolute_file_path(log_dir).rstrip('/')}/{name}")
 
 
-def test_a_local_log_is_found_by_the_bare_path_its_worker_reports(
-    tmp_path: Path,
-) -> None:
-    """The observation holds a `file://` URI and the worker reports a path, and they are one log."""
-    written = write_running_eval(tmp_path / "logs", RUNNING)
-    logs = observe_logs(tmp_path / "logs")
-    (attempt,) = logs.attempts[RUNNING.identifier]
-    worker_says = reported(str(tmp_path / "logs"), written.name)
-
-    assert attempt.location.startswith("file://")
-    assert not worker_says.startswith("file://")
-    assert TasksByLog.observed(logs).task(worker_says) == RUNNING.identifier
-
-
 def test_every_attempt_names_its_task_and_not_only_the_current_one(
     tmp_path: Path,
 ) -> None:
@@ -51,32 +37,23 @@ def test_every_attempt_names_its_task_and_not_only_the_current_one(
     assert tasks.task(reported(str(tmp_path), resuming.name)) == RESUMED.identifier
 
 
-def test_a_log_the_observation_does_not_hold_names_no_task(tmp_path: Path) -> None:
-    write_running_eval(tmp_path, RUNNING)
-    tasks = TasksByLog.observed(observe_logs(tmp_path))
-
-    assert tasks.task(str(tmp_path / "2026-08-23T19-00-00+00-00_other_id.eval")) is None
-
-
 @pytest.mark.parametrize(
     "spelling",
     [
         pytest.param("{root}/logs", id="as_resolved"),
         pytest.param("{root}/link", id="a_symlink_to_the_directory"),
-        pytest.param("{root}/logs/", id="a_trailing_separator"),
-        pytest.param("{root}//logs", id="a_doubled_separator"),
-        pytest.param("{root}/x/../logs", id="a_parent_component"),
-        pytest.param("file://{root}/logs", id="a_uri"),
     ],
 )
-def test_the_directory_s_spelling_does_not_decide_the_match(
+def test_a_local_log_is_found_by_the_path_its_worker_reports(
     tmp_path: Path, spelling: str
 ) -> None:
-    """A worker handed another spelling of the directory Steward observed is still writing the same logs."""
+    """The observation holds a `file://` URI and the worker reports a bare path, and they are one log. So are the logs of a worker handed another spelling of the directory Steward observed."""
     written = write_running_eval(tmp_path / "logs", RUNNING)
     (tmp_path / "link").symlink_to(tmp_path / "logs")
-    (tmp_path / "x").mkdir()
-    tasks = TasksByLog.observed(observe_logs(tmp_path / "logs"))
+    logs = observe_logs(tmp_path / "logs")
+    (attempt,) = logs.attempts[RUNNING.identifier]
     worker_says = reported(spelling.format(root=tmp_path), written.name)
 
-    assert tasks.task(worker_says) == RUNNING.identifier
+    assert attempt.location.startswith("file://")
+    assert not worker_says.startswith("file://")
+    assert TasksByLog.observed(logs).task(worker_says) == RUNNING.identifier

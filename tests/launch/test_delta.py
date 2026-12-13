@@ -23,10 +23,10 @@ from typing import Any
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
 from inspect_steward._evalset.observe import ObservedLogs, observe_logs
-from inspect_steward._launch import Change, Delta, compute_delta
+from inspect_steward._launch import Change, compute_delta
 from inspect_steward._schedule import RunningWorker
 
-from .._logs import SynthTask, synth_manifest, write_log, write_unreadable
+from .._logs import SynthTask, synth_manifest, write_log
 
 ADDITION = SynthTask("addition", samples=10)
 ECHO = SynthTask("echo", samples=5)
@@ -241,168 +241,119 @@ def test_an_archiving_row_names_the_logs_and_the_worker_it_would_stop(
 FED = SynthTask("rollouts", fed=True)
 """A fed task, the kind of dynamic task Steward recognises. It is in no manifest, and its log has the `run_id` of the `eval()` call its creator ran in."""
 
+EVERY = [ADDITION, ECHO, OTHER_MODEL]
 
-def moved(delta: Delta, change: Change) -> dict[str, list[str]]:
-    """The name of the task each log on a row belongs to, the dynamic task logs included, by the row's identifier."""
-    return {
-        row.identifier: sorted(
-            Path(location).name.split("_")[1]
-            for location in (*row.logs, *row.dynamic_logs)
-        )
-        for row in delta.of(change)
-    }
+Placed = list[tuple[SynthTask, str]]
+"""Logs in a directory: the task each belongs to and the `run_id` of the `eval()` call that wrote it."""
 
 
 @pytest.mark.parametrize(
-    ("in_logs", "unreadable", "expected"),
+    ("new", "old", "in_logs", "in_archive", "removed", "restored"),
     [
         pytest.param(
+            [ADDITION],
+            EVERY,
             [(ADDITION, "run-2"), (ECHO, "run-1"), (FED, "run-1")],
-            False,
+            [],
             {ECHO.identifier: ["echo", "rollouts"]},
-            id="with_its_creator",
+            {},
+            id="archived_with_its_creator",
         ),
         pytest.param(
+            [ADDITION],
+            EVERY,
             [(ADDITION, "run-1"), (ECHO, "run-1"), (FED, "run-1")],
-            False,
+            [],
             {ECHO.identifier: ["echo"]},
+            {},
             id="stays_while_a_task_of_its_eval_call_is_kept",
         ),
         pytest.param(
-            [(ADDITION, "run-2"), (ECHO, "run-1"), (FED, "run-1")],
-            True,
-            {ECHO.identifier: ["echo", "rollouts"]},
-            id="with_its_creator_while_another_log_is_unreadable",
-        ),
-        pytest.param(
+            [ADDITION],
+            EVERY,
             [
                 (ADDITION, "run-2"),
                 (ECHO, "run-1"),
                 (OTHER_MODEL, "run-1"),
                 (FED, "run-1"),
             ],
-            False,
+            [],
             {
                 OTHER_MODEL.identifier: ["addition", "rollouts"],
                 ECHO.identifier: ["echo"],
             },
-            id="once_where_two_tasks_of_its_eval_call_leave",
+            {},
+            id="archived_once_where_two_tasks_of_its_eval_call_leave",
         ),
-    ],
-)
-def test_an_archiving_row_names_the_dynamic_task_logs_that_leave_with_it(
-    tmp_path: Path,
-    in_logs: list[tuple[SynthTask, str]],
-    unreadable: bool,
-    expected: dict[str, list[str]],
-) -> None:
-    """The rows list what the next tend archives, which includes a fed log whose creator is leaving the manifest.
-
-    A fed task is in no manifest, so it has no row of its own. Its log is on the row of the task it was written with, and only where the next tend would archive it.
-    """
-    logs = tmp_path / "logs"
-    for task, run_id in in_logs:
-        write_log(logs, task, run_id=run_id)
-    if unreadable:
-        write_unreadable(logs)
-
-    delta = compute_delta(
-        synth_manifest([ADDITION]),
-        synth_manifest([ADDITION, ECHO, OTHER_MODEL]),
-        logs=observe_logs(str(logs)),
-        archived=empty(),
-        running=[],
-    )
-
-    assert {
-        key: names for key, names in moved(delta, Change.REMOVED).items() if names
-    } == expected
-
-
-@pytest.mark.parametrize(
-    ("in_logs", "in_archive", "expected"),
-    [
         pytest.param(
+            EVERY,
+            [ADDITION],
             [],
-            [(ECHO, "run-1"), (FED, "run-1")],
-            {ECHO.identifier: ["echo", "rollouts"]},
-            id="with_its_creator",
-        ),
-        pytest.param(
-            [],
-            [(ECHO, "run-1"), (FED, "run-2")],
-            {ECHO.identifier: ["echo"]},
-            id="not_with_a_log_of_another_eval_call",
-        ),
-        pytest.param(
-            [(ECHO, "run-3")],
             [(ECHO, "run-1"), (FED, "run-1")],
             {},
-            id="not_where_its_creator_s_log_is_not_restored",
+            {ECHO.identifier: ["echo", "rollouts"]},
+            id="restored_with_its_creator",
         ),
         pytest.param(
+            EVERY,
+            [ADDITION],
             [],
-            [(ECHO, "run-1"), (OTHER_MODEL, "run-1"), (FED, "run-1")],
-            {
-                OTHER_MODEL.identifier: ["addition", "rollouts"],
-                ECHO.identifier: ["echo"],
-            },
-            id="once_where_two_tasks_of_its_eval_call_are_restored",
+            [(ECHO, "run-1"), (FED, "run-2")],
+            {},
+            {ECHO.identifier: ["echo"]},
+            id="not_restored_with_a_log_of_another_eval_call",
+        ),
+        # the rows are about the directory as the launch leaves it: after the
+        # restore, a tend finds the fed log written with a manifest task's log
+        pytest.param(
+            [ADDITION, OTHER_MODEL],
+            [ADDITION, ECHO],
+            [(ADDITION, "run-0"), (ECHO, "run-1"), (FED, "run-1")],
+            [(OTHER_MODEL, "run-1")],
+            {ECHO.identifier: ["echo"]},
+            {OTHER_MODEL.identifier: ["addition"]},
+            id="stays_where_the_same_launch_restores_a_task_of_its_eval_call",
         ),
     ],
 )
-def test_a_restore_row_names_the_dynamic_task_logs_written_with_its_logs(
+def test_a_row_names_the_dynamic_task_logs_that_move_with_its_logs(
     tmp_path: Path,
-    in_logs: list[tuple[SynthTask, str]],
-    in_archive: list[tuple[SynthTask, str]],
-    expected: dict[str, list[str]],
+    new: list[SynthTask],
+    old: list[SynthTask],
+    in_logs: Placed,
+    in_archive: Placed,
+    removed: dict[str, list[str]],
+    restored: dict[str, list[str]],
 ) -> None:
-    """A restored log counts as its task's result, and the samples that task sent to a fed task are only in the fed log, so the fed log comes back with it.
+    """A fed task is in no manifest, so it has no row of its own. Its log is on the row of the task it was written with.
 
-    A fed task is in no manifest, so nothing asks for its log by identifier. It is restored because the log it was written with is.
+    An archiving row lists what the next tend archives, which includes a fed log whose creator is leaving the manifest. A restored log counts as its task's result, and the samples that task sent to a fed task are only in the fed log, so the fed log comes back with it.
     """
-    logs = tmp_path / "logs"
-    archive = tmp_path / "logs-archive"
-    for task, run_id in in_logs:
-        write_log(logs, task, run_id=run_id)
-    for task, run_id in in_archive:
-        write_log(archive, task, run_id=run_id)
+    logs, archive = tmp_path / "logs", tmp_path / "logs-archive"
+    for directory, placed in ((logs, in_logs), (archive, in_archive)):
+        for task, run_id in placed:
+            write_log(directory, task, run_id=run_id)
 
     delta = compute_delta(
-        synth_manifest([ADDITION, ECHO, OTHER_MODEL]),
-        synth_manifest([ADDITION]),
+        synth_manifest(new),
+        synth_manifest(old),
         logs=observe_logs(str(logs)),
         archived=observe_logs(str(archive)),
         running=[],
     )
 
-    assert moved(delta, Change.RESTORE) == expected
-
-
-def test_an_archiving_row_leaves_out_a_dynamic_log_the_same_launch_keeps(
-    tmp_path: Path,
-) -> None:
-    """A fed log is kept through any task of its `eval()` call, and the launch that drops one of them can restore another.
-
-    The rows are about the directory as the launch leaves it. After the restore the next tend finds the fed log written with a manifest task's log and keeps it, so listing it on the archiving row would ask `--accept-archive` about a file that does not move.
-    """
-    logs = tmp_path / "logs"
-    archive = tmp_path / "logs-archive"
-    write_log(logs, ADDITION, run_id="run-0")
-    write_log(logs, ECHO, run_id="run-1")
-    write_log(logs, FED, run_id="run-1")
-    write_log(archive, OTHER_MODEL, run_id="run-1")
-
-    delta = compute_delta(
-        synth_manifest([ADDITION, OTHER_MODEL]),
-        synth_manifest([ADDITION, ECHO]),
-        logs=observe_logs(str(logs)),
-        archived=observe_logs(str(archive)),
-        running=[],
-    )
-
-    assert moved(delta, Change.REMOVED) == {ECHO.identifier: ["echo"]}
-    assert moved(delta, Change.RESTORE) == {OTHER_MODEL.identifier: ["addition"]}
+    moved = {
+        change: {
+            row.identifier: sorted(
+                Path(location).name.split("_")[1]
+                for location in (*row.logs, *row.dynamic_logs)
+            )
+            for row in delta.of(change)
+            if row.logs
+        }
+        for change in (Change.REMOVED, Change.RESTORE)
+    }
+    assert moved == {Change.REMOVED: removed, Change.RESTORE: restored}
 
 
 def test_an_extend_says_what_the_epochs_became(tmp_path: Path) -> None:

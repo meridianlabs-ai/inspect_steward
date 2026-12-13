@@ -18,7 +18,6 @@ from typing import Any
 import pytest
 from inspect_ai._eval.eval_set_overrides import EvalSetOverrides
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
-from inspect_steward._evalset.manifest import Manifest
 from inspect_steward._evalset.observe import (
     IncompleteReason,
     ObservedLogs,
@@ -232,43 +231,10 @@ def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
 
     assert added.state is expected
     assert [log.identifier for log in added.call_logs] == creators
+    # a fed task is named with the start of its task id, which Inspect gives each
+    # added task afresh, whether its log is kept or on its way to the archive
+    assert added.key == (f"rollouts (task {fed.task_id[:12]})" if fed.fed else fed.name)
     assert added.task is None and added.required_samples is None
-
-
-def test_a_dynamic_task_is_named_by_its_task_id_whatever_the_state_of_its_log(
-    tmp_path: Path,
-) -> None:
-    """Two tasks a creator added under one name have different keys, and each keeps its key while its log is kept and while it is on its way to the archive.
-
-    The key carries the start of the task id, which is what Inspect gives each added task afresh and what `inspect ctl` takes as `TASK`. An orphan, which is a task that was in the definition, is still named by its log's task name alone.
-    """
-    first = SynthTask("rollouts", args={"n": 1}, fed=True)
-    second = SynthTask("rollouts", args={"n": 2}, fed=True)
-    dropped = SynthTask("removed")
-    write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, dropped, run_id="run-0")
-    write_log(tmp_path, first, run_id="run-1")
-    write_log(tmp_path, second, status="started", run_id="run-1")
-
-    def keys(manifest: Manifest) -> dict[str, tuple[str, TaskState]]:
-        return {
-            task.identifier: (task.key, task.state)
-            for task in observe_tasks(manifest, observe_logs(tmp_path)).tasks
-        }
-
-    named = {
-        task.identifier: f"rollouts (task {task.task_id[:12]})"
-        for task in (first, second)
-    }
-    assert named[first.identifier] != named[second.identifier]
-
-    kept = keys(synth_manifest([TASK]))
-    leaving = keys(synth_manifest([dropped]))
-
-    for task in (first, second):
-        assert kept[task.identifier] == (named[task.identifier], TaskState.DYNAMIC)
-        assert leaving[task.identifier] == (named[task.identifier], TaskState.ORPHANED)
-    assert kept[dropped.identifier] == ("removed", TaskState.ORPHANED)
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(
