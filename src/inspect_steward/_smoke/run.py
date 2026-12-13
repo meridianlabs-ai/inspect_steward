@@ -770,11 +770,7 @@ def failures(logs: ObservedLogs) -> tuple[tuple[str, ...], int]:
     Returns:
         One line per class — errored samples and operator-terminated ones alike — and the number of *errored* samples, which is the count that fails the rehearsal. A sample stopped by a message or token limit ran as designed and is reported without blocking.
     """
-    # no log is read as abandoned: a rehearsal classes the logs its workers
-    # finished, and the tasks whose workers died are reported by exit status
-    classed = classed_instances(
-        logs, errored_running=set(), cache=ClassedCache(), abandoned=frozenset()
-    )
+    classed = classed_instances(logs, errored_running=set(), cache=ClassedCache())
     errored = sum(1 for one in classed.instances if kind_of(one.class_key) == "error")
     return findings(classed.instances), errored
 

@@ -6,14 +6,13 @@ Every log here is a file `tests/_logs.py` wrote; no evals run.
 """
 
 import json
-from functools import partial
 from pathlib import Path
 
-from inspect_steward._evalset import instances
 from inspect_steward._evalset.instances import (
     CLASSED_VERSION,
     ClassedCache,
     Instance,
+    classed_instances,
     read_classed_cache,
     write_classed_cache,
 )
@@ -30,9 +29,6 @@ openai.APITimeoutError: Request timed out.
 """
 
 TIMEOUT_KEY = "error:openai.APITimeoutError@openai/_client.py:post"
-
-classed_instances = partial(instances.classed_instances, abandoned=frozenset())
-"""Classification with no log abandoned, which is every case but the one about an abandoned log."""
 
 
 def errored(id: str, *, epoch: int = 1) -> SynthSample:

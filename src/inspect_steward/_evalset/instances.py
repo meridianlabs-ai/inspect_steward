@@ -215,7 +215,7 @@ def classed_instances(
     *,
     errored_running: set[str],
     cache: ClassedCache,
-    abandoned: Set[str],
+    abandoned: Set[str] = frozenset(),
 ) -> ClassedLogs:
     """Classify every log's errored and operator-limited samples.
 
