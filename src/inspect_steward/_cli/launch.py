@@ -910,7 +910,7 @@ def delta_lines(delta: Delta, *, root: Path | None = None) -> list[str]:
                 else "more samples than before"
             )
         counts = [_plural(samples, "sample")]
-        if logs := sum(len(row.logs) + len(row.dynamic_logs) for row in rows):
+        if logs := sum(len(row.logs) for row in rows):
             counts.append(_plural(logs, "log"))
         if workers := sum(1 for row in rows if row.worker is not None):
             counts.append(f"{_plural(workers, 'worker')} stopped")

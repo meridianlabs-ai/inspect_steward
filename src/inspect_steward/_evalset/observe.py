@@ -7,7 +7,7 @@ The work splits at the filesystem boundary rather than at the manifest:
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
 
-**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task and does not record its creator, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So a dynamic task whose log has the `run_id` of a manifest task's log is `DYNAMIC`, not `ORPHANED`, and its observation carries the logs of its call (`TaskObservation.call_logs`), which archiving, signoff and a launch's restore read. A worker that runs several tasks makes one call for all of them, so a dynamic task's log then stays while any of those tasks is in the manifest with its log in the directory. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
+**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task and does not record its creator, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So a dynamic task whose log has the `run_id` of a manifest task's log is `DYNAMIC`, not `ORPHANED`, and its observation carries the logs of its call (`TaskObservation.call_logs`), which archiving and signoff read. A worker that runs several tasks makes one call for all of them, so a dynamic task's log then stays while any of those tasks is in the manifest with its log in the directory. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -16,8 +16,7 @@ Two properties are borrowed from the journal, because they are properties of any
 """
 
 import asyncio
-from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -219,20 +218,6 @@ class ObservedLogs:
             for attempts in self.attempts.values()
             for attempt in attempts
         ] + [log.location for log in self.unreadable]
-
-    def with_attempts(self, more: Iterable[LogAttempt]) -> "ObservedLogs":
-        """This directory as it would read with more logs in it, each kept under its own location.
-
-        How a launch observes the directory its restore will leave behind (`_launch.delta`), so that it and the tend that follows reach one verdict on every dynamic task's log. The unreadable files are this directory's own.
-        """
-        attempts = {
-            identifier: list(logs) for identifier, logs in self.attempts.items()
-        }
-        for attempt in more:
-            attempts.setdefault(attempt.identifier, []).append(attempt)
-        for logs in attempts.values():
-            logs.sort(key=lambda attempt: attempt.created, reverse=True)
-        return replace(self, attempts=attempts)
 
     def current(self, identifier: str) -> LogAttempt | None:
         """The attempt that counts for an identifier.
