@@ -130,11 +130,6 @@ def in_results(
     return bool(instance.uuid) and instance.uuid in held
 
 
-def sample_ref(eval_id: str, sample_id: str, epoch: int, uuid: str) -> str:
-    """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`. A log read and a scan row compose it for the same sample here, so a ruling on one covers the other."""
-    return f"{eval_id}:{sample_id}:{epoch}:{uuid}"
-
-
 @dataclass(frozen=True)
 class ClassedLog:
     """What one settled log classified to, keyed by what says it changed."""
@@ -406,7 +401,7 @@ def _instance(
     scores: dict[str, Any] | None = summary.scores
     return Instance(
         class_key=class_key,
-        ref=sample_ref(attempt.eval_id, str(summary.id), summary.epoch, uuid),
+        ref=f"{attempt.eval_id}:{summary.id}:{summary.epoch}:{uuid}",
         task=attempt.identifier,
         location=attempt.location,
         message=message[:MESSAGE_CAP],
@@ -593,7 +588,6 @@ __all__ = [
     "classed_instances",
     "in_results",
     "read_classed_cache",
-    "sample_ref",
     "sample_uuids",
     "write_classed_cache",
 ]
