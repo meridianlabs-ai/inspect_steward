@@ -848,7 +848,7 @@ def _finalize_scan(
     **What the finalize *returns* is kept, where it used to be dropped on the floor.** It is the only account of the scan that is taken after the prune, and the prune is what makes the difference: curation has just moved the superseded attempts out, so rows naming them are dropped here — which can lower coverage rather than raise it. The turn's own `coverage` was computed before all of that, so a signature drawn from it can record a census wider than the one that survived. Measured: 3 of 4 before, 0 of 4 after.
 
     Returns:
-        The blocker where the finalize failed, and what each scanner reviewed (`_reviewed`) where it worked. Neither where this run does not scan.
+        The blocker where the finalize or the count after it failed, and what each scanner reviewed (`_reviewed`) where both worked. Neither where this run does not scan.
     """
     material = result.scan
     if not scanned(result) or material is None:
@@ -885,7 +885,7 @@ def _reviewed(
 ) -> dict[str, int]:
     """Per scanner, how many of the samples in the run's results it reviewed.
 
-    **The finalize's own count, except beside a dynamic task.** The finalize drops every row whose sample is in no log left in the directory, and curation leaves the current log of each task, so the rows it counts are the run's results. A dynamic task's logs stay, with each superseded attempt written beside one (`curate.plan`), and the rows of their samples stay with them. So where the run has a dynamic task the count is taken by sample uuid, over the current log of each task in the manifest.
+    **The finalize's own count, except beside a dynamic task.** The finalize drops every row whose sample is in no log left in the directory, and curation leaves the current log of each task, so the rows it counts are the run's results. A dynamic task's logs stay, with each superseded attempt written beside one (`curate.plan`), and the rows of their samples stay with them. So where the run has a dynamic task the count is taken by sample uuid, over the current log of each task in the manifest. A read that fails there raises, and the caller refuses the signoff.
 
     Args:
         observed: The log directory as the gate's turn read it.
@@ -923,7 +923,7 @@ def _uncovered_exception(
 
     **Not a refusal, deliberately, and `gate` is where that argument lives** — briefly: nothing in Steward closes a coverage gap, several perfectly correct configurations produce one, and a flag every signoff has to carry is the same as no gate. So the operator signing is told the number and the number is recorded. That is the *explicit, durable* half; the decision is the signature itself.
 
-    **Read off the finalize rather than off the turn**, because the two disagree and only one of them is taken after the prune. Coverage on the turn was computed before curation moved the superseded attempts and before the finalize dropped the rows naming them, so it can be wider than the census that survived — 3 of 4 against an actual 0 of 4, measured on a fixture that does exactly this. Per scanner rather than intersected: it is what the finalize counts, it needs no second read of the directory, and it is the more useful sentence anyway — *which* scanner fell short is what somebody would go and look at.
+    **Read off the finalize rather than off the turn**, because the two disagree and only one of them is taken after the prune. Coverage on the turn was computed before curation moved the superseded attempts and before the finalize dropped the rows naming them, so it can be wider than the census that survived — 3 of 4 against an actual 0 of 4, measured on a fixture that does exactly this. Per scanner rather than intersected: it is what the finalize counts, it needs no second read of the directory in a run with no dynamic task, and it is the more useful sentence anyway — *which* scanner fell short is what somebody would go and look at.
 
     Args:
         result: The turn signed over, for the sample population the counts are against.

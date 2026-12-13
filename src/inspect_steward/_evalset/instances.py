@@ -142,8 +142,10 @@ class _LogEntry:
     """Whether every score in it converts to zero — the uniform-zero detector's confirming read, taken during the one summaries pass this log ever gets."""
 
     samples: int
+    """How many samples the read found. `total` and `completed` above are the header's, which has none where the eval did not finish."""
+
     errored: int
-    """How many samples the read found, and how many of them ended with an error. `total` and `completed` above are the header's, which has none where the eval did not finish."""
+    """How many of those samples ended with an error."""
 
 
 @dataclass

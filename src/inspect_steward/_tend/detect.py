@@ -17,7 +17,7 @@ Orphaned tasks are skipped whole — their logs are leaving, not failing — and
 """
 
 from collections.abc import Set
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .._anomaly.fold import TaskHealth
@@ -62,16 +62,18 @@ UNIFORM_ZERO_MIN = 10
 class Detection:
     """The census: every instance of every class observed this turn."""
 
-    batches: list[InstanceBatch]
+    batches: list[InstanceBatch] = field(default_factory=list[InstanceBatch])
     """One batch per class, sorted by class key."""
 
-    unreadable: list[UnreadableLog]
+    unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
-    writing: list[str]
+    writing: list[str] = field(default_factory=list[str])
     """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing: one that is not abandoned (`_unfinished`). The run's logs are still changing while there is one, so the signoff gate refuses."""
 
-    counts: dict[str, tuple[int, int]]
+    counts: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]]
+    )
     """Per log whose sample summaries were read whole, how many samples it holds and how many of them errored (`ClassedLogs.counts`): every finished log, and every abandoned one."""
 
 
@@ -169,19 +171,19 @@ def _unfinished(
 
 
 def _being_written(
-    attempt: LogAttempt, creators: tuple[LogAttempt, ...], inflight: InFlight
+    attempt: LogAttempt, call_logs: tuple[LogAttempt, ...], inflight: InFlight
 ) -> bool:
     """Whether a running worker can be the process that made the `eval()` call of a dynamic task's log.
 
-    It can if it was given the task of one of the log's creator logs from that call, and that creator log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
+    It can if it was given the task of one of the manifest tasks' logs from that call (`call_logs`), and that log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
 
     A worker whose spawn instant is not known (`RunningWorker.started` empty) counts as able to have written any log of its tasks. So a log its predecessor left unfinished reads as being written for as long as that worker runs, and as abandoned again once it is gone.
     """
     return any(
-        creator.identifier in worker.identifiers
-        and not _created_before(creator, worker.started)
-        for creator in creators
-        if creator.run_id == attempt.run_id
+        log.identifier in worker.identifiers
+        and not _created_before(log, worker.started)
+        for log in call_logs
+        if log.run_id == attempt.run_id
         for worker in inflight.running
     )
 
