@@ -413,7 +413,7 @@ class TestRule:
             said = " ".join(output.split())
             assert code != 0
             assert "its samples are in a dynamic task (rollouts)" in said
-            assert said.endswith("— score and dismiss are the answers that fit")
+            assert said.endswith("— score and dismiss are answers that fit")
             assert recorded == []
         else:
             assert code == 0, output
