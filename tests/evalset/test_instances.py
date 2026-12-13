@@ -236,7 +236,7 @@ def test_uniform_zero_confirms_and_mixed_scores_do_not(tmp_path: Path) -> None:
         observe_logs(tmp_path), errored_running=set(), cache=ClassedCache()
     )
 
-    by_task = {location: entry.zero for location, entry in classed.logs.items()}
+    by_task = {location: flag for location, flag in classed.zero.items()}
     assert [flag for location, flag in by_task.items() if "zeros" in location] == [True]
     assert [flag for location, flag in by_task.items() if "mixed" in location] == [
         False
@@ -267,8 +267,9 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     assert set(loaded.logs) == set(cache.logs)
     entry, original = next(iter(loaded.logs.values())), next(iter(cache.logs.values()))
     assert entry == original
-    # the uuid of every sample in the log, which scan coverage counts by
-    assert entry.uuids == {sample.uuid for sample in samples}
+    # how many samples the read found and how many of them errored, which the
+    # row of a dynamic task's log shows where its header has no counts
+    assert (entry.samples, entry.errored) == (2, 1)
 
     written = path.read_text(encoding="utf-8")
     path.write_text(
@@ -277,11 +278,10 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     )
     assert read_classed_cache(path).logs == {}
 
-    # an entry that holds no sample uuids is not used either: its log is read
-    # again, so nothing meets a settled log whose uuids are missing
+    # an entry without those counts is not used either: its log is read again
     document = json.loads(written)
     for record in document["logs"].values():
-        del record["uuids"]
+        del record["samples"]
     path.write_text(json.dumps(document), encoding="utf-8")
     assert read_classed_cache(path).logs == {}
 

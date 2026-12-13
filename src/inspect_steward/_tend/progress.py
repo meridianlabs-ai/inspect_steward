@@ -19,7 +19,6 @@ from inspect_ai.log import EvalMetric, EvalResults, EvalScore, HeadlineMetric
 from inspect_ai.log._headline import resolve_headline_metric
 
 from .._evalset.display import KeyParts, ShortKeys, shorten_keys
-from .._evalset.instances import ClassedLog
 from .._evalset.observe import (
     LogAttempt,
     ObservedTasks,
@@ -194,7 +193,7 @@ def task_progress(
     observed: ObservedTasks,
     fleet: LiveFleet,
     coverage: Mapping[str, TaskCoverage] | None = None,
-    classed: Mapping[str, ClassedLog] | None = None,
+    read: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[TaskProgress]:
     """One row per task, in manifest order then orphans.
 
@@ -202,7 +201,7 @@ def task_progress(
         observed: The log directory read against the manifest.
         fleet: What the running workers reported, empty when none are.
         coverage: Per task, how many of its landed samples the scanners reached. Omitted for a run that scans nothing, which is what takes the column off the table.
-        classed: Per log whose sample summaries were read whole, what that read kept (`Detection.logs`). An abandoned log never wrote the counts into its header and has no worker to report them, so its row takes them from here.
+        read: Per log whose sample summaries were read whole, how many samples it holds and how many of them errored (`Detection.counts`). An abandoned log never wrote the counts into its header and has no worker to report them, so its row takes them from here.
 
     Returns:
         A row per observed task.
@@ -212,7 +211,7 @@ def task_progress(
             task,
             fleet.tasks.get(task.identifier),
             (coverage or {}).get(task.identifier),
-            classed or {},
+            read or {},
         )
         for task in observed.tasks
     ]
@@ -349,7 +348,7 @@ def _row(
     task: TaskObservation,
     live: LiveTask | None,
     scanned: TaskCoverage | None,
-    classed: Mapping[str, ClassedLog],
+    read: Mapping[str, tuple[int, int]],
 ) -> TaskProgress:
     attempt = task.current
     answered = live is not None and live.unavailable is None
@@ -357,9 +356,7 @@ def _row(
     # finished and still lists has its final counts and nothing in flight
     running = live is not None and live.running
 
-    completed, total, errored = _counts(
-        task, attempt, live if answered else None, classed
-    )
+    completed, total, errored = _counts(task, attempt, live if answered else None, read)
     headline, headline_name, interim = _headline(attempt, live if answered else None)
     name, solver, model = _key_parts(task)
     return TaskProgress(
@@ -417,13 +414,13 @@ def _counts(
     task: TaskObservation,
     attempt: LogAttempt | None,
     live: LiveTask | None,
-    classed: Mapping[str, ClassedLog],
+    read: Mapping[str, tuple[int, int]],
 ) -> tuple[int, int, int]:
     """Completed, total, and errored samples — from the worker when there is one.
 
     A running worker's own count is ahead of its log, which is buffered, so it wins wherever it exists. The manifest's `required_samples` is the denominator of last resort, because a task that has never run has no log to ask and its total is still known.
 
-    An abandoned log has neither source: its header was never given its counts and nothing is running it. It is the one unfinished log that is read whole (`classed`), and its counts are the samples that read found, which are the samples its errors were classed from, so the row and the failure table are about the same samples.
+    An abandoned log has neither source: its header was never given its counts and nothing is running it. It is the one unfinished log that is read whole (`read`), and its counts are the samples that read found, which are the samples its errors were classed from, so the row and the failure table are about the same samples.
     """
     # an orphan has no manifest row and so no required count -- its log is the
     # only thing that knows how big it was
@@ -431,10 +428,9 @@ def _counts(
     if live is not None and live.samples.total:
         return live.samples.completed, live.samples.total, live.samples.errored
     if attempt is not None:
-        read = classed.get(attempt.location)
-        if attempt.status == "started" and read is not None:
-            total = len(read.uuids)
-            return total - read.errored, total, read.errored
+        if attempt.status == "started" and attempt.location in read:
+            samples, errored = read[attempt.location]
+            return samples - errored, samples, errored
         return (
             attempt.completed_samples,
             attempt.total_samples or required,
