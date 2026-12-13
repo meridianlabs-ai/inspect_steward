@@ -4,7 +4,7 @@ This is the projection half of step 23 — the `absorb` step (`_anomaly.fold`) d
 
 Six signatures, each read at the cheapest tier that can answer it:
 
-- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). Every one of these read out of a dynamic task's log is in a class of its own, whose key ends in `:dynamic` (`error:{type}@{frame}:dynamic`, `limit:operator:dynamic`), because Steward cannot re-run or zero a sample of a dynamic task and a ruling applies to a whole class (`_evalset.classify.dynamic_class`).
+- `error:{type}@{frame}` and `limit:operator` — sample-level, from `classed_instances`' summaries and single-sample reads (`_evalset.instances`). Every one of these read out of a dynamic task's log is in a class of its own, whose key ends in `:dynamic` (`error:{type}@{frame}:dynamic`, `limit:operator:dynamic`), because Steward cannot re-run, zero or exclude a sample of a dynamic task and a ruling applies to a whole class (`_evalset.classify.dynamic_class`).
 - `task:error[:{type}@{frame}]` — a log that finished `status="error"`, classed from the header's own error, no new read.
 - `task:vanished` — a started log whose worker is gone. The log's contents do not discriminate an OOM from a lost host, so the class does not pretend to.
 - `task:no-log[-exit:{type}@{frame}]` — a departed worker that left no log at all. The only evidence is its output tail, so the tail is what classes it (the exit-status sentry was considered and rejected: tail-only, no spawn changes).
@@ -121,11 +121,6 @@ def detect(
         else instance
         for instance in classed.instances
     ]
-    # every class read out of a dynamic task's log, and no other class: no
-    # other signature below is composed for a dynamic task
-    dynamic = {
-        instance.class_key for instance in instances if instance.task in dynamic_tasks
-    }
     context = _memory_context(memory_before)
     instances.extend(
         _task_failures(
@@ -139,7 +134,7 @@ def detect(
     instances.extend(findings or [])
 
     return Detection(
-        batches=_batched(instances, dynamic),
+        batches=_batched(instances, dynamic_tasks),
         unreadable=classed.unreadable,
         writing=writing,
         counts=classed.counts,
@@ -175,7 +170,7 @@ def _being_written(
 ) -> bool:
     """Whether a running worker can be the process that made the `eval()` call of a dynamic task's log.
 
-    It can if it was given the task of one of the manifest tasks' logs from that call (`call_logs`), and that log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
+    It can if it was given the task of one of the manifest tasks' logs from that call (`call_logs`), and that log was not created before the worker was spawned. A process starts only logs created after it was spawned, and the copy Inspect writes when it recovers a crashed log keeps that log's creation time and `run_id`, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
 
     A worker whose spawn instant is not known (`RunningWorker.started` empty) counts as able to have written any log of its tasks. So a log its predecessor left unfinished reads as being written for as long as that worker runs, and as abandoned again once it is gone.
     """
@@ -419,7 +414,7 @@ def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Insta
 
 
 def _batched(instances: list[Instance], dynamic: Set[str]) -> list[InstanceBatch]:
-    """One batch per class. `dynamic` holds the keys of the classes of dynamic tasks' samples."""
+    """One batch per class. `dynamic` holds the identifiers of the dynamic tasks, whose samples are in classes of their own."""
     grouped: dict[str, list[Instance]] = {}
     for instance in instances:
         grouped.setdefault(instance.class_key, []).append(instance)
@@ -430,7 +425,7 @@ def _batched(instances: list[Instance], dynamic: Set[str]) -> list[InstanceBatch
             # eager by design: one substrate-flagged instance colours the class
             substrate=any(instance.substrate for instance in listed),
             instances=tuple(listed),
-            dynamic=class_key in dynamic,
+            dynamic=any(instance.task in dynamic for instance in listed),
         )
         for class_key, listed in sorted(grouped.items())
     ]

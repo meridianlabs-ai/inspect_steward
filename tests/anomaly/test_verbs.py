@@ -419,6 +419,30 @@ class TestRule:
             assert code == 0, output
             assert len(recorded) == 1
 
+    def test_a_refusal_for_an_operator_limit_names_accept_among_the_answers(
+        self, workspace: Workspace
+    ) -> None:
+        rollouts = SynthTask("rollouts", fed=True)
+        write_log(workspace.logs, rollouts)
+        key = "limit:operator:dynamic"
+        opened(
+            workspace,
+            key,
+            count=1,
+            kind="limit",
+            tasks=[rollouts.identifier],
+            dynamic=True,
+        )
+
+        code, output = run(
+            "rule", key, "--disposition", "exclude", "--by", "kaia", "--reason", "x"
+        )
+
+        assert code != 0
+        assert " ".join(output.split()).endswith(
+            "— score, accept (with --effect) and dismiss are answers that fit"
+        )
+
     def test_a_refusal_names_three_dynamic_tasks_and_counts_the_rest(
         self, workspace: Workspace
     ) -> None:

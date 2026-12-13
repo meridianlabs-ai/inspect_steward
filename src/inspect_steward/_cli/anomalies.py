@@ -91,12 +91,17 @@ def refuse_for_dynamic_tasks(
             tasks = some_tasks(
                 [named.get(task, task) for task in anomaly.evidence.tasks]
             )
+            fit = (
+                "score, accept (with --effect) and dismiss"
+                if anomaly.kind == "limit"
+                else "score and dismiss"
+            )
             raise click.ClickException(
                 f"{decided.value} is refused for {anomaly.class_key}: its "
                 f"samples are in a dynamic task ({tasks}), which was added "
                 f"while the run was running and is not in the run's "
                 f"definition, and Steward {only[decided]} of a task in the "
-                f"definition — score and dismiss are answers that fit"
+                f"definition — {fit} are answers that fit"
             )
 
 
@@ -199,24 +204,18 @@ def open_class(
         click.ClickException: If the token names a settled class, saying who ruled it and listing the open classes whose key begins with its key; if it names no class, listing the open ones; or if it names more than one (`match_class`).
     """
     keys = open_classes(anomalies)
-    exact = [
-        anomaly
-        for anomaly in anomalies.settled
-        if anomaly.class_key == token and anomaly.ruling is not None
-    ]
-    if exact and token not in keys:
-        ruling = max(exact, key=lambda anomaly: anomaly.generation).ruling
-    else:
+    ruled = {one.class_key for one in anomalies.settled if one.ruling is not None}
+    if token in keys or token not in ruled:
         matched = match_class(keys, token)
         if matched is not None:
             return matched
-        ruling = settled_ruling(anomalies, token)
+    ruling = settled_ruling(anomalies, token)
     if ruling is None:
         shown = "\n".join(listed(keys)) if keys else "  (none are open)"
         raise click.ClickException(
             f"no open class matches '{token}' — open now:\n{shown}"
         )
-    longer = [key for key in keys if key.startswith(f"{token}:")]
+    longer = [key for key in keys if key.startswith(token)]
     raise click.ClickException(
         f"'{token}' is already settled — ruled {ruling.disposition.value} "
         f"by {ruling.by} at {ruling.ts}{settled(ruling)}"

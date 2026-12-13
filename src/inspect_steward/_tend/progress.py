@@ -107,7 +107,7 @@ class TaskProgress:
     name: str | None = None
     solver: str | None = None
     model: str | None = None
-    """The key still in pieces, so shortening does not have to parse back out of a string it built. From the manifest row for a task in the definition. A dynamic task has no manifest row, and its name and model are its log's (`LogAttempt.task`, `LogAttempt.model`). `None` for an orphan."""
+    """The key still in pieces, so shortening does not have to parse back out of a string it built. From the manifest row for a task in the definition. A dynamic task has no manifest row, and its name and model are its log's (`LogAttempt.task`, `LogAttempt.model`). `None` for any other orphan."""
 
     state: TaskState = TaskState.MISSING
     identifier: str = ""
@@ -389,7 +389,7 @@ def _key_parts(task: TaskObservation) -> tuple[str | None, str | None, str | Non
 
     **From its log for a dynamic task**, which has no manifest row. The log header records the name and the model the task ran under, and that model is a fact about the row like any other row's: a dynamic task runs under its creator's model unless it sets its own. So a run whose tasks and dynamic tasks all ran under one model still has one model to name under its tables, and a dynamic task that ran under another is a row that does not share it.
 
-    An orphan's row has none of the three.
+    An orphan's row has none of the three, unless its log is a dynamic task's, which has its log's.
     """
     if task.task is not None:
         return (

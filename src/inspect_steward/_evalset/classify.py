@@ -160,7 +160,7 @@ Detected and journalled like every class, and **surfaced only at adjudication**:
 def dynamic_class(class_key: str) -> str:
     """The class a sample-level failure is in when its sample belongs to a dynamic task.
 
-    A ruling applies to a whole class, and Steward can act on a sample of a dynamic task in fewer ways than on a sample of a manifest task: it cannot re-run it or run its scorer for a zero. So what Steward can do with a sample is part of the class's identity, for every class read out of a log: the same failure is one class over the manifest's tasks and another over dynamic tasks, and neither holds a sample of the other. The kind (`kind_of`) is unchanged, so everything decided by kind treats the two alike.
+    A ruling applies to a whole class, and Steward can act on a sample of a dynamic task in fewer ways than on a sample of a manifest task: it cannot re-run it, run its scorer for a zero or write an exclusion for it. So what Steward can do with a sample is part of the class's identity, for every class read out of a log: the same failure is one class over the manifest's tasks and another over dynamic tasks, and neither holds a sample of the other. The kind (`kind_of`) is unchanged, so everything decided by kind treats the two alike.
 
     The key says which class it is; it is not parsed to learn that. A function named `dynamic` gives a manifest task's error a key with the same ending, so the fact travels beside the key (`InstanceBatch.dynamic`, `Anomaly.dynamic`).
 

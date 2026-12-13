@@ -324,7 +324,7 @@ class TaskObservation:
     """Samples × epochs the manifest calls for (`None` for a dynamic task and for an orphan)."""
 
     call_logs: tuple[LogAttempt, ...] = ()
-    """For a dynamic task, every log of a task that is not dynamic that the same `eval()` call wrote, oldest first. Its creator's log is one of them. Empty for any other task.
+    """For a dynamic task, every log of a task that is not dynamic that the same `eval()` call wrote. Its creator's log is one of them while that log can be read. Empty for any other task.
 
     A dynamic task's log is kept while one of these is a manifest task's log, and each of them that is a superseded attempt stays in the signed directory with it (`_signoff.curate`).
     """
@@ -500,10 +500,7 @@ def _observe_unnamed(
     run_ids = {
         attempt.run_id for attempt in logs.attempts[identifier] if attempt.dynamic
     }
-    call_logs = sorted(
-        (log for run_id in run_ids for log in by_run.get(run_id, ())),
-        key=lambda log: (log.created, log.location),
-    )
+    call_logs = [log for run_id in sorted(run_ids) for log in by_run.get(run_id, ())]
     return TaskObservation(
         identifier=identifier,
         state=(

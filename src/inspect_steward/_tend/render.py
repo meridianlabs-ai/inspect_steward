@@ -475,7 +475,7 @@ def _progress(result: "TendResult") -> list[str]:
     # attend to
     lines = ["### tasks", "", *pipe_table(tuple(header), body)]
     totals = fleet_totals(result.progress)
-    if totals is not None and any(dynamic_mark(row) for row in rows):
+    if totals is not None and result.progress.dynamic:
         lines += ["", totals]
 
     notes: list[str] = []

@@ -131,7 +131,7 @@ class RunningWorker:
     started: str = ""
     """When the spawn began, from the in-flight record, or empty for a worker the record does not hold.
 
-    What says which logs this process can have written: every log of an attempt is created after the process that runs it was spawned. A worker respawned for a task therefore did not write the logs its predecessor left, however new they are (`_tend.detect`).
+    What says which logs this process can have written: every log an attempt starts is created after the process that runs it was spawned, and the copy Inspect writes when it recovers a crashed log keeps that log's creation time. A worker respawned for a task therefore did not write the logs its predecessor left, however new they are (`_tend.detect`).
     """
 
 
@@ -298,7 +298,7 @@ class Summary:
     """Identifiers left alone because respawning them has stopped accomplishing anything (`_stalled`). Work that needs an operator, and the one thing in this summary nothing mechanical will resolve."""
 
     orphans: list[str]
-    """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running."""
+    """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running and any dynamic task's log that waits (`_waits`)."""
 
     orphans_running: list[str]
     """Orphaned identifiers that still have a live worker. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act."""
