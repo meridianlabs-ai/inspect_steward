@@ -69,7 +69,7 @@ preauthorized:
   'error:ReadTimeout@*': rerun
 ```
 
-When a new class matches a pattern, the tend records a ruling with `by: policy` naming the pattern and applies it in the same turn. No anomaly ruling is pre-authorized by default, and if a pre-authorized re-run fails, the pattern stops matching that class until an operator has looked. A pattern also matches the same failure in a dynamic task, whose class key ends in `:dynamic`, and a pattern that grants `rerun`, `exclude` or `zero` is skipped for it.
+When a new class matches a pattern, the tend records a ruling with `by: policy` naming the pattern and applies it in the same turn. No anomaly ruling is pre-authorized by default, and if a pre-authorized re-run fails, the pattern stops matching that class until an operator has looked. A pattern covers a class of a dynamic task's samples only if it matches that class's key, which ends in `:dynamic`: `limit:operator*` does and `limit:operator` does not. A pattern that grants `rerun`, `exclude` or `zero` is skipped for such a class.
 
 Anything more nuanced than a pattern goes in `policies:` as prose, which your agent applies when one is in session:
 
