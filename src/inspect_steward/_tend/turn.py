@@ -33,7 +33,6 @@ from .._anomaly.model import Anomalies
 from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
-    ClassedCache,
     ClassedLog,
     read_classed_cache,
     sample_uuids,
@@ -2687,59 +2686,6 @@ def reused_samples(
             if (uuids := sample_uuids(current.location)) is not None:
                 reused[task.identifier] = uuids
     return reused
-
-
-def scan_coverage(
-    observed: ObservedTasks,
-    scan_dir: str,
-    scanners: tuple[str, ...],
-    classed: ClassedCache,
-) -> tuple[Coverage, list[UnreadableLog]]:
-    """The run's scan coverage, counted from the scan directory as it stands now, and every file the count could not read.
-
-    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows, so the turn's own figure, taken before it, can be behind. The count is the turn's own (`reused_samples`, `coverage`), with each log's sample uuids taken from the classification cache that turn wrote.
-
-    Args:
-        observed: The observation the turn before the finalize read. Signoff's curation has moved superseded attempts out of the directory since, and the count does not depend on that: the current log of a task is never moved, and a row is counted by the uuid of its sample, whichever log it names.
-        scan_dir: The run's scan directory.
-        scanners: The scanner names this run records under.
-        classed: The classification cache as that turn left it (`_evalset.instances.read_classed_cache`).
-
-    Returns:
-        The coverage, and one entry for each file that would not read: a scanner's results, or the current log of a task whose coverage is unknown without it. The caller decides what an unread file means before it records anything.
-    """
-    found = scan_findings(scan_dir, scanners=scanners, attempts=scan_attempts(observed))
-    current = {
-        task.identifier: task.current
-        for task in observed.counted
-        if task.current is not None
-    }
-    kept = {
-        attempt.location: entry
-        for attempt in current.values()
-        if (entry := classed.get(attempt)) is not None
-    }
-    covered = coverage(
-        observed,
-        found.answered,
-        reused=reused_samples(observed, found, kept),
-        unread=found.unread,
-        scanning=True,
-    )
-    return (
-        covered,
-        [
-            *found.unreadable,
-            *(
-                UnreadableLog(
-                    location=current[identifier].location,
-                    reason="its sample summaries could not be read",
-                    what="a task's current log",
-                )
-                for identifier in covered.unverified
-            ),
-        ],
-    )
 
 
 def _cleared(observed: ObservedTasks) -> set[str]:
