@@ -377,11 +377,6 @@ class ObservedTasks:
     def by_state(self, state: TaskState) -> list[TaskObservation]:
         return [task for task in self.tasks if task.state == state]
 
-    @property
-    def counted(self) -> list[TaskObservation]:
-        """The manifest's tasks, in manifest order."""
-        return [task for task in self.tasks if task.task is not None]
-
 
 async def observe_logs_async(
     log_dir: str | Path,

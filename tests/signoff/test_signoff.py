@@ -14,7 +14,6 @@ import pytest
 from click.testing import CliRunner
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.archive import archive_dir
-from inspect_steward._evalset.instances import ClassedCache
 from inspect_steward._evalset.manifest import write_manifest
 from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
 from inspect_steward._signoff import (
@@ -627,21 +626,6 @@ def test_a_paused_run_curates_the_orphans_its_tends_left_behind(
     assert len(list(Path(archive_dir(str(workspace.logs))).iterdir())) == 1
 
 
-def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
-    tmp_path: Path,
-) -> None:
-    """The turn inside signoff archives an orphan's log after it has observed the directory, so curation is not asked to move it again."""
-    workspace = done(tmp_path)
-    orphan = write_log(workspace.logs, SynthTask("dropped", samples=5))
-
-    result = sign(workspace)
-
-    assert result.signature is not None
-    assert not orphan.exists()
-    assert result.warnings == []
-    assert result.curated is not None and result.curated.failures == []
-
-
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 
@@ -992,20 +976,6 @@ def scanned_run(
     return workspace
 
 
-def acknowledge(workspace: Workspace, name: str) -> None:
-    """Record an operator's acknowledgment of one file that will not read."""
-    append_event(
-        workspace.journal,
-        ACKNOWLEDGED,
-        id=f"unreadable:{name}",
-        kind=UNREADABLE,
-        subject=name,
-        summary="could not be read",
-        by="operator",
-        reason="the numbers stand without it",
-    )
-
-
 def test_signing_folds_the_last_rows_and_marks_the_scan_complete(
     tmp_path: Path,
 ) -> None:
@@ -1103,9 +1073,9 @@ def test_a_finding_the_terminal_fold_uncovers_un_signs_the_signature(
 def test_an_unreadable_result_the_finalize_leaves_behind_is_not_signed_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The other thing the terminal fold can reveal, and no signature is recorded over it.
+    """The other thing the terminal fold can reveal, and the signature stands over neither.
 
-    Results that will not read after the fold are a hole the gate never saw, and how much of the run that scanner reviewed is unknown. The count is taken before the signature is recorded, so the refusal leaves nothing to un-sign.
+    A window that opens un-signs the run and is caught by `signed_off` alone; results that will not read leave the signature standing and the run reading signed, with a hole in it nobody would ever be shown. One reason a run cannot be signed is every reason, so the gate is asked again rather than one predicate of it.
     """
     import importlib
 
@@ -1125,10 +1095,8 @@ def test_an_unreadable_result_the_finalize_leaves_behind_is_not_signed_over(
     monkeypatch.setattr(module, "finalize_scan", damages)
     result = sign(workspace)
 
-    assert kinds(result) == [UNFINALIZED]
-    assert "scoring_integrity.parquet" in result.blockers[0].summary
+    assert kinds(result) == [UNSIGNED, UNREAD]
     assert result.signature is None
-    assert read_signoff(read_journal(workspace.journal).events) is None
     assert result.disarmed is None
 
 
@@ -1368,129 +1336,72 @@ class TestTheCoverageTheSignatureWasTakenOver:
         assert result.signature is not None
         assert result.signature.exceptions == ()
 
-    def test_a_task_whose_coverage_could_not_be_checked_is_named(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # which samples are in the results is not known while the task's log
-        # will not give them up. The gate refuses over that log until an
-        # operator names it, and the signature then says the task is in
-        # neither number
-        from ..anomaly.test_scan_items import unreadable_summaries
-
-        workspace = scanned_run(tmp_path)
-        (log,) = logs(workspace)
-        unreadable_summaries(monkeypatch, log)
-
-        refused = sign(workspace)
-        acknowledge(workspace, log.name)
-        result = sign(workspace)
-
-        assert kinds(refused) == [UNREAD]
-        assert result.signature is not None
-        assert result.signature.exceptions == (
-            log.name,
-            "scan coverage: could not be checked for 1 task whose current log "
-            "would not read",
-        )
-
-    def test_results_an_operator_acknowledged_are_signed_over_as_unread(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # what the scanner reviewed is unknown, and the signature says that and
-        # never *reviewed 0*, which would be a statement about rows nobody read
-        workspace = scanned_run(tmp_path)
-
-        def times_out(parquet: Any, wanted: Any) -> Any:
-            raise TimeoutError("the object store timed out reading one file")
-
-        monkeypatch.setattr("inspect_steward._scan.findings.read_columns", times_out)
-        turn(workspace)
-        acknowledge(workspace, "scoring_integrity.parquet")
-
-        result = sign(workspace)
-
-        assert result.signature is not None
-        assert (
-            "scan coverage: the results of scoring_integrity could not be read"
-            in result.signature.exceptions
-        )
-        assert not any("reviewed" in one for one in result.signature.exceptions)
-
-    @pytest.mark.parametrize(
-        "cached", [True, False], ids=["kept_by_the_turn", "not_kept"]
-    )
-    def test_a_log_the_count_cannot_read_refuses_unless_the_turn_kept_its_samples(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
-    ) -> None:
-        """The count after the last fold takes a log's sample uuids from the turn's classification cache, and reads the log only where the cache has none. A log it then cannot read is a hole the gate never saw: nothing is signed, and the signoff run again counts the samples."""
-        workspace = scanned_run(tmp_path, retry="reused")
-        retry = logs(workspace)[-1]
-
-        def unwritten(path: Path, cache: ClassedCache) -> None:
-            return None
-
-        def unreadable(location: str) -> frozenset[str] | None:
-            return None
-
-        if not cached:
-            monkeypatch.setattr(
-                "inspect_steward._tend.turn.write_classed_cache", unwritten
-            )
-        with monkeypatch.context() as failing:
-            failing.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
-            first = sign(workspace)
-
-        if cached:
-            assert first.signature is not None and first.signature.exceptions == ()
-        else:
-            again = sign(workspace)
-            assert kinds(first) == [UNFINALIZED]
-            assert retry.name in first.blockers[0].summary
-            assert first.signature is None
-            assert again.signature is not None and again.signature.exceptions == ()
-
     NOTHING_REVIEWED = (
         "scan coverage: of 4 transcripts, scoring_integrity reviewed 0",
     )
 
     @pytest.mark.parametrize(
-        ("scanned", "retry", "fed", "exceptions"),
+        ("retry", "fed", "exceptions"),
         [
             # a retry ran every sample again, so nothing in the current log is
             # scanned. The first attempt stays in the directory beside the
             # dynamic task's log, and so do its scan rows
-            pytest.param(4, "reran", "unscanned", NOTHING_REVIEWED, id="kept_attempt"),
+            pytest.param("reran", "unscanned", NOTHING_REVIEWED, id="kept_attempt"),
+            # a retry reused every sample: each row names the kept first
+            # attempt and is about a sample the current log holds
+            pytest.param("reused", "scanned", (), id="kept_attempt_reused"),
             # the only scan rows are on the dynamic task's own samples
-            pytest.param(0, None, "scanned", NOTHING_REVIEWED, id="dynamic_samples"),
-            # a retry reused every sample: each is in the current log under its
-            # own uuid, and its scan row names the first attempt, which the
-            # signoff archives
-            pytest.param(4, "reused", None, (), id="reused_samples"),
+            pytest.param(None, "scanned", NOTHING_REVIEWED, id="dynamic_samples"),
+            # no dynamic task: the signoff archives the first attempt, whose
+            # samples the retry reused under their own uuids
+            pytest.param("reused", None, (), id="reused_samples"),
         ],
     )
     def test_only_samples_in_the_run_s_results_count_as_reviewed(
         self,
         tmp_path: Path,
-        scanned: int,
         retry: str | None,
         fed: str | None,
         exceptions: tuple[str, ...],
     ) -> None:
-        """The signature records coverage of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory, and a `status` before and after it shows the same figure, per scanner and in the task's table row."""
-        workspace = scanned_run(tmp_path, scanned=scanned, retry=retry, fed=fed)
+        """The signature records what the scanner reviewed of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory. A second signature records the same, and before either the task table shows that figure for the task and none for a dynamic task."""
+        workspace = scanned_run(
+            tmp_path, scanned=4 if retry is not None else 0, retry=retry, fed=fed
+        )
 
         before = status(workspace).coverage
-        result = sign(workspace)
-        after = status(workspace).coverage
+        signed = sign(workspace)
+        again = sign(workspace, again=True)
 
         reviewed = 0 if exceptions else 4
-        assert result.signature is not None
-        assert result.signature.exceptions == exceptions
-        for shown in (before, after):
-            assert shown.scanners == {"scoring_integrity": reviewed}
-            assert shown.by_task == {
-                TASK.identifier: TaskCoverage(scanned=reviewed, landed=4)
-            }
+        assert before.by_task == {
+            TASK.identifier: TaskCoverage(scanned=reviewed, landed=4)
+        }
+        assert signed.signature is not None and again.signature is not None
+        assert signed.signature.exceptions == exceptions
+        assert again.signature.exceptions == exceptions
+
+    def test_beside_a_dynamic_task_a_count_that_cannot_be_read_is_not_signed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count by sample uuid reads the scanner's rows after the fold. A
+        # read that fails leaves the number unknown: nothing is signed, and the
+        # signoff run again records what an untroubled one would have
+        workspace = scanned_run(tmp_path, retry="reran", fed="scanned")
+
+        def times_out(parquet: Any, wanted: Any) -> Any:
+            raise TimeoutError("the object store timed out reading one file")
+
+        with monkeypatch.context() as failing:
+            failing.setattr("inspect_steward._signoff.sign.read_columns", times_out)
+            refused = sign(workspace)
+        recorded = read_signoff(read_journal(workspace.journal).events)
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert refused.signature is None and recorded is None
+        assert signed.signature is not None
+        assert signed.signature.exceptions == self.NOTHING_REVIEWED
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(

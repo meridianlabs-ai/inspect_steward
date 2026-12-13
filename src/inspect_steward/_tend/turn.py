@@ -33,8 +33,6 @@ from .._anomaly.model import Anomalies
 from .._evalset.archive import archive_log
 from .._evalset.cache import read_attempt_cache, write_attempt_cache
 from .._evalset.instances import (
-    ClassedCache,
-    ClassedLog,
     read_classed_cache,
     sample_uuids,
     write_classed_cache,
@@ -288,9 +286,6 @@ class TendResult:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
-
-    archived_from: list[str] = field(default_factory=list[str])
-    """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
 
     dynamic_writing: list[str] = field(default_factory=list[str])
     """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing (`Detection.writing`). An unfinished log that its worker left for good is not among them."""
@@ -1211,6 +1206,7 @@ def _turn(
         workspace,
         manifest,
         observed,
+        logs,
         inflight,
         log_dir,
         scan_id,
@@ -1243,16 +1239,15 @@ def _turn(
                 *found.unreadable,
             ],
         )
-    # one set, two readers: the uuids a task's current log actually holds are
-    # both what coverage counts its scanned samples by and the narrowing every
-    # scan-shaped report needs -- and computing it twice is how the two come to
-    # disagree
-    reused = reused_samples(observed, found, detection.logs)
+    # one read, two readers: the uuid set a resumed task's current log actually
+    # holds is both coverage's denominator and the narrowing every scan-shaped
+    # report needs -- and computing it twice is how the two come to disagree
+    reused, unverified = reused_samples(observed, found)
     scanned = coverage(
         observed,
-        found.answered,
+        found.recorded,
         reused=reused,
-        unread=found.unread,
+        unverified=unverified,
         scanning=bool(manifest.scan is not None and scan_id is not None),
     )
     pending = absorb(anomalies, detection.batches, task_health(observed), applied)
@@ -1277,7 +1272,7 @@ def _turn(
             ]
         )
     progress = Progress(
-        rows=task_progress(observed, fleet, scanned.by_task, detection.logs),
+        rows=task_progress(observed, fleet, scanned.by_task, detection.counts),
         # the pids come from the in-flight record rather than from the fleet,
         # because they answer a different question: a worker too busy to serve
         # its socket, and one that has not bound one yet, are both costing the
@@ -1413,6 +1408,7 @@ def _turn(
     # executing turn, which is what keeps `reconcile` pure and `status` silent
     for warning in decision.warnings:
         steward_log(workspace.log, warning)
+
     acted = _act(workspace, manifest, log_dir, decision.actions, observed)
 
     # the anomaly deltas land now, after the acting they describe alongside and
@@ -1508,7 +1504,6 @@ def _turn(
             spawned=acted.spawned,
             reaped=acted.reaped,
             archived=acted.archived,
-            archived_from=acted.archived_from,
             failures=acted.failures,
         ),
         observed,
@@ -1767,7 +1762,6 @@ class _Acted:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
-    archived_from: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
 
     journalled: bool = False
@@ -1861,7 +1855,6 @@ def _carry_out(
                     archived=destination,
                 )
                 acted.archived.append(destination)
-                acted.archived_from.append(action.location)
                 acted.journalled = True
     except Exception as ex:
         _failed(workspace, acted, _describe(action), ex)
@@ -2533,6 +2526,7 @@ def _findings(
     workspace: Workspace,
     manifest: Manifest,
     observed: ObservedTasks,
+    logs: ObservedLogs,
     inflight: InFlight,
     log_dir: str,
     scan_id: str | None,
@@ -2624,7 +2618,7 @@ def _findings(
     try:
         return (
             scan_findings(
-                scan_dir, scanners=scanners, attempts=scan_attempts(observed)
+                scan_dir, scanners=scanners, attempts=scan_attempts(observed, logs)
             ),
             folded_at,
         )
@@ -2663,89 +2657,31 @@ def _current_locations(observed: ObservedTasks) -> dict[str, str]:
 
 
 def reused_samples(
-    observed: ObservedTasks,
-    found: ScanFindings,
-    classed: Mapping[str, ClassedLog],
-) -> dict[str, frozenset[str]]:
-    """Per task of the run, the sample uuids its current log holds.
+    observed: ObservedTasks, found: ScanFindings
+) -> tuple[dict[str, frozenset[str]], frozenset[str]]:
+    """Per resumed task with scan rows, the sample uuids its current log actually holds — and the ones that would not read.
 
-    A scan row is about a sample, and the sample's uuid is the only identity that survives a retry: the new log carries the samples that already succeeded under their original uuids, and their rows still name the file the scanner read them from. So these are what coverage counts a task's scanned samples by, and what narrows a finding recorded under an earlier attempt to the samples still in the results (`in_results`). Both readers take the one mapping, because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
+    **The one read this turn pays that no other part of it needs**, and it is gated twice so it stays a handful of logs rather than a directory. A task with **no superseded attempt** is skipped: its rows and its log name the same file, so the location test is already exact and a summaries read would buy nothing. A task with **no scan rows** is skipped for the same reason from the other side — nothing scan-shaped exists to be stranded, and its coverage is zero however it is computed.
 
-    **A finished log's uuids are the ones the read that classified it kept**, so a log is read here only where there are none: a finished log no classification has read, and a log still being written whose task has a finding under an earlier attempt to narrow. A task whose log will not read is absent. Coverage reports such a task as unknown, and the narrowing falls back to the location test, which loses nothing that was already found.
+    What is left is the shape the hazard actually lives in: a task that was retried, whose new log carries the samples that already succeeded under their original uuids, whose scan rows still name the file the scanner read them from. Both readers of this take it — coverage's numerator and `in_results`' narrowing — because a count and the list it summarizes computed from two reads is how the two come to disagree in print.
 
-    Args:
-        observed: The log directory read against the manifest.
-        found: What the scan directory holds.
-        classed: Per log location, what the read that classified it kept (`_evalset.instances.ClassedLogs.logs`).
-    """
-    flagged = {instance.task for instance in found.instances}
-    reused: dict[str, frozenset[str]] = {}
-    for task in observed.tasks:
-        current = task.current
-        if task.task is None or current is None:
-            continue
-        entry = classed.get(current.location)
-        if entry is not None:
-            reused[task.identifier] = entry.uuids
-        elif current.status != "started" or (
-            task.superseded and task.identifier in flagged
-        ):
-            if (uuids := sample_uuids(current.location)) is not None:
-                reused[task.identifier] = uuids
-    return reused
-
-
-def scan_coverage(
-    observed: ObservedTasks,
-    scan_dir: str,
-    scanners: tuple[str, ...],
-    classed: ClassedCache,
-) -> tuple[Coverage, list[UnreadableLog]]:
-    """The run's scan coverage, counted from the scan directory as it stands now, and every file the count could not read.
-
-    For `signoff`, which records the coverage in the signature after its terminal finalize: that finalize folds the last buffered rows, so the turn's own figure, taken before it, can be behind. The count is the turn's own (`reused_samples`, `coverage`), with each log's sample uuids taken from the classification cache that turn wrote.
-
-    Args:
-        observed: The observation the turn before the finalize read. Signoff's curation has moved superseded attempts out of the directory since, and the count does not depend on that: the current log of a task is never moved, and a row is counted by the uuid of its sample, whichever log it names.
-        scan_dir: The run's scan directory.
-        scanners: The scanner names this run records under.
-        classed: The classification cache as that turn left it (`_evalset.instances.read_classed_cache`).
+    **A log that would not read is returned separately, because the two readers owe it opposite answers.** For the narrowing, absent is right: fall back to the location test, which loses nothing that was already found. For coverage it is the one thing that must not be treated as absent — absent means *this task was never resumed, so counting the rows is exact*, and here the rows are the union across attempts and counting them can report a run as fully scanned over samples it replaced.
 
     Returns:
-        The coverage, and one entry for each file that would not read: a scanner's results, or the current log of a task whose coverage is unknown without it. The caller decides what an unread file means before it records anything.
+        The uuid sets that read, and the identifiers of the resumed tasks whose current log did not.
     """
-    found = scan_findings(scan_dir, scanners=scanners, attempts=scan_attempts(observed))
-    current = {
-        task.identifier: task.current
-        for task in observed.tasks
-        if task.task is not None and task.current is not None
-    }
-    kept = {
-        attempt.location: entry
-        for attempt in current.values()
-        if (entry := classed.get(attempt)) is not None
-    }
-    covered = coverage(
-        observed,
-        found.answered,
-        reused=reused_samples(observed, found, kept),
-        unread=found.unread,
-        scanning=True,
-    )
-    return (
-        covered,
-        [
-            *found.unreadable,
-            *(
-                UnreadableLog(
-                    location=current[identifier].location,
-                    reason="its sample summaries could not be read",
-                    what="a task's current log",
-                )
-                for identifier in covered.unverified
-            ),
-        ],
-    )
+    reused: dict[str, frozenset[str]] = {}
+    unverified: set[str] = set()
+    for task in observed.tasks:
+        if task.current is None or not task.superseded:
+            continue
+        if task.identifier not in found.recorded:
+            continue
+        if (uuids := sample_uuids(task.current.location)) is not None:
+            reused[task.identifier] = uuids
+        else:
+            unverified.add(task.identifier)
+    return reused, frozenset(unverified)
 
 
 def _cleared(observed: ObservedTasks) -> set[str]:

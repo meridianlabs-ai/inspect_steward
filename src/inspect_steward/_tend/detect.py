@@ -16,7 +16,7 @@ Orphaned tasks are skipped whole — their logs are leaving, not failing — and
 **A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_unfinished`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
 """
 
-from collections.abc import Mapping, Set
+from collections.abc import Set
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -35,7 +35,6 @@ from .._evalset.classify import (
 )
 from .._evalset.instances import (
     ClassedCache,
-    ClassedLog,
     Instance,
     InstanceBatch,
     classed_instances,
@@ -72,8 +71,8 @@ class Detection:
     writing: list[str]
     """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing: one that is not abandoned (`_unfinished`). The run's logs are still changing while there is one, so the signoff gate refuses."""
 
-    logs: dict[str, ClassedLog]
-    """Per log whose sample summaries were read whole, what that read kept (`ClassedLogs.logs`): every finished log, and every abandoned one. Its sample uuids are what scan coverage counts by, and its counts are what an abandoned log's row shows."""
+    counts: dict[str, tuple[int, int]]
+    """Per log whose sample summaries were read whole, how many samples it holds and how many of them errored (`ClassedLogs.counts`): every finished log, and every abandoned one."""
 
 
 def detect(
@@ -134,14 +133,14 @@ def detect(
     instances.extend(
         _departed_without_logs(observed, logs, inflight, workers_dir, context)
     )
-    instances.extend(_uniform_zeros(observed, classed.logs))
+    instances.extend(_uniform_zeros(observed, classed.zero))
     instances.extend(findings or [])
 
     return Detection(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
         writing=writing,
-        logs=classed.logs,
+        counts=classed.counts,
     )
 
 
@@ -196,18 +195,19 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
     return created is not None and began is not None and created < int(began)
 
 
-def scan_attempts(observed: ObservedTasks) -> dict[str, LogAttempt]:
+def scan_attempts(observed: ObservedTasks, logs: ObservedLogs) -> dict[str, LogAttempt]:
     """The run's log attempts keyed the way a scan row names them (`_evalset.logkey.log_key`).
 
-    The logs of the manifest's tasks only, so a row belonging to an orphan finds nothing here and is dropped. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
+    Narrowed through the same `_tracked` every other signature is narrowed through, so a row belonging to an orphan finds nothing here and is dropped — the exclusion arrived at through the join rather than through a second predicate that could come to disagree with the first. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
     **Every attempt, superseded ones included**, which is what `classed_instances` does with a superseded log's errored samples and what `_task_failures` does with its header. The census is the run's whole failure history and the narrowing to *what is in the results* happens exactly once, at the reporting layer (`rulings.affected_refs`) — so a finding on an attempt a re-run replaced still asks for a ruling, exactly as that attempt's errors do, and neither is counted into the denominators.
     """
     return {
         log_key(attempt.location): attempt
-        for task in observed.tasks
-        if task.task is not None
-        for attempt in task.attempts
+        for attempts in _tracked(
+            observed, logs, include_dynamic=False
+        ).attempts.values()
+        for attempt in attempts
     }
 
 
@@ -385,9 +385,7 @@ def _departed_without_logs(
     return instances
 
 
-def _uniform_zeros(
-    observed: ObservedTasks, classed: Mapping[str, ClassedLog]
-) -> list[Instance]:
+def _uniform_zeros(observed: ObservedTasks, zero: dict[str, bool]) -> list[Instance]:
     """`score:zero` — a completed task whose every score converts to zero."""
     instances: list[Instance] = []
     for task in observed.tasks:
@@ -398,8 +396,7 @@ def _uniform_zeros(
             or attempt is None
             or attempt.headline != 0.0
             or attempt.total_samples < UNIFORM_ZERO_MIN
-            or attempt.location not in classed
-            or not classed[attempt.location].zero
+            or not zero.get(attempt.location, False)
         ):
             continue
         instances.append(

@@ -5,9 +5,11 @@ Real tends over synthetic logs, because the failure table comes from detection, 
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from click.testing import CliRunner
+from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.observe import TaskState
 from inspect_steward._tend import TendResult, status
@@ -47,12 +49,22 @@ def row(result: TendResult, task: SynthTask) -> TaskProgress:
     return found
 
 
-def test_an_abandoned_log_s_row_is_counted_from_the_samples_read(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "ended",
+    [
+        # the worker died, so the log never finishes
+        pytest.param("started", id="abandoned"),
+        # the worker was stopped, so the log ended without its results
+        pytest.param("error", id="ended_in_error"),
+        pytest.param("cancelled", id="cancelled"),
+    ],
+)
+def test_the_row_of_a_log_with_no_counts_in_its_header_is_counted_from_the_samples_read(
+    tmp_path: Path, ended: Literal["started", "error", "cancelled"]
 ) -> None:
-    """A worker died with a dynamic task's log holding eight samples, five of them errored.
+    """A worker left a dynamic task's log holding eight samples, five of them errored, and no counts in its header.
 
-    The log never finishes, so its header has no counts, and nothing is running it. Its counts are the samples that were read to class its errors, so the row, the dynamic clause and the failure table all describe those eight. The scoring note counts the samples of the run's own task and none of a dynamic task.
+    Nothing is running the log. Its counts are the samples that were read to class its errors, so the row, the dynamic clause and the failure table all describe those eight. The scoring note counts the samples of the run's own task and none of a dynamic task.
     """
     create_workspace(tmp_path, git=False)
     workspace, _ = prepared(tmp_path, [CREATOR])
@@ -64,16 +76,21 @@ def test_an_abandoned_log_s_row_is_counted_from_the_samples_read(
         samples=[errored("c0"), SynthSample("c1", score=1.0)],
     )
     abandoned = SynthTask("rollouts", samples=8, fed=True)
-    write_log(
+    left = write_log(
         workspace.logs,
         abandoned,
-        status="started",
+        status=ended,
         run_id="run-1",
         samples=[
             *(errored(f"r{n}") for n in range(5)),
             *(SynthSample(f"r{n}", score=1.0) for n in range(5, 8)),
         ],
     )
+    if ended != "started":
+        # an eval that is stopped writes its samples and no results
+        log = read_eval_log(str(left))
+        log.results = None
+        write_eval_log(log, str(left))
     turn(workspace)
     # the creator's own failure is excluded and the mark written; an `exclude`
     # is refused for the dynamic task's class, which stays open

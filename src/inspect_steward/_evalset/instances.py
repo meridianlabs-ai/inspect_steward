@@ -3,7 +3,7 @@
 Observation reads headers; classification needs more — an errored sample's traceback lives in the sample, and operator-limit terminations appear only in the sample summaries. This module is the amended read discipline, stated once (it also amends `observe.py`'s "only headers are ever read"):
 
 - **Headers**: every log, every turn, cached by mtime+size (unchanged, `cache.py`).
-- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist. A dynamic task's log that its eval left unfinished (an *abandoned* log) is settled: nothing writes it again and no later attempt replaces it, so it is read once like a finished one. The read of a settled log also keeps the uuid of every sample in it (`ClassedLog.uuids`), which is what scan coverage counts a task's samples by, so coverage reads no settled log of its own.
+- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist. A dynamic task's log that its eval left unfinished (an *abandoned* log) is settled: nothing writes it again and no later attempt replaces it, so it is read once like a finished one.
 - **Single samples** (`read_eval_log_sample(..., exclude_fields=...)`): only for errored samples not already classed, once each.
 - **Never** transcripts, events, or whole logs — the expensive read the old rule always existed for survives intact.
 
@@ -112,12 +112,12 @@ def in_results(
 
     The ordinary answer is *its log is the task's current attempt*, and for everything read out of a log that is exact. A **scan** row is the exception, and the hazard is invisible until it costs a finding: after a retry the new log carries the samples that already succeeded, keeping their uuids, but their scan rows still name the file the scanner read them from — the superseded one. Under the location test alone a scanner's finding on a reused sample silently leaves the results, taking with it the ruling that was supposed to cover it.
 
-    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set per task, and a task absent from it is one whose current log would not give it up, which the location test alone answers for.
+    So for a scan-shaped instance the question becomes *is this sample in the current log*, keyed on the uuid, which is the one identity that survives a resume. `reused` carries that set for the tasks it was paid for — a resumed task with scan rows — and a task absent from it is one whose rows and log agree exactly, which is most of them.
 
     Args:
         instance: The instance to place.
         current: Task identifier to its current attempt's log location.
-        reused: Per task, the sample uuids its current log actually holds (`_tend.turn.reused_samples`).
+        reused: Per resumed task, the sample uuids its current log actually holds (`sample_uuids`).
 
     Returns:
         Whether the row it describes is part of what the run reports.
@@ -130,13 +130,8 @@ def in_results(
     return bool(instance.uuid) and instance.uuid in held
 
 
-def sample_ref(eval_id: str, sample_id: str, epoch: int, uuid: str) -> str:
-    """The ref of a sample-level instance: `{eval_id}:{id}:{epoch}:{uuid}`. A log read and a scan row compose it for the same sample here, so a ruling on one covers the other."""
-    return f"{eval_id}:{sample_id}:{epoch}:{uuid}"
-
-
 @dataclass(frozen=True)
-class ClassedLog:
+class _LogEntry:
     """What one settled log classified to, keyed by what says it changed."""
 
     mtime: float | None
@@ -146,11 +141,9 @@ class ClassedLog:
     zero: bool
     """Whether every score in it converts to zero — the uniform-zero detector's confirming read, taken during the one summaries pass this log ever gets."""
 
+    samples: int
     errored: int
-    """How many of its samples ended with an error. `total` and `completed` above are the header's, and an unfinished log's header has no counts, so this and `uuids` are what an abandoned log's row shows."""
-
-    uuids: frozenset[str]
-    """The uuid of every sample in it. A sample keeps its uuid when a retry copies it into a new log, so this is what scan coverage counts a task's samples by (`_tend.coverage`)."""
+    """How many samples the read found, and how many of them ended with an error. `total` and `completed` above are the header's, which has none where the eval did not finish."""
 
 
 @dataclass
@@ -160,7 +153,7 @@ class ClassedCache:
     Keyed on mtime plus the header's own counts rather than mtime+size — the listing's size is not carried this deep, and the counts are the same mutation signal for the case that matters (an invalidation rewrites the file and moves both).
     """
 
-    logs: dict[str, ClassedLog] = field(default_factory=dict[str, ClassedLog])
+    logs: dict[str, _LogEntry] = field(default_factory=dict[str, _LogEntry])
 
     running: dict[str, dict[str, Instance]] = field(
         default_factory=dict[str, dict[str, Instance]]
@@ -170,7 +163,7 @@ class ClassedCache:
     hits: int = 0
     """Settled reads skipped this run. Never serialized; tests read it."""
 
-    def get(self, attempt: LogAttempt) -> ClassedLog | None:
+    def get(self, attempt: LogAttempt) -> _LogEntry | None:
         entry = self.logs.get(attempt.location)
         if (
             entry is None
@@ -205,8 +198,13 @@ class ClassedLogs:
     instances: list[Instance] = field(default_factory=list[Instance])
     """Every sample-level instance — `error:` and `limit:` classes."""
 
-    logs: dict[str, ClassedLog] = field(default_factory=dict[str, ClassedLog])
-    """Per settled log location, what the read of its sample summaries kept, this turn or on the turn the cache remembers. A running log is never here, even when its worker's error gate had it read."""
+    zero: dict[str, bool] = field(default_factory=dict[str, bool])
+    """Per settled log location: whether every score in it converts to zero. What the uniform-zero detector reads."""
+
+    counts: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]]
+    )
+    """Per settled log location: how many samples the read found, and how many of them ended with an error. What the row of a dynamic task's log shows where its header has no counts (`_tend.progress`)."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries could not be read — real damage, routed to the existing `unreadable` item path. A *running* log that will not read yet is skipped silently instead: it is being written."""
@@ -217,7 +215,7 @@ def classed_instances(
     *,
     errored_running: set[str],
     cache: ClassedCache,
-    abandoned: Set[str],
+    abandoned: Set[str] = frozenset(),
 ) -> ClassedLogs:
     """Classify every log's errored and operator-limited samples.
 
@@ -228,7 +226,7 @@ def classed_instances(
         abandoned: Locations of `started` logs that nothing will write again. Each is read as a settled log is: once, and cached.
 
     Returns:
-        The instances observed, what each settled log's read kept, and what could not be read.
+        The instances observed, the per-log zero flags and sample counts, and what could not be read.
     """
     out = ClassedLogs()
     for attempts in logs.attempts.values():
@@ -250,7 +248,8 @@ def classed_instances(
                 # a stand-in for this read
                 cache.running.pop(attempt.eval_id, None)
             out.instances.extend(entry.instances)
-            out.logs[attempt.location] = entry
+            out.zero[attempt.location] = entry.zero
+            out.counts[attempt.location] = (entry.samples, entry.errored)
     return out
 
 
@@ -259,23 +258,18 @@ def sample_uuids(location: str) -> frozenset[str] | None:
 
     **The only stable identity a resumed task has.** A retry writes a new log carrying the samples that already succeeded — same uuid, new file — beside fresh attempts at the ones that failed, and the header records neither set. So *which samples are in the results* is a question only the summaries answer, and answering it any other way is a count that is wrong by exactly the reused population (scheduling.md §4.2).
 
-    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow: a settled log's uuids are kept by the read that classifies it (`ClassedLog.uuids`), so the caller pays this only for a log that read has not covered (`_tend.turn.reused_samples`). `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
+    One summaries read, on the discipline this module already states — never a transcript, never a whole log. Deliberately **uncached** and deliberately narrow: the caller pays it only for a task that was actually resumed *and* has scan rows, which is a handful of logs in a run rather than a directory. `None` rather than an empty set for a read that failed, so a caller cannot mistake *would not read* for *holds nothing* and report a coverage of zero over a log full of samples.
     """
     try:
         summaries = read_eval_log_sample_summaries(location)
     except Exception:
         return None
-    return _uuids(summaries)
-
-
-def _uuids(summaries: list[Any]) -> frozenset[str]:
-    """The uuid of every sample in a log's summaries. A sample written without one has no identity that survives a retry, and is left out."""
     return frozenset(
         summary.uuid for summary in summaries if isinstance(summary.uuid, str)
     )
 
 
-def _settled(attempt: LogAttempt) -> tuple[ClassedLog, bool] | UnreadableLog:
+def _settled(attempt: LogAttempt) -> tuple[_LogEntry, bool] | UnreadableLog:
     """One settled log's classification, and whether it is complete enough to cache.
 
     A single-sample read that fails degrades that instance to a message-only class rather than losing it — but the log is then not cached, so the next turn retries for the better key. Bounded at one summaries read per turn per such log.
@@ -295,18 +289,18 @@ def _settled(attempt: LogAttempt) -> tuple[ClassedLog, bool] | UnreadableLog:
         if classed is not None:
             instances.append(classed)
     return (
-        ClassedLog(
+        _LogEntry(
             mtime=attempt.mtime,
             total=attempt.total_samples,
             completed=attempt.completed_samples,
             instances=tuple(instances),
             zero=_all_zero(summaries),
+            samples=len(summaries),
             errored=sum(
                 1
                 for summary in summaries
                 if isinstance(summary.error, str) and summary.error
             ),
-            uuids=_uuids(summaries),
         ),
         complete,
     )
@@ -406,7 +400,7 @@ def _instance(
     scores: dict[str, Any] | None = summary.scores
     return Instance(
         class_key=class_key,
-        ref=sample_ref(attempt.eval_id, str(summary.id), summary.epoch, uuid),
+        ref=f"{attempt.eval_id}:{summary.id}:{summary.epoch}:{uuid}",
         task=attempt.identifier,
         location=attempt.location,
         message=message[:MESSAGE_CAP],
@@ -490,7 +484,7 @@ def read_classed_cache(path: Path) -> ClassedCache:
     return cache
 
 
-def _log_entry(raw: object) -> ClassedLog | None:
+def _log_entry(raw: object) -> _LogEntry | None:
     if not isinstance(raw, dict):
         return None
     record = cast(dict[str, object], raw)
@@ -499,15 +493,15 @@ def _log_entry(raw: object) -> ClassedLog | None:
         record.get("total"),
         record.get("completed"),
     )
+    samples, errored = record.get("samples"), record.get("errored")
     listed = record.get("instances")
-    errored, uuids = record.get("errored"), record.get("uuids")
     if (
         not isinstance(total, int)
         or not isinstance(completed, int)
-        # an entry without the errored count or the sample uuids is not used:
-        # its log is read again
+        # an entry written without the read's counts is not used: its log is
+        # read again
+        or not isinstance(samples, int)
         or not isinstance(errored, int)
-        or not isinstance(uuids, list)
     ):
         return None
     instances: list[Instance] = []
@@ -517,16 +511,14 @@ def _log_entry(raw: object) -> ClassedLog | None:
             # one damaged entry costs one re-read, not the whole cache
             return None
         instances.append(instance)
-    return ClassedLog(
+    return _LogEntry(
         mtime=mtime if isinstance(mtime, (int, float)) else None,
         total=total,
         completed=completed,
         instances=tuple(instances),
         zero=record.get("zero") is True,
+        samples=samples,
         errored=errored,
-        uuids=frozenset(
-            uuid for uuid in cast(list[object], uuids) if isinstance(uuid, str)
-        ),
     )
 
 
@@ -554,8 +546,8 @@ def write_classed_cache(path: Path, cache: ClassedCache) -> None:
                 "total": entry.total,
                 "completed": entry.completed,
                 "zero": entry.zero,
+                "samples": entry.samples,
                 "errored": entry.errored,
-                "uuids": sorted(entry.uuids),
                 "instances": [asdict(instance) for instance in entry.instances],
             }
             for location, entry in cache.logs.items()
@@ -585,7 +577,6 @@ __all__ = [
     "CLASSED_VERSION",
     "EXCLUDED_FIELDS",
     "ClassedCache",
-    "ClassedLog",
     "ClassedLogs",
     "SCAN_SHAPED",
     "Instance",
@@ -593,7 +584,6 @@ __all__ = [
     "classed_instances",
     "in_results",
     "read_classed_cache",
-    "sample_ref",
     "sample_uuids",
     "write_classed_cache",
 ]

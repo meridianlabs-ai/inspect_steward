@@ -33,7 +33,7 @@ STANDING = "standing"
 UNSIGNED = "unsigned"
 """Not a gate blocker at all, and the odd one out on purpose.
 
-Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and the turn that ran after it met a blocker the gate had not seen (`sign._signoff`), which is named beside this one. Signoff acts between the gate and that turn: it moves superseded attempts to the archive and folds the last of the scan results. It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
+Every other kind here is a reason the signature was *not* taken. This one is reported after it was: the signature is in the journal, and something un-signed it between recording and returning — the only path being a finding that the terminal scan finalize revealed after the gate had passed (`sign._signoff`). It travels as a blocker because a blocker is the shape the caller already renders and already treats as *this run is not signed*, which is exactly what is true.
 """
 
 
