@@ -288,6 +288,16 @@ def test_the_record_and_the_table_resolve_together(case: Case, tmp_path: Path) -
         for worker in resolved.departed
         if worker.worker in case.pids
     } == case.pids
+    # a running worker carries the instant its intent was written, which is
+    # when it was spawned, and none where the record has no intent for it
+    spawned = {
+        event.payload["worker"]: event.ts
+        for event in read_events(record).events
+        if event.type == INTENT
+    }
+    assert {worker.worker: worker.started for worker in resolved.running} == {
+        stem: spawned.get(stem, "") for stem in case.running
+    }
 
 
 def test_a_spawn_that_never_starts_leaves_an_intent_and_nothing_else(

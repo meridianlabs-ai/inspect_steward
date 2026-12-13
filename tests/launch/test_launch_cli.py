@@ -393,11 +393,18 @@ def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
     archived = {path.name for path in workspace.logs_archive.iterdir()}
 
     capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    # refused, so the document is followed by the refusal
+    preview, _ = json.JSONDecoder().raw_decode(run("--no-timer", "--json").output)
     reverted = run("--no-timer", "--accept-archive")
 
     assert refused.exit_code == 1
     assert accepted.exit_code == 0, accepted.output
     assert archived == {creator.name, rollouts.name}
+    # the restore row's logs are every log it moves, the fed log among them
+    (restore,) = [
+        row for row in preview["delta"]["changes"] if row["change"] == "restore"
+    ]
+    assert {Path(log).name for log in restore["logs"]} == {creator.name, rollouts.name}
     assert reverted.exit_code == 0, reverted.output
     assert "restored 2 logs from the archive" in reverted.output
     assert creator.exists() and rollouts.exists()

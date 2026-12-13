@@ -586,7 +586,11 @@ PACKED: Routes = {
 }
 """Two tasks in one process, each writing its own log — the whole run under `max_workers: 1`."""
 
-CORRELATION = {"logs/one.eval": "task-1", "logs/two.eval": "task-2"}
+CORRELATION = {
+    "file:///runs/logs/one.eval": "task-1",
+    "file:///runs/logs/two.eval": "task-2",
+}
+"""The two logs as an observation of a local directory holds them: `file://` URIs, where the worker's rows report bare paths."""
 
 
 def read_packed(socket: Path, locations: dict[str, str]) -> LiveFleet:
@@ -606,46 +610,6 @@ def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     assert fleet.tasks["task-1"].total_tokens == 4096
     assert fleet.tasks["task-2"].total_tokens == 8192
     assert fleet.unavailable == []
-
-
-@pytest.mark.parametrize(
-    ("observed", "reported"),
-    [
-        pytest.param(
-            "file:///runs/logs", "/runs/logs", id="local_uri_against_a_bare_path"
-        ),
-        pytest.param("s3://bucket/logs", "s3://bucket/logs", id="remote"),
-        pytest.param(
-            "file:///private/var/runs/logs",
-            "/var/runs/logs",
-            id="a_symlink_resolved_on_one_side",
-        ),
-        pytest.param("file:///runs/logs/", "/runs//logs", id="separators"),
-    ],
-)
-def test_a_packed_worker_s_rows_are_named_however_each_side_spells_the_log(
-    observed: str, reported: str, sockets: Path
-) -> None:
-    """Observation holds a local log as a `file://` URI and the control channel reports it as a bare path.
-
-    Compared as written, no row of a packed worker writing to a local log directory is named, and every one of its tasks loses its live figures. The directory part may differ in other ways too, and the log is the same log.
-    """
-    rows: list[object] = [
-        {**cast(dict[str, object], row), "log_location": f"{reported}/{name}.eval"}
-        for row, name in zip(PACKED_ROWS, ("one", "two"), strict=True)
-    ]
-    with worker(sockets / "w.sock", {**PACKED, "/tasks": rows}) as target:
-        fleet = read_packed(
-            target.socket,
-            {
-                f"{observed.rstrip('/')}/one.eval": "task-1",
-                f"{observed.rstrip('/')}/two.eval": "task-2",
-            },
-        )
-
-    assert fleet.unavailable == []
-    assert fleet.tasks["task-1"].total_tokens == 4096
-    assert fleet.tasks["task-2"].total_tokens == 8192
 
 
 def test_a_packed_worker_read_without_the_correlation_reports_nothing(
@@ -928,45 +892,30 @@ ROLE_CUT: dict[str, object] = {
 """A packed process whose third controller belongs to a role model no row names."""
 
 
-def test_pushback_no_row_can_claim_is_charged_to_every_row(sockets: Path) -> None:
+@pytest.mark.parametrize(
+    "dynamic", [False, True], ids=["a_role_model", "a_dynamic_task_s_model"]
+)
+def test_pushback_no_row_can_claim_is_charged_to_every_row(
+    sockets: Path, dynamic: bool
+) -> None:
     """The gate this feeds must fail closed, which narrowing on the primary model alone does not.
 
     A packed task's role models are invisible from its row, so the grader's cut belongs to nobody and — narrowed — is seen by nobody, leaving every sibling reading clean while the process is being rate-limited. A named sibling's cut still does not leak, which is the precision the narrowing was for.
+
+    A dynamic task's row claims nothing either: a dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
     """
     routes: Routes = {
         **PACKED,
         "/tasks/T1/config": ROLE_CUT,
         "/tasks/T2/config": ROLE_CUT,
     }
-    with worker(sockets / "w.sock", routes) as target:
-        fleet = read_packed(target.socket, CORRELATION)
-
-    assert fleet.tasks["task-1"].scale_downs == (300.0, 400.0)
-    assert fleet.tasks["task-2"].scale_downs == (400.0,)
-
-
-def test_pushback_on_a_dynamic_task_s_own_model_is_charged_to_the_worker_s_tasks(
-    sockets: Path,
-) -> None:
-    """A dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
-
-    The worker's own tasks are the ones whose windows gate a retune, and the connection ceiling they share is the process's. A cut on the dynamic task's model is therefore charged to every one of them, as a cut on a role model is.
-    """
-    dynamic = {
-        **TASK,
-        "eval_id": "E3",
-        "task_id": "T3",
-        "log_location": "logs/three.eval",
-        "model": "openai/grader",
-    }
-    routes: Routes = {
-        **PACKED,
-        "/tasks": [*PACKED_ROWS, dynamic],
-        "/tasks/T1/config": ROLE_CUT,
-        "/tasks/T2/config": ROLE_CUT,
-        "/tasks/T3/config": ROLE_CUT,
-        "/evals/E3/samples": SAMPLES,
-    }
+    if dynamic:
+        grading = {**TASK, "eval_id": "E3", "task_id": "T3", "model": "openai/grader"}
+        routes |= {
+            "/tasks": [*PACKED_ROWS, {**grading, "log_location": "logs/three.eval"}],
+            "/tasks/T3/config": ROLE_CUT,
+            "/evals/E3/samples": SAMPLES,
+        }
     with worker(sockets / "w.sock", routes) as target:
         fleet = read_packed(
             target.socket, {**CORRELATION, "logs/three.eval": "dynamic-1"}

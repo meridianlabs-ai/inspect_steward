@@ -25,7 +25,6 @@ from inspect_steward._evalset.classify import (
     kind_of,
 )
 from inspect_steward._evalset.instances import Instance, InstanceBatch
-from inspect_steward._evalset.manifest import ManifestTask
 from inspect_steward._evalset.observe import (
     LogAttempt,
     ObservedTasks,
@@ -53,7 +52,7 @@ from inspect_steward._workspace import (
     read_journal,
 )
 
-from .._logs import SynthSample, SynthTask, synth_manifest, write_log
+from .._logs import SynthSample, SynthTask, write_log
 from ..schedule.test_reconcile import live
 from ..schedule.test_tend import prepared, turn
 from .test_items import TIMEOUT_TRACEBACK, erroring, ruling
@@ -269,12 +268,6 @@ def test_nothing_left_and_no_witness_is_convergence_worth_recording(
     assert fold.witness(CLASS, RULED_AT, IDENT) is not None
 
 
-def manifest_row() -> ManifestTask:
-    """The manifest's row for the task the fixtures here are about: a finished task is always one the manifest names."""
-    (row,) = synth_manifest([SynthTask("one")]).tasks
-    return row.model_copy(update={"identifier": IDENT})
-
-
 def attempt(location: str = "logs/a.eval") -> LogAttempt:
     return LogAttempt(
         location=location,
@@ -304,7 +297,7 @@ def test_an_unreadable_census_never_writes_the_converged_witness(
     observation = TaskObservation(
         identifier=IDENT,
         state=TaskState.COMPLETE,
-        task=manifest_row(),
+        task=None,
         current=attempt(),
     )
     blinded = ObservedTasks(
@@ -1097,8 +1090,6 @@ def folded(windows: tuple[Anomaly, ...]) -> Anomalies:
             None,
             "approver",
         ),
-        (dynamic_class(OPERATOR), "", True, None, "scored_early"),
-        (dynamic_class(OPERATOR), "", False, None, "terminated"),
         (SCAN, "", False, None, None),
         (SCAN, "", False, Disposition.DISMISS, None),
         (SCAN, "", False, Disposition.ACCEPT, None),

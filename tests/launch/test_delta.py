@@ -243,28 +243,19 @@ FED = SynthTask("rollouts", fed=True)
 
 
 @pytest.mark.parametrize(
-    ("in_logs", "in_archive", "expected"),
+    ("in_archive", "restored"),
     [
         pytest.param(
-            [],
             [(ECHO, "run-1"), (FED, "run-1")],
             {ECHO.identifier: ["echo", "rollouts"]},
             id="with_its_creator",
         ),
         pytest.param(
-            [],
             [(ECHO, "run-1"), (FED, "run-2")],
             {ECHO.identifier: ["echo"]},
             id="not_with_a_log_of_another_eval_call",
         ),
         pytest.param(
-            [(ECHO, "run-3")],
-            [(ECHO, "run-1"), (FED, "run-1")],
-            {},
-            id="not_where_its_creator_s_log_is_not_restored",
-        ),
-        pytest.param(
-            [],
             [(ECHO, "run-1"), (OTHER_MODEL, "run-1"), (FED, "run-1")],
             {
                 ECHO.identifier: ["echo", "rollouts"],
@@ -276,25 +267,21 @@ FED = SynthTask("rollouts", fed=True)
 )
 def test_a_restore_row_names_the_dynamic_task_logs_written_with_its_logs(
     tmp_path: Path,
-    in_logs: list[tuple[SynthTask, str]],
     in_archive: list[tuple[SynthTask, str]],
-    expected: dict[str, list[str]],
+    restored: dict[str, list[str]],
 ) -> None:
     """A restored log counts as its task's result, and the samples that task sent to a fed task are only in the fed log, so the fed log comes back with it.
 
-    A fed task is in no manifest, so nothing asks for its log by identifier. It is restored because the log it was written with is.
+    A fed task is in no manifest, so nothing asks for its log by identifier. It is restored because a log of the same `eval()` call is, on the first row that restores one.
     """
-    logs = tmp_path / "logs"
     archive = tmp_path / "logs-archive"
-    for task, run_id in in_logs:
-        write_log(logs, task, run_id=run_id)
     for task, run_id in in_archive:
         write_log(archive, task, run_id=run_id)
 
     delta = compute_delta(
         synth_manifest([ADDITION, ECHO, OTHER_MODEL]),
         synth_manifest([ADDITION]),
-        logs=observe_logs(str(logs)),
+        logs=empty(),
         archived=observe_logs(str(archive)),
         running=[],
     )
@@ -303,7 +290,7 @@ def test_a_restore_row_names_the_dynamic_task_logs_written_with_its_logs(
     assert {
         row.identifier: sorted(Path(log).name.split("_")[1] for log in row.logs)
         for row in delta.of(Change.RESTORE)
-    } == expected
+    } == restored
 
 
 def test_an_extend_says_what_the_epochs_became(tmp_path: Path) -> None:

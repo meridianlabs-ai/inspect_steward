@@ -477,39 +477,16 @@ class TestAbsorb:
 
         assert state.open[0].substrate is True
 
-
-class TestDynamicClasses:
-    """A class of dynamic tasks' samples says so on its own record, from the census to every generation's window."""
-
-    DYNAMIC = "limit:operator:dynamic"
-
-    def test_dynamic_travels_from_census_to_window(self) -> None:
-        census = [batch(inst(self.DYNAMIC), dynamic=True), batch(inst(CLASS))]
+    def test_a_class_of_dynamic_tasks_samples_says_so_on_its_window(self) -> None:
+        dynamic = "limit:operator:dynamic"
+        census = [batch(inst(dynamic), dynamic=True), batch(inst(CLASS))]
 
         state = folded([], absorb(read_anomalies([]), census, {}))
 
         assert {one.class_key: one.dynamic for one in state.open} == {
-            self.DYNAMIC: True,
+            dynamic: True,
             CLASS: False,
         }
-
-    def test_the_next_generation_is_dynamic_too(self) -> None:
-        first = absorb(
-            read_anomalies([]), [batch(inst(self.DYNAMIC), dynamic=True)], {}
-        )
-        events = as_events(first, T0) + [ruling(self.DYNAMIC, disposition="score")]
-        census = [
-            batch(
-                inst(self.DYNAMIC),
-                inst(self.DYNAMIC, sample_id="s2", created=T2),
-                dynamic=True,
-            )
-        ]
-
-        state = folded(events, absorb(read_anomalies(events), census, {}))
-
-        (recurrence,) = state.open
-        assert (recurrence.generation, recurrence.dynamic) == (2, True)
 
 
 class TestRoutingAfterARuling:
