@@ -94,7 +94,7 @@ def refuse_for_dynamic_tasks(
                 f"samples are in a dynamic task ({tasks}), which was added "
                 f"while the run was running and is not in the run's "
                 f"definition, and Steward {only[decided]} of a task in the "
-                f"definition — score and dismiss are the answers that fit"
+                f"definition — score and dismiss are answers that fit"
             )
 
 

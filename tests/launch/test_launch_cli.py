@@ -17,7 +17,6 @@ the real first turn without an eval.
 logs, so the tend that ends a launch finds nothing to spawn.
 """
 
-import importlib
 import json
 from pathlib import Path
 from typing import Any
@@ -44,7 +43,7 @@ from inspect_steward._workspace import (
 )
 
 from .._logs import DEFINITION, SynthTask, synth_manifest, write_log
-from ..schedule.test_tend import paused, prepared
+from ..schedule.test_tend import prepared
 from ..timer._fake import FakeCrontab, fake_cron
 from ._fake import FakeCapture, fake_capture
 
@@ -394,49 +393,22 @@ def test_reverting_an_edit_restores_a_dynamic_task_s_log_with_its_creator_s(
     archived = {path.name for path in workspace.logs_archive.iterdir()}
 
     capture.manifest = synth_manifest([ADDITION, ECHO, search])
+    # refused, so the document is followed by the refusal
+    preview, _ = json.JSONDecoder().raw_decode(run("--no-timer", "--json").output)
     reverted = run("--no-timer", "--accept-archive")
 
-    # the gate's count is of the files that move, the fed log included
-    assert "2 logs" in refused.output
+    assert refused.exit_code == 1
     assert accepted.exit_code == 0, accepted.output
     assert archived == {creator.name, rollouts.name}
+    # the restore row's logs are every log it moves, the fed log among them
+    (restore,) = [
+        row for row in preview["delta"]["changes"] if row["change"] == "restore"
+    ]
+    assert {Path(log).name for log in restore["logs"]} == {creator.name, rollouts.name}
     assert reverted.exit_code == 0, reverted.output
     assert "restored 2 logs from the archive" in reverted.output
     assert creator.exists() and rollouts.exists()
     assert {path.name for path in workspace.logs_archive.iterdir()} == {rerun.name}
-
-
-def test_a_dynamic_log_is_not_restored_where_no_log_of_its_creator_came_back(
-    workspace: Workspace, capture: FakeCapture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A log that will not move is stepped over. With none of the creator's own logs back, the fed log would be an orphan in the directory, which the next tend archives again, so it stays in the archive."""
-    search = SynthTask("search", samples=3)
-    creator = write_log(workspace.logs_archive, search, run_id="run-1")
-    rollouts = write_log(
-        workspace.logs_archive, SynthTask("rollouts", fed=True), run_id="run-1"
-    )
-    launch_module = importlib.import_module("inspect_steward._launch.launch")
-    restore = launch_module.restore_log
-
-    def sticking(location: str, log_dir: str) -> str:
-        if Path(location).name == creator.name:
-            raise OSError("the archive would not give it up")
-        return restore(location, log_dir)
-
-    monkeypatch.setattr(launch_module, "restore_log", sticking)
-    capture.manifest = synth_manifest([ADDITION, ECHO, search])
-    # a task that got nothing back would be started by the launch's own tend
-    paused(workspace)
-
-    result = run("--no-timer")
-
-    assert result.exit_code == 0, result.output
-    assert result.output.count("! could not restore") == 1
-    assert "restored" not in result.output
-    assert {path.name for path in workspace.logs_archive.iterdir()} == {
-        creator.name,
-        rollouts.name,
-    }
 
 
 def test_the_refused_preview_names_the_fleet_a_reshape_would_stop() -> None:

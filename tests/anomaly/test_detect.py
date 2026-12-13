@@ -25,7 +25,7 @@ from inspect_steward._tend.detect import (
     task_health,
 )
 from inspect_steward._tend.memory import MemoryPoint
-from inspect_steward._worker.live import LiveFleet, LiveTask
+from inspect_steward._worker.live import LiveFleet
 
 from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 
@@ -62,14 +62,13 @@ def run(
     workers_dir: Path | None = None,
     findings: list[Instance] | None = None,
     memory_before: MemoryPoint | None = None,
-    fleet: LiveFleet | None = None,
 ):  # noqa: ANN201 -- the Detection type is the assertion surface
     logs = observe_logs(log_dir)
     return detect(
         observe_tasks(synth_manifest(tasks), logs),
         logs,
         inflight or InFlight(),
-        fleet or LiveFleet(),
+        LiveFleet(),
         workers_dir=workers_dir or (log_dir / "workers"),
         cache=ClassedCache(),
         findings=findings,
@@ -685,36 +684,33 @@ class TestAbandoned:
         )
 
     @pytest.mark.parametrize(
-        ("started", "resumed", "reporting", "abandoned"),
+        ("started", "resumed", "abandoned"),
         [
-            pytest.param(None, False, False, True, id="no worker"),
+            pytest.param(None, False, True, id="no worker"),
             # the worker that was spawned before the logs were created wrote them
-            pytest.param(BEFORE, False, False, False, id="its own worker"),
+            pytest.param(BEFORE, False, False, id="its own worker"),
             # a log's creation instant is kept to the second, so a worker spawned
             # within that second can have written it
             pytest.param(
-                "2026-08-23T19:00:00.900Z", False, False, False, id="the same second"
+                "2026-08-23T19:00:00.900Z", False, False, id="the same second"
             ),
             # a worker the record lost has no spawn instant to compare
-            pytest.param("", False, False, False, id="spawn instant unknown"),
+            pytest.param("", False, False, id="spawn instant unknown"),
             # a worker spawned after the log was created is a respawn, and it
             # did not write its predecessor's logs, whether or not it has
             # created its own yet
-            pytest.param(BETWEEN, False, False, True, id="respawned, no log yet"),
-            pytest.param(BETWEEN, True, False, True, id="respawned, new log"),
-            # a worker reporting the dynamic task itself is writing its log
-            pytest.param(None, False, True, False, id="live row"),
+            pytest.param(BETWEEN, False, True, id="respawned, no log yet"),
+            pytest.param(BETWEEN, True, True, id="respawned, new log"),
         ],
     )
-    def test_a_log_is_abandoned_unless_something_shows_its_writer_alive(
+    def test_a_log_is_abandoned_unless_a_running_worker_can_have_written_it(
         self,
         tmp_path: Path,
         started: str | None,
         resumed: bool,
-        reporting: bool,
         abandoned: bool,
     ) -> None:
-        """What keeps an unfinished dynamic log from being abandoned is evidence about that log: a worker that can have written its creator's log, or a live row for the task. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
+        """What keeps an unfinished dynamic log from being abandoned is a running worker that can have written its creator's log. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
         self.killed(tmp_path)
         if resumed:
             write_log(
@@ -724,13 +720,11 @@ class TestAbandoned:
                 run_id="run-2",
                 created=self.LATER,
             )
-        live = LiveTask(pid=4242, identifier=self.FED.identifier)
 
         detection = run(
             tmp_path,
             [self.CREATOR],
             inflight=self.worker(started) if started is not None else None,
-            fleet=LiveFleet(tasks={live.identifier: live}) if reporting else None,
         )
 
         errors = [

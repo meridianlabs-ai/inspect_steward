@@ -87,7 +87,7 @@ def test_an_abandoned_log_s_row_is_counted_from_the_samples_read(
     assert (held.completed, held.total, held.errored) == (3, 8, 5)
     assert result.dispositions.outcomes[abandoned.identifier] == {"errored": 5}
     assert fleet_totals(result.progress) == (
-        "1/2 samples · 50% · 1 errored · plus 3/8 in 1 dynamic task, 5 errored"
+        "1/2 samples · 50% · 1 errored · plus 3/8 in 1 dynamic task"
     )
     assert marks_note(result) == "Scores are over 1 of 2 samples (1 excluded)."
 
@@ -122,7 +122,7 @@ def test_a_dynamic_log_no_readable_log_ties_to_the_run_waits_and_is_counted_nowh
         f"{CLASS}:dynamic"
     ]
     assert fleet_totals(read.progress) == (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task"
     )
 
 
@@ -140,7 +140,7 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
 
     result = turn(workspace)
 
-    totals = "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+    totals = "2/2 samples · 100% · plus 2/3 in 1 dynamic task"
     terminal = progress_table(result.progress)
     assert [line.split()[0] for line in terminal[:2]] == ["✓", "↳"]
     assert terminal[-1] == f"  mockllm/model · {totals}"

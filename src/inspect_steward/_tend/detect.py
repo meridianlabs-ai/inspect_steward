@@ -13,7 +13,7 @@ Six signatures, each read at the cheapest tier that can answer it:
 
 Orphaned tasks are skipped whole — their logs are leaving, not failing — and cancelled logs contribute no task signature, because cancellation is somebody's decision already.
 
-**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_abandoned`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
+**A dynamic task's log that its eval left unfinished is abandoned, and an abandoned log is settled.** A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with an identifier of its own, so a dynamic task's log whose worker died stays `status="started"` for good: nothing writes it again and no later attempt replaces it. Its samples are therefore read like a finished log's (`_unfinished`), where a manifest task's unfinished log is left unread because the resumed attempt re-runs what failed in it.
 """
 
 from collections.abc import Mapping, Set
@@ -70,7 +70,7 @@ class Detection:
     """Settled logs whose summaries would not read — real damage, merged into the existing unreadable item path by the turn."""
 
     writing: list[str]
-    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing: one that is not abandoned (`_abandoned`). The run's logs are still changing while there is one, so the signoff gate refuses."""
+    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing: one that is not abandoned (`_unfinished`). The run's logs are still changing while there is one, so the signoff gate refuses."""
 
     logs: dict[str, ClassedLog]
     """Per log whose sample summaries were read whole, what that read kept (`ClassedLogs.logs`): every finished log, and every abandoned one. Its sample uuids are what scan coverage counts by, and its counts are what an abandoned log's row shows."""
@@ -103,7 +103,7 @@ def detect(
         One batch per class, and what could not be read.
     """
     tracked = _tracked(observed, logs)
-    abandoned = _abandoned(observed, inflight, fleet)
+    abandoned, writing = _unfinished(observed, inflight)
     classed = classed_instances(
         tracked,
         errored_running=_errored_running(tracked, fleet),
@@ -140,53 +140,44 @@ def detect(
     return Detection(
         batches=_batched(instances, dynamic),
         unreadable=classed.unreadable,
-        writing=sorted(
-            task.identifier
-            for task in observed.tasks
-            if task.state is TaskState.DYNAMIC
-            and any(
-                attempt.status == "started" and attempt.location not in abandoned
-                for attempt in task.attempts
-            )
-        ),
+        writing=writing,
         logs=classed.logs,
     )
 
 
-def _abandoned(
-    observed: ObservedTasks, inflight: InFlight, fleet: LiveFleet
-) -> frozenset[str]:
-    """Locations of the dynamic tasks' logs that their eval left unfinished.
+def _unfinished(
+    observed: ObservedTasks, inflight: InFlight
+) -> tuple[frozenset[str], list[str]]:
+    """The dynamic tasks' unfinished logs, by whether a running worker can still be writing them: the locations of the abandoned ones, and the identifiers of the tasks that have one still being written.
 
-    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is positive evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone. A worker respawned for its creator does not change that: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own. The one exception is a later worker whose spawn instant the in-flight record lost: it counts as a possible writer of every log of its tasks (`_being_written`), so an abandoned log reads as being written again for as long as that worker runs.
+    A dynamic task's log is written by the `eval()` call its creator runs in, and by nothing else. So an unfinished one is abandoned unless there is evidence that the process in that call is alive (`_being_written`). Without that evidence it is abandoned at once, on the first tend after its worker is gone.
 
-    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`), so a file elsewhere in the directory that cannot be read changes nothing here. Only a log that belongs to the run is judged: an orphan's samples are not in the census (`_tracked`).
+    Judged per log, from the logs of that log's own `eval()` call (`TaskObservation.call_logs`). Only a log that belongs to the run is judged: an orphan's samples are not in the census (`_tracked`).
     """
-    return frozenset(
-        attempt.location
-        for task in observed.tasks
-        if task.state is TaskState.DYNAMIC
-        for attempt in task.attempts
-        if attempt.status == "started"
-        and not _being_written(attempt, task.call_logs, inflight, fleet)
-    )
+    abandoned: set[str] = set()
+    writing: set[str] = set()
+    for task in observed.tasks:
+        if task.state is not TaskState.DYNAMIC:
+            continue
+        for attempt in task.attempts:
+            if attempt.status != "started":
+                continue
+            if _being_written(attempt, task.call_logs, inflight):
+                writing.add(task.identifier)
+            else:
+                abandoned.add(attempt.location)
+    return frozenset(abandoned), sorted(writing)
 
 
 def _being_written(
-    attempt: LogAttempt,
-    creators: tuple[LogAttempt, ...],
-    inflight: InFlight,
-    fleet: LiveFleet,
+    attempt: LogAttempt, creators: tuple[LogAttempt, ...], inflight: InFlight
 ) -> bool:
-    """Whether there is evidence that the process that writes a dynamic task's log is alive.
+    """Whether a running worker can be the process that made the `eval()` call of a dynamic task's log.
 
-    Either of two facts is evidence. A live worker reported a row for the task this turn: a row is matched to a task by the log it names (`_worker.live`), and no worker is ever given a dynamic task, so the row can only be the task's own. Or a running worker can be the process that made the log's `eval()` call: it was given the task of one of the log's creator logs from that call, and that creator log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own.
+    It can if it was given the task of one of the log's creator logs from that call, and that creator log was not created before the worker was spawned. A process writes only logs created after it was spawned, so a worker respawned for the creator is not evidence for the logs of the call that died, however long it takes to write a log of its own: it is a new process in a new call, and adds a dynamic task with a new identifier and a log of its own.
 
-    A worker whose spawn instant is not known (`RunningWorker.started` empty: the in-flight record was lost) counts as able to have written any log of its tasks, so a log is held back from being abandoned for as long as that worker runs and no longer.
+    A worker whose spawn instant is not known (`RunningWorker.started` empty) counts as able to have written any log of its tasks. So a log its predecessor left unfinished reads as being written for as long as that worker runs, and as abandoned again once it is gone.
     """
-    live = fleet.tasks.get(attempt.identifier)
-    if live is not None and live.unavailable is None:
-        return True
     return any(
         creator.identifier in worker.identifiers
         and not _created_before(creator, worker.started)
@@ -208,13 +199,14 @@ def _created_before(attempt: LogAttempt, spawned: str) -> bool:
 def scan_attempts(observed: ObservedTasks) -> dict[str, LogAttempt]:
     """The run's log attempts keyed the way a scan row names them (`_evalset.logkey.log_key`).
 
-    The logs of the run's tasks only (`ObservedTasks.counted`), so a row belonging to an orphan finds nothing here and is dropped. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
+    The logs of the manifest's tasks only, so a row belonging to an orphan finds nothing here and is dropped. A dynamic task's rows are dropped the same way: its samples are not part of the run's results, so a finding on one has nothing to mark or re-run.
 
     **Every attempt, superseded ones included**, which is what `classed_instances` does with a superseded log's errored samples and what `_task_failures` does with its header. The census is the run's whole failure history and the narrowing to *what is in the results* happens exactly once, at the reporting layer (`rulings.affected_refs`) — so a finding on an attempt a re-run replaced still asks for a ruling, exactly as that attempt's errors do, and neither is counted into the denominators.
     """
     return {
         log_key(attempt.location): attempt
-        for task in observed.counted
+        for task in observed.tasks
+        if task.task is not None
         for attempt in task.attempts
     }
 
@@ -226,7 +218,9 @@ def task_health(observed: ObservedTasks) -> dict[str, TaskHealth]:
     """
     unreadable = {entry.location for entry in observed.unreadable}
     health: dict[str, TaskHealth] = {}
-    for task in observed.counted:
+    for task in observed.tasks:
+        if task.task is None:
+            continue
         complete = task.state is TaskState.COMPLETE and not any(
             attempt.location in unreadable
             for attempt in (task.current, *task.superseded)
@@ -396,10 +390,11 @@ def _uniform_zeros(
 ) -> list[Instance]:
     """`score:zero` — a completed task whose every score converts to zero."""
     instances: list[Instance] = []
-    for task in observed.counted:
+    for task in observed.tasks:
         attempt = task.current
         if (
-            task.state is not TaskState.COMPLETE
+            task.task is None
+            or task.state is not TaskState.COMPLETE
             or attempt is None
             or attempt.headline != 0.0
             or attempt.total_samples < UNIFORM_ZERO_MIN

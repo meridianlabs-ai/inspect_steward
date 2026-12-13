@@ -40,7 +40,6 @@ from .._anomaly.model import (
 from .._evalset.classify import (
     OPERATOR_LIMIT,
     dynamic_class,
-    manifest_class,
     task_error_class,
 )
 from .._evalset.instances import Instance, InstanceBatch, in_results
@@ -153,8 +152,6 @@ def policy_rulings(
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    **A pattern names a failure, and matches it in dynamic tasks too.** The samples of dynamic tasks are in classes of their own, whose key is the manifest tasks' key with one more segment (`classify.dynamic_class`). A pattern is matched against both keys of such a class, so `limit:operator` and `error:ValueError@evals/solver.py:solve` each cover the failure wherever it happened, and a pattern that names the `:dynamic` key covers the dynamic tasks' class alone. What the class is decides whether the grant can be carried out, below.
-
     Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun`, an `exclude` or a `zero` of a class of dynamic tasks' samples, because Steward carries those out only for a task of the manifest (`needs_manifest_task`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
@@ -173,12 +170,11 @@ def policy_rulings(
         if anomaly.state not in ABSORBING:
             continue
         key = anomaly.class_key
-        names = (key, manifest_class(key)) if anomaly.dynamic else (key,)
         matched = next(
             (
                 (pattern, action)
                 for pattern, action in preauthorized.items()
-                if any(fnmatchcase(name, pattern) for name in names)
+                if fnmatchcase(key, pattern)
             ),
             None,
         )

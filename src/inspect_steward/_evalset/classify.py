@@ -157,10 +157,6 @@ Detected and journalled like every class, and **surfaced only at adjudication**:
 """
 
 
-DYNAMIC = "dynamic"
-"""The last segment of the class key of a failure whose sample is in a dynamic task (`dynamic_class`). The same word as the task's state (`TaskState.DYNAMIC`)."""
-
-
 def dynamic_class(class_key: str) -> str:
     """The class a sample-level failure is in when its sample belongs to a dynamic task.
 
@@ -172,17 +168,9 @@ def dynamic_class(class_key: str) -> str:
         class_key: The key the failure has in a manifest task, for example `error:{type}@{frame}` or `limit:operator`.
 
     Returns:
-        The key with `DYNAMIC` as its last segment, for example `limit:operator:dynamic`.
+        The key with `dynamic` as its last segment, for example `limit:operator:dynamic`.
     """
-    return f"{class_key}:{DYNAMIC}"
-
-
-def manifest_class(class_key: str) -> str:
-    """The key the failure of a dynamic task's class has in a manifest task: `dynamic_class` undone.
-
-    Only for a key `dynamic_class` composed, which the caller knows from the class (`Anomaly.dynamic`) and not from the key.
-    """
-    return class_key.removesuffix(f":{DYNAMIC}")
+    return f"{class_key}:dynamic"
 
 
 def zero_class(name: str, identifier: str) -> str:
@@ -429,7 +417,6 @@ def substrate(parsed: ParsedError | None, message: str | None) -> bool:
 __all__ = [
     "CONSTRUCTION_LABELS",
     "INTEGRITY_SCANNER",
-    "DYNAMIC",
     "MESSAGE_CAP",
     "OPERATOR_LIMIT",
     "UNCLASSED",
@@ -441,7 +428,6 @@ __all__ = [
     "dynamic_class",
     "error_class",
     "kind_of",
-    "manifest_class",
     "matching_keys",
     "no_log_class",
     "parse_error",

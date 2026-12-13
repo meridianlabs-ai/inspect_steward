@@ -765,24 +765,14 @@ def _restore(
     """Move every restorable log back into the run's directory.
 
     A log that will not move costs a re-run of one task and nothing else, so it is recorded and stepped over — the same rule `_tend.turn._act` follows, for the same reason: one stuck file must not stop the rest of a launch.
-
-    A row's dynamic task logs are moved once one of the task's own logs has landed. With none of those in the directory they would be orphans, which the next tend archives again.
     """
     restored: list[str] = []
-
-    def move(location: str) -> None:
-        try:
-            restored.append(restore_log(location, log_dir))
-        except OSError as ex:
-            _failed(workspace, failures, f"could not restore {location}", ex)
-
     for row in delta.of(Change.RESTORE):
-        before = len(restored)
         for location in row.logs:
-            move(location)
-        if len(restored) > before:
-            for location in row.dynamic_logs:
-                move(location)
+            try:
+                restored.append(restore_log(location, log_dir))
+            except OSError as ex:
+                _failed(workspace, failures, f"could not restore {location}", ex)
     return restored
 
 

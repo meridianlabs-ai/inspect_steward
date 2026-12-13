@@ -569,26 +569,25 @@ def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
 
 
 @pytest.mark.parametrize(
-    ("pattern", "dynamic", "matched"),
+    ("pattern", "matched"),
     [
-        # a pattern names a failure, and covers it in dynamic tasks too: the
-        # class of their samples has the same key with one more segment
-        (OPERATOR_LIMIT, True, True),
-        (OPERATOR_LIMIT, False, True),
-        # naming the dynamic tasks' key covers that class alone
-        (dynamic_class(OPERATOR_LIMIT), True, True),
-        (dynamic_class(OPERATOR_LIMIT), False, False),
-        ("limit:*", True, True),
+        # a class of dynamic tasks' samples is matched by its own key, as any
+        # class is
+        (dynamic_class(OPERATOR_LIMIT), True),
+        ("limit:operator*", True),
+        # the key the same failure has in a manifest task names another class
+        (OPERATOR_LIMIT, False),
     ],
 )
-def test_a_pattern_covers_the_same_failure_in_dynamic_tasks(
-    pattern: str, dynamic: bool, matched: bool
+def test_a_pattern_matches_a_class_of_dynamic_tasks_by_its_own_key(
+    pattern: str, matched: bool
 ) -> None:
-    key = dynamic_class(OPERATOR_LIMIT) if dynamic else OPERATOR_LIMIT
-    one = replace(window(state=AnomalyState.OPEN, kind="limit"), class_key=key)
-    anomalies = Anomalies(open=(replace(one, dynamic=dynamic),))
+    key = dynamic_class(OPERATOR_LIMIT)
+    one = replace(
+        window(state=AnomalyState.OPEN, kind="limit"), class_key=key, dynamic=True
+    )
 
-    pending, _ = policy_rulings(anomalies, {pattern: "score"})
+    pending, _ = policy_rulings(Anomalies(open=(one,)), {pattern: "score"})
 
     assert [entry.fields["class"] for entry in pending] == [key] * matched
 

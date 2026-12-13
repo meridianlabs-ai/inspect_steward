@@ -478,7 +478,7 @@ FED = SynthTask("rollouts", samples=3, fed=True)
 
 
 @pytest.mark.parametrize(
-    ("other", "log", "reported", "totals"),
+    ("other", "log", "totals"),
     [
         # a task dropped from the definition keeps its row until its log
         # leaves. That is a second row, so the line is printed, and it is what
@@ -486,7 +486,6 @@ FED = SynthTask("rollouts", samples=3, fed=True)
         pytest.param(
             SynthTask("dropped", samples=6),
             {},
-            LiveFleet(),
             "10/10 samples · 100%",
             id="a_dropped_task",
         ),
@@ -496,18 +495,8 @@ FED = SynthTask("rollouts", samples=3, fed=True)
         pytest.param(
             FED,
             {"total": 3, "completed": 2},
-            LiveFleet(),
-            "mockllm/model · 10/10 samples · 100% · "
-            "plus 2/3 in 1 dynamic task, 1 errored",
+            "mockllm/model · 10/10 samples · 100% · plus 2/3 in 1 dynamic task",
             id="a_dynamic_task",
-        ),
-        pytest.param(
-            FED,
-            {"status": "started"},
-            live(FED, completed=1, total=6, in_flight=2, queued=3),
-            "mockllm/model · 10/10 samples · 100% · "
-            "plus 1/6 in 1 dynamic task, 2 running, 3 queued",
-            id="a_dynamic_task_still_running",
         ),
     ],
 )
@@ -515,13 +504,12 @@ def test_the_totals_are_over_the_run_s_own_tasks(
     tmp_path: Path,
     other: SynthTask,
     log: dict[str, Any],
-    reported: LiveFleet,
     totals: str,
 ) -> None:
     write_log(tmp_path, TASK, run_id="run-1")
     write_log(tmp_path, other, run_id="run-1", **log)
 
-    lines = progress_table(rows(tmp_path, [TASK], reported))
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
 
     assert lines[-1].strip() == totals
 
