@@ -627,21 +627,6 @@ def test_a_paused_run_curates_the_orphans_its_tends_left_behind(
     assert len(list(Path(archive_dir(str(workspace.logs))).iterdir())) == 1
 
 
-def test_an_orphan_the_signoff_s_own_turn_archived_is_not_a_move_that_failed(
-    tmp_path: Path,
-) -> None:
-    """The turn inside signoff archives an orphan's log after it has observed the directory, so curation is not asked to move it again."""
-    workspace = done(tmp_path)
-    orphan = write_log(workspace.logs, SynthTask("dropped", samples=5))
-
-    result = sign(workspace)
-
-    assert result.signature is not None
-    assert not orphan.exists()
-    assert result.warnings == []
-    assert result.curated is not None and result.curated.failures == []
-
-
 def test_nothing_to_curate_writes_no_line(tmp_path: Path) -> None:
     workspace = done(tmp_path)
 

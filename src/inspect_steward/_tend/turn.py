@@ -289,9 +289,6 @@ class TendResult:
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
 
-    archived_from: list[str] = field(default_factory=list[str])
-    """Where each log in `archived` was read from, in the same order. `observed` was read before the turn acted and still lists these logs, so a reader that acts on the observation afterwards (`signoff`'s curation) leaves them out."""
-
     dynamic_writing: list[str] = field(default_factory=list[str])
     """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing (`Detection.writing`). An unfinished log that its worker left for good is not among them."""
 
@@ -1508,7 +1505,6 @@ def _turn(
             spawned=acted.spawned,
             reaped=acted.reaped,
             archived=acted.archived,
-            archived_from=acted.archived_from,
             failures=acted.failures,
         ),
         observed,
@@ -1767,7 +1763,6 @@ class _Acted:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
-    archived_from: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
 
     journalled: bool = False
@@ -1861,7 +1856,6 @@ def _carry_out(
                     archived=destination,
                 )
                 acted.archived.append(destination)
-                acted.archived_from.append(action.location)
                 acted.journalled = True
     except Exception as ex:
         _failed(workspace, acted, _describe(action), ex)
