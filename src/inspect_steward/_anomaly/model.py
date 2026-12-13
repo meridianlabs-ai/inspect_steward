@@ -419,7 +419,6 @@ def composed_effect(
 
 __all__ = [
     "ABSORBING",
-    "NEEDS_MANIFEST_TASK",
     "SAMPLE_MARKED",
     "SAMPLE_MARKS",
     "SAMPLE_SHAPED",

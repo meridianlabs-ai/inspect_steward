@@ -48,7 +48,7 @@ from .._marks import MARK_ATTEMPTS, MarkRun, Runs, Target, resolve_runs, spawn_r
 from .._schedule import InFlight
 from .._worker import LiveFleet, Unavailable, requeue_sample
 from .._workspace import ACTION, RULING, Workspace, append_event, steward_log
-from .items import finding_label
+from .items import finding_label, some_tasks
 
 ACCEPTANCE_KEY = "steward_accepted"
 """The log-metadata key one acceptance writes. A fixed name rather than one composed from the class, because the reader who wants it months later is grepping for a word, and a key assembled per class would be unfindable."""
@@ -192,7 +192,7 @@ def policy_rulings(
             notes.append(
                 f"preauthorized pattern '{pattern}' grants {decided.value}, "
                 f"and the samples of {key} are in a dynamic task "
-                f"({', '.join(anomaly.evidence.tasks)}), for which Steward "
+                f"({some_tasks(anomaly.evidence.tasks)}), for which Steward "
                 f"does not carry it out (skipped)"
             )
             continue

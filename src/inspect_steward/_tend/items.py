@@ -1630,6 +1630,12 @@ def _where(tasks: Sequence[str]) -> str:
     return f" across {len(tasks)} tasks"
 
 
+def some_tasks(tasks: Sequence[str]) -> str:
+    """Tasks as a message names them: up to three, and how many more there are."""
+    more = f" and {len(tasks) - 3} more" if len(tasks) > 3 else ""
+    return f"{', '.join(tasks[:3])}{more}"
+
+
 def _task_failure(class_key: str) -> str:
     """What a `task:` class says the attempts did, from the key's second segment."""
     segments = class_key.split(":")

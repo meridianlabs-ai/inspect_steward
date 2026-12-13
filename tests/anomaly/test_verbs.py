@@ -419,6 +419,33 @@ class TestRule:
             assert code == 0, output
             assert len(recorded) == 1
 
+    def test_a_refusal_names_three_dynamic_tasks_and_counts_the_rest(
+        self, workspace: Workspace
+    ) -> None:
+        # a creator that adds a task for each of its samples gives a class
+        # across as many dynamic tasks as it has samples
+        fed = [SynthTask(f"rollouts-{n}", fed=True) for n in range(1, 6)]
+        for task in fed:
+            write_log(workspace.logs, task)
+        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        opened(
+            workspace,
+            key,
+            count=5,
+            tasks=[task.identifier for task in fed],
+            dynamic=True,
+        )
+
+        code, output = run(
+            "rule", key, "--disposition", "rerun", "--by", "kaia", "--reason", "again"
+        )
+
+        assert code != 0
+        assert (
+            "in a dynamic task (rollouts-1, rollouts-2, rollouts-3 and 2 more),"
+            in " ".join(output.split())
+        )
+
     def test_duplicate_arguments_land_one_ruling(self, workspace: Workspace) -> None:
         # two prefixes naming the same class are one decision, not a ruling
         # immediately superseded by its own copy

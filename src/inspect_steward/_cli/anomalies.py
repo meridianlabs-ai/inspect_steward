@@ -23,7 +23,7 @@ from .._anomaly.model import (
     needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
-from .._tend.items import finding_label, precedent_line
+from .._tend.items import finding_label, precedent_line, some_tasks
 from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
@@ -88,7 +88,9 @@ def refuse_for_dynamic_tasks(
     }
     for anomaly in anomalies.open:
         if anomaly.class_key in targets and needs_manifest_task(anomaly, decided):
-            tasks = ", ".join(named.get(task, task) for task in anomaly.evidence.tasks)
+            tasks = some_tasks(
+                [named.get(task, task) for task in anomaly.evidence.tasks]
+            )
             raise click.ClickException(
                 f"{decided.value} is refused for {anomaly.class_key}: its "
                 f"samples are in a dynamic task ({tasks}), which was added "
@@ -239,10 +241,8 @@ __all__ = [
     "match_class",
     "match_task",
     "open_class",
-    "open_classes",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
     "refuse_for_dynamic_tasks",
-    "settled_ruling",
 ]
