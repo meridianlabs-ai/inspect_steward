@@ -193,8 +193,12 @@ def test_a_dynamic_task_is_kept_with_the_run_and_shown_on_its_own_row(
     # log is left where its worker is writing it
     assert set(rows(running)) == {TaskState.INCOMPLETE, TaskState.DYNAMIC}
     assert running.summary.tasks == 1
-    assert rows(running)[TaskState.DYNAMIC].running == 3
+    fed = rows(running)[TaskState.DYNAMIC]
+    assert fed.running == 3
     assert running.archived == []
+    # the worker that is writing it was spawned before Inspect created it, so
+    # a signoff waits for it
+    assert running.dynamic_writing == [fed.identifier]
     # and only the task the worker was given is tuned
     (creator,) = started.manifest.tasks
     assert list(running.tuning.record["levels"]) == [creator.identifier]
@@ -205,6 +209,7 @@ def test_a_dynamic_task_is_kept_with_the_run_and_shown_on_its_own_row(
     assert len(list_eval_logs(str(workspace.logs))) == 2
     fed = rows(finished)[TaskState.DYNAMIC]
     assert (fed.completed, fed.total, fed.errored) == (2, 3, 1)
+    assert finished.dynamic_writing == []
 
     # the errored sample is raised like any task's, in a separate `:dynamic` class
     (raised,) = finished.anomalies.open

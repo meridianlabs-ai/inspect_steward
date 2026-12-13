@@ -287,7 +287,8 @@ def test_a_dynamic_log_a_running_worker_can_still_be_writing_refuses(
 ) -> None:
     """A task of the definition finishes before the tasks it added, so every task of the definition can be complete while a worker is still writing a dynamic task's log. Whatever fails in that log is not raised yet, so the run is not signed and is not offered for signing. A worker whose live read failed for one tend is still in the worker record, and holds the signature back all the same."""
     workspace, _ = unfinished_rollouts(tmp_path)
-    working(monkeypatch, (CREATOR,))
+    # spawned before the logs were created, so it is the worker that wrote them
+    working(monkeypatch, (CREATOR,), started="2026-08-23T18:59:58.250Z")
     pid = os.getpid()
     creator, rollouts = CREATOR.identifier, ROLLOUTS.identifier
     reporting(
@@ -1340,6 +1341,13 @@ class TestTheCoverageTheSignatureWasTakenOver:
         "scan coverage: of 4 transcripts, scoring_integrity reviewed 0",
     )
 
+    READ_COLUMNS = "inspect_steward._signoff.sign.read_columns"
+    """The read of the scanner's rows that the signature's count by sample uuid makes."""
+
+    @staticmethod
+    def times_out(parquet: Any, wanted: Any) -> Any:
+        raise TimeoutError("the object store timed out reading one file")
+
     @pytest.mark.parametrize(
         ("retry", "fed", "exceptions"),
         [
@@ -1389,11 +1397,8 @@ class TestTheCoverageTheSignatureWasTakenOver:
         # signoff run again records what an untroubled one would have
         workspace = scanned_run(tmp_path, retry="reran", fed="scanned")
 
-        def times_out(parquet: Any, wanted: Any) -> Any:
-            raise TimeoutError("the object store timed out reading one file")
-
         with monkeypatch.context() as failing:
-            failing.setattr("inspect_steward._signoff.sign.read_columns", times_out)
+            failing.setattr(self.READ_COLUMNS, self.times_out)
             refused = sign(workspace)
         recorded = read_signoff(read_journal(workspace.journal).events)
         signed = sign(workspace)
@@ -1402,6 +1407,20 @@ class TestTheCoverageTheSignatureWasTakenOver:
         assert refused.signature is None and recorded is None
         assert signed.signature is not None
         assert signed.signature.exceptions == self.NOTHING_REVIEWED
+
+    def test_a_run_with_no_dynamic_task_signs_the_count_the_fold_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count by sample uuid is made beside a dynamic task alone, so in
+        # every other run a read of the scanner's rows that would fail is not
+        # made and cannot refuse the signoff
+        workspace = scanned_run(tmp_path, retry="reused")
+        monkeypatch.setattr(self.READ_COLUMNS, self.times_out)
+
+        signed = sign(workspace)
+
+        assert signed.signature is not None
+        assert signed.signature.exceptions == ()
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(

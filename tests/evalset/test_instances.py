@@ -264,7 +264,10 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     assert entry == original
     # how many samples the read found and how many of them errored, which the
     # row of a dynamic task's log shows where its header has no counts
-    assert (entry.samples, entry.errored) == (2, 1)
+    served = classed_instances(
+        observe_logs(log_dir), errored_running=set(), cache=loaded
+    )
+    assert list(served.counts.values()) == [(2, 1)]
 
     written = path.read_text(encoding="utf-8")
     path.write_text(

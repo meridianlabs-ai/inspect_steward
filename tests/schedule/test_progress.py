@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_ai.log import HeadlineMetric
+from inspect_ai.log import HeadlineMetric, read_eval_log, write_eval_log
 from inspect_steward._evalset.observe import TaskState, observe_logs, observe_tasks
 from inspect_steward._tend import Progress, progress_table, task_progress
 from inspect_steward._tend.progress import (
@@ -41,7 +41,7 @@ from inspect_steward._worker import (
     write_interim,
 )
 
-from .._logs import SynthTask, synth_manifest, write_log
+from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -530,6 +530,7 @@ def test_dynamic_tasks_with_one_name_are_told_apart_by_task_id(tmp_path: Path) -
     assert sorted(line.split("  ")[0] for line in lines[1:3]) == sorted(
         f"↳ rollouts (task {task.task_id[:12]})" for task in (first, second)
     )
+    assert lines[-1].endswith("plus 20/20 in 2 dynamic tasks")
 
 
 @pytest.mark.parametrize(
@@ -553,6 +554,30 @@ def test_a_dynamic_task_s_row_has_the_model_its_log_records(
 
     assert (progress.rows[-1].name, progress.rows[-1].model) == ("rollouts", model)
     assert progress_table(progress)[-1].startswith("  mockllm/model ·") is shared
+
+
+def test_a_stopped_log_of_a_task_in_the_definition_keeps_its_header_s_counts(
+    tmp_path: Path,
+) -> None:
+    # an eval that is stopped writes its samples and no results. Only a
+    # dynamic task's row takes the counts of the samples read instead: a task
+    # in the definition is run again, and its required count is its total
+    left = write_log(
+        tmp_path,
+        TASK,
+        status="cancelled",
+        samples=[SynthSample(f"s{n}", score=1.0) for n in range(4)],
+    )
+    log = read_eval_log(str(left))
+    log.results = None
+    write_eval_log(log, str(left))
+    logs = observe_logs(tmp_path)
+    (attempt,) = logs.attempts[TASK.identifier]
+    observed = observe_tasks(synth_manifest([TASK]), logs)
+
+    (row,) = task_progress(observed, LiveFleet(), read={attempt.location: (4, 0)})
+
+    assert (row.completed, row.total, row.errored) == (0, 10, 0)
 
 
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:

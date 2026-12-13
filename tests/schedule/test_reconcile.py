@@ -1214,12 +1214,16 @@ def test_a_dynamic_task_s_log_is_neither_archived_nor_run(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     ("running", "unreadable", "archived"),
     [
-        pytest.param(False, False, ["removed", "rollouts"], id="with_its_creator_s"),
-        pytest.param(True, False, [], id="not_while_its_creator_is_running"),
+        pytest.param(
+            False, False, ["removed", "rollouts"], id="with_the_dropped_task_s"
+        ),
+        pytest.param(
+            True, False, [], id="not_while_a_task_of_its_eval_call_is_running"
+        ),
         pytest.param(False, True, ["removed"], id="not_while_a_log_is_unreadable"),
     ],
 )
-def test_a_dynamic_task_s_log_is_an_orphan_once_its_creator_leaves_the_manifest(
+def test_a_dynamic_task_s_log_is_an_orphan_once_no_task_of_its_eval_call_is_in_the_manifest(
     tmp_path: Path, running: bool, unreadable: bool, archived: list[str]
 ) -> None:
     """Once a relaunch drops the creator from the definition, the fed log is an orphan, like the creator's own log.

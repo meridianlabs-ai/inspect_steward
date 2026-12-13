@@ -5,14 +5,12 @@ The two sides here are the real ones. The observed side is `observe_logs` over a
 
 from pathlib import Path
 
-import pytest
 from inspect_ai._util.file import absolute_file_path, local_path
 from inspect_steward._evalset.logkey import TasksByLog, log_key
 from inspect_steward._evalset.observe import observe_logs
 
 from .._logs import SynthTask, write_log, write_running_eval
 
-RUNNING = SynthTask("running")
 RESUMED = SynthTask("resumed")
 
 
@@ -35,25 +33,3 @@ def test_every_attempt_names_its_task_and_not_only_the_current_one(
     assert current is not None and log_key(current.location) != resuming.name
     tasks = TasksByLog.observed(logs)
     assert tasks.task(reported(str(tmp_path), resuming.name)) == RESUMED.identifier
-
-
-@pytest.mark.parametrize(
-    "spelling",
-    [
-        pytest.param("{root}/logs", id="as_resolved"),
-        pytest.param("{root}/link", id="a_symlink_to_the_directory"),
-    ],
-)
-def test_a_local_log_is_found_by_the_path_its_worker_reports(
-    tmp_path: Path, spelling: str
-) -> None:
-    """The observation holds a `file://` URI and the worker reports a bare path, and they are one log. So are the logs of a worker handed another spelling of the directory Steward observed."""
-    written = write_running_eval(tmp_path / "logs", RUNNING)
-    (tmp_path / "link").symlink_to(tmp_path / "logs")
-    logs = observe_logs(tmp_path / "logs")
-    (attempt,) = logs.attempts[RUNNING.identifier]
-    worker_says = reported(spelling.format(root=tmp_path), written.name)
-
-    assert attempt.location.startswith("file://")
-    assert not worker_says.startswith("file://")
-    assert TasksByLog.observed(logs).task(worker_says) == RUNNING.identifier

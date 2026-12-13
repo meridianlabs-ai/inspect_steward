@@ -671,6 +671,13 @@ def test_a_task_its_worker_finished_is_still_listed_and_says_so(
             {"task-1": 4096, "dynamic-1": 8192},
             id="its_own_log_not_read_yet",
         ),
+        # the row that matches no log is dropped, and is not taken for the
+        # worker's own task, which has its row already
+        pytest.param(
+            {"logs/one.eval": "task-1"},
+            {"task-1": 4096},
+            id="the_dynamic_task_s_log_not_read_yet",
+        ),
         pytest.param({}, {"task-1": 4096}, id="neither_log_read_yet"),
     ],
 )

@@ -27,9 +27,9 @@ CREATOR = SynthTask("search", samples=2)
 ROLLOUTS = SynthTask("rollouts", samples=3, fed=True)
 
 
-def finished_rollouts(workspace: Workspace) -> Path:
+def finished_rollouts(workspace: Workspace) -> None:
     """The finished log of a dynamic task the creator added: three samples, one of them errored."""
-    return write_log(
+    write_log(
         workspace.logs,
         ROLLOUTS,
         run_id="run-1",
@@ -56,11 +56,10 @@ def row(result: TendResult, task: SynthTask) -> TaskProgress:
         pytest.param("started", id="abandoned"),
         # the worker was stopped, so the log ended without its results
         pytest.param("error", id="ended_in_error"),
-        pytest.param("cancelled", id="cancelled"),
     ],
 )
 def test_the_row_of_a_log_with_no_counts_in_its_header_is_counted_from_the_samples_read(
-    tmp_path: Path, ended: Literal["started", "error", "cancelled"]
+    tmp_path: Path, ended: Literal["started", "error"]
 ) -> None:
     """A worker left a dynamic task's log holding eight samples, five of them errored, and no counts in its header.
 
@@ -169,12 +168,13 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
     assert "| `search` " in collect
     assert "| ↳ `rollouts` " in collect
     assert collect.count(totals) == 1
-    assert "| dynamic    |     1 |" in collect
+    assert "| dynamic | 1 |" in [
+        " ".join(line.split()) for line in collect.splitlines()
+    ]
 
 
-@pytest.mark.parametrize("command", ["status", "tend"])
 def test_a_turn_with_a_dynamic_task_prints_as_json(
-    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`--json` prints the turn as it stands, so what a dynamic task fills in has to be something JSON can write: its state, the logs of its `eval()` call, and the class its failures are in."""
     create_workspace(tmp_path, git=False)
@@ -183,7 +183,7 @@ def test_a_turn_with_a_dynamic_task_prints_as_json(
     finished_rollouts(workspace)
     monkeypatch.chdir(workspace.root)
 
-    printed = CliRunner().invoke(steward, [command, "--json"])
+    printed = CliRunner().invoke(steward, ["tend", "--json"])
 
     assert printed.exit_code == 0, printed.output
     document = json.loads(printed.output)

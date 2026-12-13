@@ -54,8 +54,12 @@ def reporting(monkeypatch: pytest.MonkeyPatch, fleet: LiveFleet) -> None:
     monkeypatch.setattr("inspect_steward._tend.turn._live", read)
 
 
-def working(monkeypatch: pytest.MonkeyPatch, *workers: tuple[SynthTask, ...]) -> None:
-    """Have the turn find these workers alive, each given the tasks listed for it.
+def working(
+    monkeypatch: pytest.MonkeyPatch,
+    *workers: tuple[SynthTask, ...],
+    started: str = "",
+) -> None:
+    """Have the turn find these workers alive, each given the tasks listed for it and spawned at `started`.
 
     The worker record is substituted for the reason the fleet read is: a live worker is a process, and what is under test is what a turn does once it knows one is there.
     """
@@ -66,6 +70,7 @@ def working(monkeypatch: pytest.MonkeyPatch, *workers: tuple[SynthTask, ...]) ->
                 identifiers=tuple(task.identifier for task in tasks),
                 pid=os.getpid(),
                 host="here",
+                started=started,
             )
             for n, tasks in enumerate(workers)
         ]

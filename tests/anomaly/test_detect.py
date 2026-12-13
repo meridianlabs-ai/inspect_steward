@@ -17,7 +17,6 @@ from inspect_steward._schedule.reconcile import (
     InFlight,
     RunningWorker,
 )
-from inspect_steward._tend.coverage import coverage
 from inspect_steward._tend.detect import (
     UNIFORM_ZERO_MIN,
     detect,
@@ -534,49 +533,32 @@ class TestDynamic:
     CREATOR = SynthTask("search", samples=1)
     FED = SynthTask("rollouts", fed=True)
 
-    def test_an_errored_sample_of_a_dynamic_task_gets_its_own_class(
+    def test_a_failure_in_a_dynamic_task_s_sample_gets_a_class_of_its_own(
         self, tmp_path: Path
     ) -> None:
-        """The same failure in a sample of a manifest task and in a sample of a fed task is two classes: only the first can be re-run, and a ruling applies to a whole class."""
+        """The same failure in a sample of a manifest task and in a sample of a fed task is two classes, whatever its kind: only the first can be re-run, and a ruling applies to a whole class. So one rollout its approver ended does not put the run's own operator-limited samples beyond a re-run."""
         samples = [
             SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
-            SynthSample(2, score=1.0),
+            SynthSample(2, limit="operator", limit_reason="killed", score=0.0),
         ]
-        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=samples[:1], total=1)
+        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=samples, total=2)
         write_log(tmp_path, self.FED, run_id="run-1", samples=samples, total=2)
 
         detection = run(tmp_path, [self.CREATOR])
 
+        error = "error:evals.scorer.ScorerError@evals/scorer.py:score"
+        creator, fed = self.CREATOR.identifier, self.FED.identifier
         assert {
-            batch.class_key: {(one.task, one.sample_id) for one in batch.instances}
+            (batch.class_key, batch.kind, batch.dynamic): {
+                (one.task, one.sample_id) for one in batch.instances
+            }
             for batch in detection.batches
         } == {
-            "error:evals.scorer.ScorerError@evals/scorer.py:score": {
-                (self.CREATOR.identifier, "1"),
-            },
-            "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic": {
-                (self.FED.identifier, "1"),
-            },
+            (error, "error", False): {(creator, "1")},
+            (f"{error}:dynamic", "error", True): {(fed, "1")},
+            ("limit:operator", "limit", False): {(creator, "2")},
+            ("limit:operator:dynamic", "limit", True): {(fed, "2")},
         }
-        assert {batch.kind for batch in detection.batches} == {"error"}
-        assert [batch.dynamic for batch in detection.batches] == [False, True]
-
-    def test_an_operator_limited_sample_of_a_dynamic_task_gets_its_own_class(
-        self, tmp_path: Path
-    ) -> None:
-        """Every class read out of a dynamic task's log is its own class, whatever its kind: one rollout its approver ended must not put the run's own operator-limited samples beyond a re-run."""
-        limited = [SynthSample(1, limit="operator", limit_reason="killed", score=0.0)]
-        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=limited, total=1)
-        write_log(tmp_path, self.FED, run_id="run-1", samples=limited, total=1)
-
-        detection = run(tmp_path, [self.CREATOR])
-
-        assert [
-            (batch.class_key, batch.kind, batch.dynamic) for batch in detection.batches
-        ] == [
-            ("limit:operator", "limit", False),
-            ("limit:operator:dynamic", "limit", True),
-        ]
 
     def test_a_task_level_failure_of_a_dynamic_task_is_not_reported(
         self, tmp_path: Path
@@ -613,19 +595,6 @@ class TestDynamic:
         assert log_key(str(fed)) not in attempts
         assert len(attempts) == 1
 
-    def test_scan_coverage_does_not_count_a_dynamic_task_s_samples(
-        self, tmp_path: Path
-    ) -> None:
-        """Scan rows on a fed log are dropped, so counting its samples as needing a scan would report a gap that never closes."""
-        write_log(tmp_path, self.CREATOR, run_id="run-1")
-        write_log(tmp_path, self.FED, run_id="run-1")
-
-        observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
-        covered = coverage(observed, {}, reused={}, scanning=True)
-
-        assert list(covered.by_task) == [self.CREATOR.identifier]
-        assert covered.landed == self.CREATOR.required_samples
-
 
 class TestAbandoned:
     """A dynamic task's log that its eval left unfinished is read like a finished one.
@@ -634,16 +603,17 @@ class TestAbandoned:
     """
 
     CREATOR = SynthTask("search", samples=2)
+    OTHER = SynthTask("other")
     FED = SynthTask("rollouts", samples=8, fed=True)
     EARLY, LATER = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
     KEY = "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic"
 
-    def killed(self, log_dir: Path) -> Path:
+    def killed(self, log_dir: Path) -> None:
         """Both logs of the first `eval()` call, as a killed worker leaves them."""
         write_log(
             log_dir, self.CREATOR, status="started", run_id="run-1", created=self.EARLY
         )
-        return write_log(
+        write_log(
             log_dir,
             self.FED,
             status="started",
@@ -661,12 +631,12 @@ class TestAbandoned:
     BEFORE, BETWEEN = "2026-08-23T18:59:58.250Z", "2026-08-23T20:00:00.000Z"
     """Spawn instants as the in-flight record writes them: before the first call's logs were created, and after."""
 
-    def worker(self, started: str) -> InFlight:
+    def worker(self, started: str, given: SynthTask) -> InFlight:
         return InFlight(
             running=[
                 RunningWorker(
                     worker="w1",
-                    identifiers=(self.CREATOR.identifier,),
+                    identifiers=(given.identifier,),
                     pid=4242,
                     host="here",
                     started=started,
@@ -675,29 +645,33 @@ class TestAbandoned:
         )
 
     @pytest.mark.parametrize(
-        ("started", "resumed", "abandoned"),
+        ("started", "given", "resumed", "abandoned"),
         [
-            pytest.param(None, False, True, id="no worker"),
+            pytest.param(None, CREATOR, False, True, id="no worker"),
             # the worker that was spawned before the logs were created wrote them
-            pytest.param(BEFORE, False, False, id="its own worker"),
+            pytest.param(BEFORE, CREATOR, False, False, id="its own worker"),
+            # a worker that was given another task made another `eval()` call,
+            # however early it was spawned
+            pytest.param(BEFORE, OTHER, False, True, id="another task's worker"),
             # a log's creation instant is kept to the second, so a worker spawned
             # within that second can have written it
             pytest.param(
-                "2026-08-23T19:00:00.900Z", False, False, id="the same second"
+                "2026-08-23T19:00:00.900Z", CREATOR, False, False, id="the same second"
             ),
             # a worker the record lost has no spawn instant to compare
-            pytest.param("", False, False, id="spawn instant unknown"),
+            pytest.param("", CREATOR, False, False, id="spawn instant unknown"),
             # a worker spawned after the log was created is a respawn, and it
             # did not write its predecessor's logs, whether or not it has
             # created its own yet
-            pytest.param(BETWEEN, False, True, id="respawned, no log yet"),
-            pytest.param(BETWEEN, True, True, id="respawned, new log"),
+            pytest.param(BETWEEN, CREATOR, False, True, id="respawned, no log yet"),
+            pytest.param(BETWEEN, CREATOR, True, True, id="respawned, new log"),
         ],
     )
     def test_a_log_is_abandoned_unless_a_running_worker_can_have_written_it(
         self,
         tmp_path: Path,
         started: str | None,
+        given: SynthTask,
         resumed: bool,
         abandoned: bool,
     ) -> None:
@@ -714,8 +688,8 @@ class TestAbandoned:
 
         detection = run(
             tmp_path,
-            [self.CREATOR],
-            inflight=self.worker(started) if started is not None else None,
+            [self.CREATOR, self.OTHER],
+            inflight=self.worker(started, given) if started is not None else None,
         )
 
         errors = [

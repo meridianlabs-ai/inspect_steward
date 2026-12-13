@@ -19,11 +19,12 @@ from inspect_scout._transcript.types import TranscriptInfo
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.manifest import ManifestScan, write_manifest
+from inspect_steward._evalset.observe import observe_logs, observe_tasks
 from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
 from inspect_steward._schedule import SpawnTask
 from inspect_steward._signoff import OPEN_WINDOW, UNREAD, check
 from inspect_steward._tend import Level, Owner, Verdict, collect_markdown, turn_post
-from inspect_steward._tend.coverage import Coverage, TaskCoverage
+from inspect_steward._tend.coverage import Coverage, TaskCoverage, coverage
 from inspect_steward._tend.items import (
     ANOMALY,
     CONSTRUCTION_NOTE,
@@ -44,7 +45,7 @@ from inspect_steward._workspace import (
     create_workspace,
 )
 
-from .._logs import SynthSample, SynthTask, write_log
+from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 from .._posts import bullets
 from ..schedule.test_tend import observations, prepared, turn
 
@@ -733,6 +734,19 @@ class TestCoverage:
         assert result.dispositions.excluded == 1
         assert len(result.dispositions.affected[CLASS]) == 1
         assert CLASS in workspace.anomalies.read_text(encoding="utf-8")
+
+    def test_scan_coverage_does_not_count_a_dynamic_task_s_samples(
+        self, tmp_path: Path
+    ) -> None:
+        """Scan rows on a fed log are dropped, so counting its samples as needing a scan would report a gap that never closes."""
+        write_log(tmp_path, TASK, run_id="run-1")
+        write_log(tmp_path, SynthTask("rollouts", fed=True), run_id="run-1")
+
+        observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+        covered = coverage(observed, {}, reused={}, scanning=True)
+
+        assert list(covered.by_task) == [TASK.identifier]
+        assert covered.landed == TASK.required_samples
 
     def test_a_run_that_scans_nothing_reports_no_coverage_at_all(
         self, tmp_path: Path

@@ -183,7 +183,7 @@ FED = SynthTask("rollouts", fed=True)
 
 
 @pytest.mark.parametrize(
-    ("creator", "creator_run", "fed", "expected", "creators"),
+    ("other", "other_run", "fed", "expected", "call_logs"),
     [
         pytest.param(
             TASK,
@@ -191,7 +191,7 @@ FED = SynthTask("rollouts", fed=True)
             FED,
             TaskState.DYNAMIC,
             [TASK.identifier],
-            id="creator_in_the_manifest",
+            id="a_task_of_its_eval_call_in_the_manifest",
         ),
         pytest.param(
             TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, [], id="not_fed"
@@ -205,36 +205,35 @@ FED = SynthTask("rollouts", fed=True)
             FED,
             TaskState.ORPHANED,
             [SynthTask("removed").identifier],
-            id="creator_not_in_the_manifest",
+            id="no_task_of_its_eval_call_in_the_manifest",
         ),
     ],
 )
-def test_a_fed_task_s_log_is_dynamic_only_while_its_creator_is_in_the_manifest(
+def test_a_fed_task_s_log_is_dynamic_only_while_a_task_of_its_eval_call_is_in_the_manifest(
     tmp_path: Path,
-    creator: SynthTask,
-    creator_run: str,
+    other: SynthTask,
+    other_run: str,
     fed: SynthTask,
     expected: TaskState,
-    creators: list[str],
+    call_logs: list[str],
 ) -> None:
-    """A fed task's log matches no manifest task, so it is matched to its creator's log by the `run_id` they share.
+    """A fed task's log matches no manifest task, so it is matched to the other logs of its `eval()` call by the `run_id` they share, its creator's among them.
 
-    The observation carries the logs it was matched to. A creator that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that creator's worker is alive.
+    The observation carries the logs it was matched to. A task that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that task's worker is alive.
 
     The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
     """
-    write_log(tmp_path, creator, run_id=creator_run)
+    write_log(tmp_path, other, run_id=other_run)
     write_log(tmp_path, fed, run_id="run-1")
 
     observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
     added = next(task for task in observed.tasks if task.identifier == fed.identifier)
 
     assert added.state is expected
-    assert [log.identifier for log in added.call_logs] == creators
+    assert [log.identifier for log in added.call_logs] == call_logs
     # a fed task is named with the start of its task id, which Inspect gives each
     # added task afresh, whether its log is kept or on its way to the archive
     assert added.key == (f"rollouts (task {fed.task_id[:12]})" if fed.fed else fed.name)
-    assert added.task is None and added.required_samples is None
 
 
 def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(

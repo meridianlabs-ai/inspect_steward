@@ -353,44 +353,49 @@ class TestRule:
         assert code == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == [disposition]
 
+    FED_ERROR = "error:ValueError@evals/rollouts.py:solve:dynamic"
+    FED_LIMIT = "limit:operator:dynamic"
+    NAMED_DYNAMIC = "error:ValueError@evals/scorer.py:dynamic"
+
     @pytest.mark.parametrize(
-        ("verb", "disposition", "dynamic", "refused"),
+        ("verb", "disposition", "key", "refused"),
         [
             # Steward runs a re-run and a zero's scorer through a manifest
             # task, and writes an exclusion into a log it can run to its
             # finish, so both commands refuse them for a class of dynamic
-            # tasks' samples. The class is an ordinary error class, so the
-            # other dispositions are recorded
-            ("rule", "rerun", True, True),
-            ("propose", "rerun", True, True),
-            ("rule", "zero", True, True),
-            ("rule", "exclude", True, True),
-            ("propose", "exclude", True, True),
-            ("rule", "score", True, False),
+            # tasks' samples. The other dispositions that fit the kind of the
+            # class are recorded
+            ("rule", "rerun", FED_ERROR, True),
+            ("propose", "rerun", FED_ERROR, True),
+            ("rule", "zero", FED_ERROR, True),
+            ("rule", "exclude", FED_ERROR, True),
+            ("propose", "exclude", FED_ERROR, True),
+            ("rule", "score", FED_ERROR, False),
+            ("rule", "dismiss", FED_ERROR, False),
+            ("rule", "accept", FED_LIMIT, False),
             # what is refused is the class the window was opened as, not the
             # ending of its key: a manifest task's error raised in a function
-            # named `dynamic` has such a key, and is re-run
-            ("rule", "rerun", False, False),
+            # named `dynamic` has such a key, and is re-run, with the classes
+            # of dynamic tasks' samples open beside it
+            ("rule", "rerun", NAMED_DYNAMIC, False),
         ],
     )
     def test_rerun_exclude_and_zero_are_refused_for_a_dynamic_task(
         self,
         verb: str,
         disposition: str,
-        dynamic: bool,
+        key: str,
         refused: bool,
         workspace: Workspace,
     ) -> None:
         rollouts = SynthTask("rollouts", fed=True)
         write_log(workspace.logs, rollouts)
-        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        fed = [rollouts.identifier]
+        opened(workspace, self.FED_ERROR, count=2, tasks=fed, dynamic=True)
         opened(
-            workspace,
-            key,
-            count=2,
-            tasks=[rollouts.identifier if dynamic else DONE.identifier],
-            dynamic=dynamic,
+            workspace, self.FED_LIMIT, count=2, kind="limit", tasks=fed, dynamic=True
         )
+        opened(workspace, self.NAMED_DYNAMIC, count=2, tasks=[DONE.identifier])
 
         code, output = run(
             verb,
@@ -400,6 +405,7 @@ class TestRule:
                 if verb == "rule"
                 else ["--action", disposition]
             ),
+            *(["--effect", "two rollouts short"] if disposition == "accept" else []),
             "--reason",
             "the search went on without these two",
         )
@@ -1136,6 +1142,21 @@ def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(
     assert "'limit:operator' is already settled" in said
     assert "limit:operator:dynamic" in said
     assert read_journal(workspace.journal).events == before
+
+
+def test_a_class_that_opened_again_is_ruled_by_its_whole_key(
+    workspace: Workspace,
+) -> None:
+    # a class that recurs has a settled window and an open one under the one
+    # key, and the whole key names the open one
+    first, _ = run("rule", CLASS_A, "--disposition", "dismiss", "--reason", "one-off")
+    assert first == 0
+    opened(workspace, CLASS_A, count=1, refs=["ev2:s9:1:u9"])
+
+    code, output = run("rule", CLASS_A, "--disposition", "dismiss", "--reason", "again")
+
+    assert code == 0, output
+    assert len(rulings(workspace)) == 2
 
 
 class TestWhatAnAgentMayDecideAlone:
