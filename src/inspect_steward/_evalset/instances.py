@@ -91,7 +91,7 @@ class InstanceBatch:
     instances: tuple[Instance, ...]
 
     dynamic: bool = False
-    """Whether this is a class of dynamic tasks' samples (`classify.dynamic_class`). Steward cannot re-run or zero a sample of a dynamic task, so a class holds the samples of dynamic tasks or of manifest tasks, never both."""
+    """Whether this is a class of dynamic tasks' samples (`classify.dynamic_class`). Steward cannot re-run, zero or exclude a sample of a dynamic task, so a class holds the samples of dynamic tasks or of manifest tasks, never both."""
 
 
 SCAN_SHAPED = frozenset({"scan", "scanerror"})
@@ -497,14 +497,7 @@ def _log_entry(raw: object) -> _LogEntry | None:
     )
     samples, errored = record.get("samples"), record.get("errored")
     listed = record.get("instances")
-    if (
-        not isinstance(total, int)
-        or not isinstance(completed, int)
-        # an entry written without the read's counts is not used: its log is
-        # read again
-        or not isinstance(samples, int)
-        or not isinstance(errored, int)
-    ):
+    if not isinstance(total, int) or not isinstance(completed, int):
         return None
     instances: list[Instance] = []
     for one in cast(list[object], listed) if isinstance(listed, list) else []:
@@ -519,8 +512,10 @@ def _log_entry(raw: object) -> _LogEntry | None:
         completed=completed,
         instances=tuple(instances),
         zero=record.get("zero") is True,
-        samples=samples,
-        errored=errored,
+        # the read's counts are shown for a dynamic task's log alone, and an
+        # entry written without them is a manifest task's
+        samples=samples if isinstance(samples, int) else 0,
+        errored=errored if isinstance(errored, int) else 0,
     )
 
 

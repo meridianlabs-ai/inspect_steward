@@ -177,3 +177,25 @@ def test_a_task_its_worker_has_finished_leaves_the_sandbox_budget(
 
     assert sent == []
     assert result.tuning.record["levels"] == {running.identifier: BUDGET}
+
+
+def test_the_sandbox_budget_is_read_from_a_finished_task_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit a worker reports is the host's, and the next turn divides it among the workers it spawns.
+
+    A worker lists its task as finished from the last sample's end until it exits. A turn in that window that recorded no budget would let the next turn's spawns start at the ramp's floor each, past what the host supports.
+    """
+    finished, waiting = SynthTask("finished"), SynthTask("waiting", samples=400)
+    workspace, _ = prepared(tmp_path, [finished, waiting])
+    write_log(workspace.logs, finished)
+    working(monkeypatch, (finished,))
+    reporting(
+        monkeypatch,
+        LiveFleet(tasks={finished.identifier: replace(row(finished), finished=True)}),
+    )
+
+    result = turn(workspace)
+
+    assert result.tuning.record["levels"] == {}
+    assert result.tuning.record["budget"] == BUDGET

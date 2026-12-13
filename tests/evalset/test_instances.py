@@ -5,7 +5,6 @@ The claims: a settled log's summaries are read once ever; a running log's classe
 Every log here is a file `tests/_logs.py` wrote; no evals run.
 """
 
-import json
 from pathlib import Path
 
 from inspect_steward._evalset.instances import (
@@ -272,13 +271,6 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
         written.replace(f'"version": {CLASSED_VERSION}', '"version": 0'),
         encoding="utf-8",
     )
-    assert read_classed_cache(path).logs == {}
-
-    # an entry without those counts is not used either: its log is read again
-    document = json.loads(written)
-    for record in document["logs"].values():
-        del record["samples"]
-    path.write_text(json.dumps(document), encoding="utf-8")
     assert read_classed_cache(path).logs == {}
 
 

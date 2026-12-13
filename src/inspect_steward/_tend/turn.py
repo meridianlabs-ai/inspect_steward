@@ -1298,7 +1298,8 @@ def _turn(
     plan = plan_tuning(
         answered,
         ramp=resolve_samples_ramp(manifest, settings.pool),
-        budget=_positive(manifest.options.get("max_sandboxes")),
+        budget=_positive(manifest.options.get("max_sandboxes"))
+        or _reported_budget(fleet, inflight),
         baseline=history.baseline,
         holds=history.ramp_holds,
         last_step=history.last_step,
@@ -1586,11 +1587,7 @@ def _signals(
 ) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
-    **The tasks a running worker was given, and of those the ones it reports running.** The loop steers the setpoints Steward chose, for work Steward handed out, and the one record of what was handed out is the worker record (`InFlight.running_identifiers`): a worker's tasks are fixed when it is spawned, and are read back from the process itself where the record was lost. So that record is the test, and no property of a log or of a task's state is. It puts on the tuned side every task of the manifest that is running, and a task that a relaunch dropped from the manifest while its worker runs on: its setpoint is still one Steward chose, and its samples hold sandboxes until the worker stops.
-
-    **A dynamic task has a row and is left out** (scheduling.md §3.6, *Dynamic tasks are outside the tuning loop*). A worker also reports a row for each task that one of its tasks added to the eval, and no worker was given one of those. That holds for a task fed through a handle and for one added with a dataset of its own, which no log marks, and it holds in every state the log is in: kept with the run, held because its creator was dropped, or about to be archived as an orphan. A dynamic task's setpoint is its creator's to choose and a new one arrives with every task the creator adds, so tuning one would cut every other task's share for a level the next dynamic task undoes.
-
-    Only while the worker reports the task running (`LiveTask.running`), because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out. A task its worker has finished and still lists is not running: its limiter is still registered with nothing under it, and a setpoint nothing runs under holds no sandbox, so it leaves the sum when the task ends and not when the worker exits (scheduling.md §3.7).
+    The tasks a running worker was given (`InFlight.running_identifiers`) and reports as running (`LiveTask.running`). A dynamic task has a row and was given to no worker, so it is not tuned (scheduling.md §3.6). A task its worker has finished holds no sandbox, so it leaves the sum when it ends and not when the worker exits (§3.7). A task whose worker is busy contributes no window this turn, which the gates read as *not known to be clean* and wait out.
     """
     given = inflight.running_identifiers
     rows: list[TaskSignals] = []
@@ -1602,6 +1599,20 @@ def _signals(
             continue
         rows.append(signals(task.key, live))
     return rows
+
+
+def _reported_budget(fleet: LiveFleet, inflight: InFlight) -> int | None:
+    """The sandbox limit the workers report, or `None` where none reports one.
+
+    Read from every task a running worker was given and answered for, finished or not. The limit is a statement about the host, so it does not leave the tuning loop with a task that has finished (`_signals`), and the next turn's spawns are still divided against it.
+    """
+    given = inflight.running_identifiers
+    limits = [
+        task.sandboxes[1]
+        for identifier, task in fleet.tasks.items()
+        if identifier in given and task.sandboxes is not None
+    ]
+    return max(limits) if limits else None
 
 
 def _absent(

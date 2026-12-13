@@ -893,10 +893,19 @@ ROLE_CUT: dict[str, object] = {
 
 
 @pytest.mark.parametrize(
-    "dynamic", [False, True], ids=["a_role_model", "a_dynamic_task_s_model"]
+    ("third_row", "its_log", "charged"),
+    [
+        pytest.param(False, {}, True, id="a_role_model"),
+        pytest.param(
+            True, {"logs/three.eval": "dynamic-1"}, True, id="a_dynamic_task_s_model"
+        ),
+        # a row whose log is not read yet is dropped for the turn, and still
+        # claims its model: the cut is its own and no sibling's
+        pytest.param(True, {}, False, id="a_task_whose_log_is_not_read_yet"),
+    ],
 )
 def test_pushback_no_row_can_claim_is_charged_to_every_row(
-    sockets: Path, dynamic: bool
+    sockets: Path, third_row: bool, its_log: dict[str, str], charged: bool
 ) -> None:
     """The gate this feeds must fail closed, which narrowing on the primary model alone does not.
 
@@ -909,7 +918,7 @@ def test_pushback_no_row_can_claim_is_charged_to_every_row(
         "/tasks/T1/config": ROLE_CUT,
         "/tasks/T2/config": ROLE_CUT,
     }
-    if dynamic:
+    if third_row:
         grading = {**TASK, "eval_id": "E3", "task_id": "T3", "model": "openai/grader"}
         routes |= {
             "/tasks": [*PACKED_ROWS, {**grading, "log_location": "logs/three.eval"}],
@@ -917,12 +926,12 @@ def test_pushback_no_row_can_claim_is_charged_to_every_row(
             "/evals/E3/samples": SAMPLES,
         }
     with worker(sockets / "w.sock", routes) as target:
-        fleet = read_packed(
-            target.socket, {**CORRELATION, "logs/three.eval": "dynamic-1"}
-        )
+        fleet = read_packed(target.socket, {**CORRELATION, **its_log})
 
-    assert fleet.tasks["task-1"].scale_downs == (300.0, 400.0)
-    assert fleet.tasks["task-2"].scale_downs == (400.0,)
+    assert fleet.tasks["task-1"].scale_downs == (
+        (300.0, 400.0) if charged else (300.0,)
+    )
+    assert fleet.tasks["task-2"].scale_downs == ((400.0,) if charged else ())
 
 
 def test_a_knob_the_loop_cannot_turn_is_no_level(sockets: Path) -> None:

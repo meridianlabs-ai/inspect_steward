@@ -440,14 +440,15 @@ async def _read(
 
     live: list[LiveTask] = []
     identifiers = _identify(rows, target, logs)
-    # the models the worker's own tasks name, which is what narrows a packed
-    # row's pushback to its own controller. A dynamic task's row is left out:
-    # its window is not one the tuning loop reads, so a controller only it
-    # names has to stay unclaimed and be charged to every row of the process
+    # the models the worker's rows name, which is what narrows a packed row's
+    # pushback to its own controller. A dynamic task's row is left out: its
+    # window is not one the tuning loop reads, so a controller only it names
+    # has to stay unclaimed and be charged to every row of the process
     claimed = frozenset(
         model
         for row, identifier in zip(rows, identifiers, strict=True)
-        if identifier in target.identifiers and (model := _text(row.get("model")))
+        if (identifier is None or identifier in target.identifiers)
+        and (model := _text(row.get("model")))
     )
     for row, identifier in zip(rows, identifiers, strict=True):
         if identifier is None:
