@@ -201,7 +201,7 @@ def task_progress(
         observed: The log directory read against the manifest.
         fleet: What the running workers reported, empty when none are.
         coverage: Per task, how many of its landed samples the scanners reached. Omitted for a run that scans nothing, which is what takes the column off the table.
-        read: Per log whose sample summaries were read whole, how many samples it holds and how many of them errored (`Detection.counts`). An abandoned log never wrote the counts into its header and has no worker to report them, so its row takes them from here.
+        read: Per log whose sample summaries were read whole, how many samples it holds and how many of them errored (`Detection.counts`). What the row of a dynamic task's log shows where its header has no counts.
 
     Returns:
         A row per observed task.
@@ -420,7 +420,7 @@ def _counts(
 
     A running worker's own count is ahead of its log, which is buffered, so it wins wherever it exists. The manifest's `required_samples` is the denominator of last resort, because a task that has never run has no log to ask and its total is still known.
 
-    An abandoned log has neither source: its header was never given its counts and nothing is running it. It is the one unfinished log that is read whole (`read`), and its counts are the samples that read found, which are the samples its errors were classed from, so the row and the failure table are about the same samples.
+    A dynamic task's log whose header has no counts takes them from the read of its sample summaries (`read`), where there was one. Its eval ended without writing them — the log was abandoned, or its worker was stopped — and that read is what its errors were classed from, so the row and the failure table are about the same samples.
     """
     # an orphan has no manifest row and so no required count -- its log is the
     # only thing that knows how big it was
@@ -428,7 +428,7 @@ def _counts(
     if live is not None and live.samples.total:
         return live.samples.completed, live.samples.total, live.samples.errored
     if attempt is not None:
-        if attempt.status == "started" and attempt.location in read:
+        if task.dynamic and not attempt.total_samples and attempt.location in read:
             samples, errored = read[attempt.location]
             return samples - errored, samples, errored
         return (
