@@ -3,7 +3,6 @@
 Layer 1 like the rest of the item suite, and the whole point of step 30 is that this file is short: the rows are real (scout's own recorder wrote them), the fold is the tend's real fold, the window comes out of the real journal — and *nothing* between the class key and the signoff gate was written for scanning. What is asserted here is that the general machinery holds a finding as well as it holds an error, plus the things that are genuinely new: the notification hold, the construction posture, and what the signer is told about dismissals and scores kept as recorded.
 """
 
-import importlib
 import json
 import os
 import traceback
@@ -23,14 +22,7 @@ from inspect_steward._evalset.manifest import ManifestScan, write_manifest
 from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
 from inspect_steward._schedule import SpawnTask
 from inspect_steward._signoff import OPEN_WINDOW, UNREAD, check
-from inspect_steward._tend import (
-    Level,
-    Owner,
-    Verdict,
-    collect_markdown,
-    status,
-    turn_post,
-)
+from inspect_steward._tend import Level, Owner, Verdict, collect_markdown, turn_post
 from inspect_steward._tend.coverage import Coverage, TaskCoverage
 from inspect_steward._tend.items import (
     ANOMALY,
@@ -205,23 +197,6 @@ def corrupt(workspace: Workspace) -> None:
 
 def repair(workspace: Workspace) -> None:
     parquet(workspace).unlink()
-
-
-def unreadable_summaries(monkeypatch: pytest.MonkeyPatch, *logs: Path) -> None:
-    """Make every read Steward makes of these logs' sample summaries fail, while their headers still read.
-
-    The shape of a store that times out on one object, or of a log whose summaries were damaged: the task still shows its landed samples, and which samples they are cannot be read.
-    """
-    module = importlib.import_module("inspect_steward._evalset.instances")
-    real = module.read_eval_log_sample_summaries
-    names = {log.name for log in logs}
-
-    def read(location: str) -> Any:
-        if Path(location).name in names:
-            raise TimeoutError("the object store timed out reading one file")
-        return real(location)
-
-    monkeypatch.setattr(module, "read_eval_log_sample_summaries", read)
 
 
 def collected(workspace: Workspace) -> None:
@@ -710,9 +685,13 @@ class TestCoverage:
         first = self.whole()
         old = self.landed(workspace, first, created=self.FIRST, status="error")
         rerun = [SynthSample("s2", attempt=2), SynthSample("s3", attempt=2)]
-        new = self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
+        self.landed(workspace, [*first[:2], *rerun], created=self.SECOND)
         self.scanned(workspace, old, first)
-        unreadable_summaries(monkeypatch, new)
+
+        def unreadable(location: str) -> frozenset[str] | None:
+            return None
+
+        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
 
         result = turn(workspace)
 
@@ -730,28 +709,6 @@ class TestCoverage:
         assert "could not establish how many of 4 transcripts" in (
             workspace.analysis.read_text(encoding="utf-8")
         )
-
-    def test_coverage_reads_no_settled_log_of_its_own(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # the uuids of a settled log come from the read that classified it, so
-        # counting costs a tend or a `status` no read of its own, and there is
-        # no read whose failure could change the figure
-        workspace = scanning(tmp_path, land=False)
-        samples = self.whole()
-        self.scanned(workspace, self.landed(workspace, samples), samples[:3])
-
-        def unreadable(location: str) -> frozenset[str] | None:
-            return None
-
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
-
-        counts = [
-            turn(workspace).coverage.by_task[TASK.identifier],
-            status(workspace).coverage.by_task[TASK.identifier],
-        ]
-
-        assert counts == [TaskCoverage(scanned=3, landed=4)] * 2
 
     def test_a_finding_on_a_reused_sample_is_still_in_the_results(
         self, tmp_path: Path

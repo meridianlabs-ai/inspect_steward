@@ -16,7 +16,7 @@ from typing import Any
 from upath import UPath
 
 from .._evalset.classify import MESSAGE_CAP, scan_class, scan_error_class
-from .._evalset.instances import Instance, sample_ref
+from .._evalset.instances import Instance
 from .._evalset.logkey import log_key
 from .._evalset.observe import LogAttempt, UnreadableLog
 from .summary import read_columns
@@ -52,13 +52,10 @@ class ScanFindings:
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Scanners whose rows would not read. Merged into the turn's unreadable set, which is what makes them a blocker rather than a silence."""
 
-    unread: set[str] = field(default_factory=set[str])
-    """The names of those scanners. What such a scanner answered for is unknown, which is not the same as nothing: `answered` holds an empty entry for it so that it covers nothing, and this is what lets a count say *could not be read* where it would otherwise say zero (`_tend.coverage.Coverage.unread`)."""
+    recorded: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
+    """Per task identifier, the transcripts every scanner has recorded — coverage's numerator.
 
-    answered: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
-    """Per scanner, the sample uuids it has recorded a row for, whichever log a row names — coverage's numerator (`_tend.coverage`).
-
-    A row's transcript is its sample's uuid, and a retry copies the samples that already finished into its new log under the same uuids, so a row goes on answering for its sample after the log it names is replaced or archived. An **errored** row still counts, because a scanner that threw is its own class — counting it here as well would report one failure twice. One entry per configured scanner, empty for one with no rows or with rows that would not read (`unread` says which of the two).
+    **A transcript counts once each scanner has answered for it**, which is upstream's own resume predicate (`all(tid in s for s in scanned_per_scanner.values())`) rather than a rule invented here: a sample two of three scanners reached is a sample the third will be sent back for. An **errored** row still counts as recorded, because coverage is *recorded rows against landed samples* and a scanner that threw is its own class — counting it here as well would report one failure twice.
     """
 
 
@@ -73,20 +70,28 @@ def scan_findings(
     Args:
         scan_dir: The run's scan directory.
         scanners: The scanner names this run records under, from the committed merge — so a scanner that has recorded nothing yet is absent rather than an error.
-        attempts: The run's own log attempts, keyed by log **basename**. A row naming a log this mapping does not hold composes no finding: it belongs to an orphan on its way to the archive or to a dynamic task, and their findings are not this run's. A *superseded* attempt's rows are kept, exactly as `classed_instances` keeps a superseded log's errored samples — the census carries the run's whole history and the narrowing to what is in the results happens once, at the reporting layer (`rulings.affected_refs`).
+        attempts: The run's own log attempts, keyed by log **basename**. A row naming a log this mapping does not hold is dropped: it belongs to an orphan on its way to the archive, and an orphan's findings are not this run's. A *superseded* attempt's rows are kept, exactly as `classed_instances` keeps a superseded log's errored samples — the census carries the run's whole history and the narrowing to what is in the results happens once, at the reporting layer (`rulings.affected_refs`).
 
     Returns:
-        The findings, the sample uuids each scanner has answered for, and any scanner whose parquet would not read. Never raises over the store: every read of it is one scanner's, and a failure is that scanner's entry in `ScanFindings.unreadable`.
+        The findings, the transcripts each task has recorded, and any scanner whose parquet would not read.
     """
     root = UPath(scan_dir)
     found = ScanFindings()
+    answered: list[dict[str, set[str]]] = []
     for scanner in scanners:
         parquet = root / f"{scanner}.parquet"
+        if not parquet.exists():
+            # **an empty answer, not an absent one**, and the difference is the
+            # whole of what coverage is for. A scanner in the committed merge
+            # with no file at all has answered for nothing, so it covers
+            # nothing -- and dropping it from the intersection would let one
+            # scanner that ran report the run as fully scanned while another
+            # never started. That is the added-scanner gap (exec §13 item 9)
+            # and it is exactly what must stay visible
+            answered.append({})
+            continue
         try:
-            # asking whether the file is there is a read of the store like any
-            # other, so a store that will not answer costs each scanner its own
-            # entry here rather than raising out of the whole read
-            rows = read_columns(parquet, FINDING_COLUMNS) if parquet.exists() else None
+            rows = read_columns(parquet, FINDING_COLUMNS)
         except Exception as ex:
             # a file this version cannot project costs its own scanner and
             # never the census -- but it is reported rather than swallowed,
@@ -98,27 +103,52 @@ def scan_findings(
                     what=f"{scanner}'s scan results",
                 )
             )
-            found.unread.add(scanner)
             # and it covers nothing either, for the stronger version of the
-            # reason an absent file covers nothing: what this file said is
-            # unknown, so nothing in it can be counted as answered
-            found.answered[scanner] = set()
+            # same reason: what this file said is unknown, so nothing in it can
+            # be counted as answered. The run is already refused over the
+            # unreadable file; the coverage figure simply does not claim
+            # otherwise while it stands
+            answered.append({})
             continue
-        if rows is None:
-            # **an empty answer, not an absent one**, and the difference is the
-            # whole of what coverage is for. A scanner in the committed merge
-            # with no file at all has answered for nothing, so it covers
-            # nothing -- and dropping it from the intersection would let one
-            # scanner that ran report the run as fully scanned while another
-            # never started. That is the added-scanner gap (exec §13 item 9)
-            # and it is exactly what must stay visible
-            found.answered[scanner] = set()
-            continue
-        found.answered[scanner] = {
-            uuid for row in rows if (uuid := _text(row["transcript_id"]))
-        }
+        answered.append(_answered(rows, attempts=attempts))
         found.instances.extend(_instances(rows, scanner=scanner, attempts=attempts))
+    found.recorded.update(_covered(answered))
     return found
+
+
+def _answered(
+    rows: list[dict[str, Any]], *, attempts: Mapping[str, LogAttempt]
+) -> dict[str, set[str]]:
+    """One scanner's transcripts, per task — read off the rows already in hand.
+
+    Free: every row of the projection carries the log it names and the transcript it is about, and the caller's `attempts` map already turns the first into a task. A row naming a log the run does not own is dropped exactly as a finding is.
+    """
+    answered: dict[str, set[str]] = {}
+    for row in rows:
+        attempt = attempts.get(log_key(row["transcript_source_uri"]))
+        if attempt is None:
+            continue
+        answered.setdefault(attempt.identifier, set()).add(_text(row["transcript_id"]))
+    return answered
+
+
+def _covered(answered: list[dict[str, set[str]]]) -> dict[str, set[str]]:
+    """The transcripts *every* scanner answered for, per task — the intersection.
+
+    **One entry per configured scanner, empty ones included**, which is the whole reason this is an intersection rather than a union. A scanner with no parquet has answered for nothing; contributing nothing instead of an empty set would take it out of the intersection entirely and let the scanners that *did* run report the run as fully covered on its behalf. That is precisely the shape of the two failures coverage exists to show — a scanner added at a re-launch that will never revisit the transcripts already landed, and a scanner that never started at all.
+
+    The caller is what guarantees the entries are one per scanner; with no scanners at all there is nothing to intersect and nothing is covered.
+    """
+    if not answered:
+        return {}
+    tasks: set[str] = set()
+    for one in answered:
+        tasks.update(one)
+    covered: dict[str, set[str]] = {}
+    for task in tasks:
+        sets: list[set[str]] = [one.get(task, set()) for one in answered]
+        covered[task] = set[str].intersection(*sets)
+    return covered
 
 
 def _instances(
@@ -158,9 +188,10 @@ def _instances(
         instances.append(
             Instance(
                 class_key=class_key,
-                # the reference `_evalset.instances._instance` composes for
-                # the same sample, through the one function that spells it
-                ref=sample_ref(eval_id, sample_id, epoch, uuid),
+                # byte-identical to what `_evalset.instances._instance` composes
+                # for the same sample: the two are joined by nothing but this
+                # format, so they are pinned against each other by a test
+                ref=f"{eval_id}:{sample_id}:{epoch}:{uuid}",
                 task=attempt.identifier,
                 location=attempt.location,
                 message=message[:MESSAGE_CAP],

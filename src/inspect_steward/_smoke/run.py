@@ -544,7 +544,7 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
 
     **Finalized rather than merely synced**, which is what a terminal scan wants and what no other non-signoff caller does: the rehearsal is over the moment this runs, so pruning orphans and marking the scan complete is simply true here. It also exercises the finalize path itself, which is one more thing a rehearsal is for.
 
-    **Coverage is folded here and not left to the findings**, because the two answer different questions and only one of them is *did the scanners run*. Through the tend's own `coverage`, by sample uuid, so a task that `eval_set()` retried inside the worker is counted over its current log alone.
+    **Coverage is folded here and not left to the findings**, because the two answer different questions and only one of them is *did the scanners run*. Through the tend's own `coverage` — with no `reused` and nothing `unverified`, since a rehearsal spawns once and never resumes, which is the one shape that function's three states exist to separate.
     """
     if plan.manifest.scan is None:
         return Folded()
@@ -563,18 +563,22 @@ def fold(plan: Plan, logs: ObservedLogs) -> Folded:
     found = scan_findings(
         directory,
         scanners=plan.scanners,
-        attempts=scan_attempts(observed),
+        attempts=scan_attempts(observed, logs),
     )
     errors.extend(
         f"{one.what} {one.location}: {one.reason}" for one in found.unreadable
     )
+    # **`reused` rather than an assertion that a rehearsal never resumes.** It
+    # spawns once and respawns nothing, but `eval_set()` retries a failed task
+    # inside the worker -- and for a task with two logs the recorded rows are
+    # the union across both, which reads as full coverage over transcripts the
+    # current log replaced
+    reused, unverified = reused_samples(observed, found)
     reached = coverage(
         observed,
-        found.answered,
-        # nothing has classified a rehearsal's logs, so each task's current log
-        # is read once for its sample uuids
-        reused=reused_samples(observed, found, {}),
-        unread=found.unread,
+        found.recorded,
+        reused=reused,
+        unverified=unverified,
         scanning=True,
     )
     return Folded(

@@ -508,7 +508,7 @@ class TestScanAttempts:
         write_log(tmp_path, task)
         logs = observe_logs(tmp_path)
 
-        mapped = scan_attempts(observe_tasks(synth_manifest([task]), logs))
+        mapped = scan_attempts(observe_tasks(synth_manifest([task]), logs), logs)
 
         assert set(mapped) == {
             log_key(attempt.location)
@@ -526,7 +526,7 @@ class TestScanAttempts:
         logs = observe_logs(tmp_path)
 
         wanted = SynthTask("wanted")
-        assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs)) == {}
+        assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
 
 
 class TestDynamic:
@@ -607,34 +607,25 @@ class TestDynamic:
         fed = write_log(tmp_path, self.FED, run_id="run-1")
 
         logs = observe_logs(tmp_path)
-        attempts = scan_attempts(observe_tasks(synth_manifest([self.CREATOR]), logs))
+        attempts = scan_attempts(
+            observe_tasks(synth_manifest([self.CREATOR]), logs), logs
+        )
 
         assert log_key(str(fed)) not in attempts
         assert len(attempts) == 1
 
-    def test_each_scanner_is_counted_over_the_samples_in_the_run_s_results(
+    def test_scan_coverage_does_not_count_a_dynamic_task_s_samples(
         self, tmp_path: Path
     ) -> None:
-        """A scanner's count is of the samples in the current log of each of the run's tasks, and a sample counts as scanned once every scanner has answered for it: a transcript the current log does not hold, and one of a dynamic task, add nothing."""
-        task = SynthTask("probe", samples=4)
-        write_log(tmp_path, task, run_id="run-1")
+        """Scan rows on a fed log are dropped, so counting its samples as needing a scan would report a gap that never closes."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
         write_log(tmp_path, self.FED, run_id="run-1")
-        observed = observe_tasks(synth_manifest([task]), observe_logs(tmp_path))
-        current = frozenset({"u1", "u2", "u3", "u4"})
 
-        covered = coverage(
-            observed,
-            {
-                "thorough": {*current, "replaced", "r1", "r2"},
-                "sparse": {"u1", "replaced"},
-            },
-            reused={task.identifier: current},
-            scanning=True,
-        )
+        observed = observe_tasks(synth_manifest([self.CREATOR]), observe_logs(tmp_path))
+        covered = coverage(observed, {}, reused={}, scanning=True)
 
-        assert list(covered.by_task) == [task.identifier]
-        assert (covered.scanned, covered.landed) == (1, 4)
-        assert covered.scanners == {"thorough": 4, "sparse": 1}
+        assert list(covered.by_task) == [self.CREATOR.identifier]
+        assert covered.landed == self.CREATOR.required_samples
 
 
 class TestAbandoned:

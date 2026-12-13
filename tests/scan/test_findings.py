@@ -324,9 +324,6 @@ def test_a_row_naming_a_log_the_run_no_longer_owns_is_dropped(
     )
 
     assert findings.instances == []
-    # the scanner still answered for the sample: a retry may have carried it
-    # into a log of the run under the same uuid, which coverage decides
-    assert findings.answered["scoring_integrity"] == {"u1"}
 
 
 def test_the_join_survives_the_two_spellings_of_one_path(tmp_path: Path) -> None:
@@ -353,10 +350,10 @@ def test_a_scanner_with_no_parquet_is_absent_rather_than_an_error(
 class TestWhatEveryScannerAnsweredFor:
     """Coverage's numerator, and the one way it can lie.
 
-    A transcript counts as scanned once **every** configured scanner has answered for it — upstream's own resume predicate. The failure worth a class of its own is the scanner that produced no file at all: leaving it out of what coverage intersects lets the scanners that did run report the run as fully scanned on its behalf, which is exactly the shape of the two things coverage exists to show (a scanner added at a re-launch, and one that never started).
+    A transcript counts as recorded once **every** configured scanner has answered for it — upstream's own resume predicate. The failure worth a class of its own is the scanner that produced no file at all: dropping it from the intersection lets the scanners that did run report the run as fully scanned on its behalf, which is exactly the shape of the two things coverage exists to show (a scanner added at a re-launch, and one that never started).
     """
 
-    def test_a_transcript_both_scanners_answered_for_is_recorded_for_both(
+    def test_a_transcript_both_scanners_answered_for_is_recorded(
         self, tmp_path: Path
     ) -> None:
         scan_dir = scan_dir_with(tmp_path, [row(uuid="u1"), row(uuid="u2")])
@@ -364,21 +361,16 @@ class TestWhatEveryScannerAnsweredFor:
 
         found = scan_findings(scan_dir, scanners=SCANNERS, attempts=attempts())
 
-        assert found.answered == {
-            "scoring_integrity": {"u1", "u2"},
-            "quiet": {"u1", "u2"},
-        }
+        assert found.recorded == {"cybench@openai/gpt-5": {"u1", "u2"}}
 
-    def test_a_transcript_only_one_scanner_reached_is_recorded_for_that_one(
-        self, tmp_path: Path
-    ) -> None:
-        # the other scanner will be sent back for it, so it is not covered yet
+    def test_a_transcript_only_one_scanner_reached_is_not(self, tmp_path: Path) -> None:
+        # the third scanner will be sent back for it, so it is not covered yet
         scan_dir = scan_dir_with(tmp_path, [row(uuid="u1"), row(uuid="u2")])
         write_parquet(Path(scan_dir), "quiet", [row(uuid="u1")])
 
         found = scan_findings(scan_dir, scanners=SCANNERS, attempts=attempts())
 
-        assert found.answered == {"scoring_integrity": {"u1", "u2"}, "quiet": {"u1"}}
+        assert found.recorded == {"cybench@openai/gpt-5": {"u1"}}
 
     def test_a_scanner_that_produced_no_file_covers_nothing(
         self, tmp_path: Path
@@ -392,8 +384,7 @@ class TestWhatEveryScannerAnsweredFor:
             attempts=attempts(),
         )
 
-        assert found.answered["quiet"] == set()
-        assert found.unread == set()
+        assert found.recorded == {"cybench@openai/gpt-5": set()}
 
     def test_a_parquet_that_will_not_read_covers_nothing_either(
         self, tmp_path: Path
@@ -405,11 +396,8 @@ class TestWhatEveryScannerAnsweredFor:
 
         found = scan_findings(scan_dir, scanners=SCANNERS, attempts=attempts())
 
-        assert found.answered["quiet"] == set()
+        assert found.recorded == {"cybench@openai/gpt-5": set()}
         assert len(found.unreadable) == 1
-        # and it is named apart from a scanner with no file, because what it
-        # answered for is unknown rather than nothing
-        assert found.unread == {"quiet"}
 
     def test_an_errored_row_still_counts_as_recorded(self, tmp_path: Path) -> None:
         # coverage is recorded rows against landed samples, and a scanner that
@@ -420,7 +408,7 @@ class TestWhatEveryScannerAnsweredFor:
 
         found = scan_findings(scan_dir, scanners=SCANNERS, attempts=attempts())
 
-        assert found.answered["scoring_integrity"] == {"u1"}
+        assert found.recorded == {"cybench@openai/gpt-5": {"u1"}}
 
 
 def test_a_parquet_this_version_cannot_project_costs_only_its_scanner(
