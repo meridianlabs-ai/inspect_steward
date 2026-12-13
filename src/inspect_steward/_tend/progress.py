@@ -586,11 +586,10 @@ def fleet_totals(progress: Progress) -> str | None:
 
     One source for the terminal's task-table footer (`_tend.table`) and the operator page's fleet line (`_tend.render`), so the two surfaces cannot disagree about where the run stands. `None` where the table has one row, which the line would only restate. Any second row brings the line: a second task of the run, a dynamic task's row, or the row of a task dropped from the definition whose log has not left yet. The totals are still the run's alone, so beside a row that is not one of the run's tasks the line is what says that the row's samples are not in them.
 
-    The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 3/6 in 1 dynamic task, 2 running, 1 errored`), so the work is still summed for a reader and is not added to the run's figures. The clause is over the run's dynamic tasks (`Progress.dynamic`): finished, running and abandoned logs alike.
+    The totals are over the run's own tasks (`Progress.counted`). Where the run has dynamic tasks, their samples follow as a clause of their own (`plus 3/6 in 1 dynamic task`), so the work is still summed for a reader and is not added to the run's figures. The clause is over the run's dynamic tasks (`Progress.dynamic`): finished, running and abandoned logs alike. What is running, queued and errored in each is on its own row.
     """
     if len(progress.rows) < 2:
         return None
-    dynamic = progress.dynamic
     parts = [f"{progress.completed}/{progress.total} samples"]
     if progress.total:
         parts.append(f"{round(progress.fraction * 100)}%")
@@ -600,26 +599,12 @@ def fleet_totals(progress: Progress) -> str | None:
         parts.append(f"{progress.queued} queued")
     if progress.errored:
         parts.append(f"{progress.errored} errored")
-    if dynamic:
+    if dynamic := progress.dynamic:
         completed = sum(row.completed for row in dynamic)
         total = sum(row.total for row in dynamic)
-        moving = [
-            f"{count} {name}"
-            for count, name in (
-                (sum(row.running for row in dynamic), "running"),
-                (sum(row.queued for row in dynamic), "queued"),
-                (sum(row.errored for row in dynamic), "errored"),
-            )
-            if count
-        ]
         parts.append(
-            ", ".join(
-                [
-                    f"plus {completed}/{total} in {len(dynamic)} dynamic "
-                    f"task{'' if len(dynamic) == 1 else 's'}",
-                    *moving,
-                ]
-            )
+            f"plus {completed}/{total} in {len(dynamic)} dynamic "
+            f"task{'' if len(dynamic) == 1 else 's'}"
         )
     return " · ".join(parts)
 

@@ -126,7 +126,7 @@ def test_an_abandoned_log_reads_the_same_in_every_place_that_reports_it(
     assert result.dispositions.outcomes[finished.identifier] == {"errored": 1}
     assert result.dispositions.outcomes[CREATOR.identifier] == {"excluded": 1}
     assert fleet_totals(result.progress) == (
-        "1/2 samples · 50% · 1 errored · plus 5/11 in 2 dynamic tasks, 6 errored"
+        "1/2 samples · 50% · 1 errored · plus 5/11 in 2 dynamic tasks"
     )
     assert marks_note(result) == "Scores are over 1 of 2 samples (1 excluded)."
     assert any(
@@ -160,7 +160,7 @@ def test_a_log_left_in_place_for_an_unreadable_file_is_an_orphan_s_and_summed_no
 
     assert result.archived == []
     assert fleet_totals(result.progress) == (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task"
     )
     assert [anomaly.evidence.tasks for anomaly in result.anomalies.open] == [
         (matched.identifier,)
@@ -214,7 +214,7 @@ def test_one_failed_read_of_the_creator_s_log_does_not_archive_its_dynamic_task_
     assert [Path(location).name for location in read.archived] == [left.name]
     assert row(read, fed).state is TaskState.DYNAMIC
     assert fleet_totals(read.progress) == (
-        "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+        "2/2 samples · 100% · plus 2/3 in 1 dynamic task"
     )
 
 
@@ -363,7 +363,7 @@ def test_a_dynamic_task_s_row_is_marked_on_every_page_that_shows_the_task_table(
 
     result = turn(workspace)
 
-    totals = "2/2 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
+    totals = "2/2 samples · 100% · plus 2/3 in 1 dynamic task"
     terminal = progress_table(result.progress)
     assert [line.split()[0] for line in terminal[:2]] == ["✓", "↳"]
     assert terminal[-1] == f"  mockllm/model · {totals}"

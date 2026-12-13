@@ -502,9 +502,7 @@ def test_a_dynamic_task_s_samples_are_shown_and_not_added_to_the_run_s_totals(
     assert [row.state for row in progress.rows][-1] is TaskState.DYNAMIC
     assert (progress.completed, progress.total, progress.errored) == (16, 16, 0)
     assert any("rollouts" in line and "2/3" in line for line in lines)
-    assert lines[-1].endswith(
-        "16/16 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
-    )
+    assert lines[-1].endswith("16/16 samples · 100% · plus 2/3 in 1 dynamic task")
 
 
 def test_a_run_of_one_task_shows_its_dynamic_work_in_the_totals(
@@ -518,23 +516,7 @@ def test_a_run_of_one_task_shows_its_dynamic_work_in_the_totals(
 
     lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
 
-    assert lines[-1].endswith(
-        "10/10 samples · 100% · plus 2/3 in 1 dynamic task, 1 errored"
-    )
-
-
-def test_the_dynamic_clause_says_what_is_running_and_waiting(tmp_path: Path) -> None:
-    # a dynamic task's in-flight and queued samples are in no total of the
-    # run's, so the clause that sums its samples sums these too
-    write_log(tmp_path, TASK, run_id="run-1")
-    write_log(tmp_path, FED, status="started", run_id="run-1")
-    fleet = live(FED, completed=1, total=6, in_flight=2, queued=3)
-
-    lines = progress_table(rows(tmp_path, [TASK], fleet))
-
-    assert lines[-1].endswith(
-        "10/10 samples · 100% · plus 1/6 in 1 dynamic task, 2 running, 3 queued"
-    )
+    assert lines[-1].endswith("10/10 samples · 100% · plus 2/3 in 1 dynamic task")
 
 
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:
