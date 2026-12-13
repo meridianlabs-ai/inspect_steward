@@ -335,14 +335,6 @@ class TaskObservation:
         return any(attempt.dynamic for attempt in self.attempts)
 
     @property
-    def counted(self) -> bool:
-        """Whether this is one of the run's tasks, so that the samples of its current log are the run's results.
-
-        True for a task in the manifest. False for a dynamic task, whose log is kept with the run and shown, and for an orphan, whose log is leaving. Every figure that describes the run's results asks this, so a log being in the directory is never read as its samples counting.
-        """
-        return self.task is not None
-
-    @property
     def attempts(self) -> list[LogAttempt]:
         """Every log of this task, oldest first."""
         attempts = list(self.superseded)
@@ -387,8 +379,8 @@ class ObservedTasks:
 
     @property
     def counted(self) -> list[TaskObservation]:
-        """The run's tasks (`TaskObservation.counted`), in manifest order."""
-        return [task for task in self.tasks if task.counted]
+        """The manifest's tasks, in manifest order."""
+        return [task for task in self.tasks if task.task is not None]
 
 
 async def observe_logs_async(

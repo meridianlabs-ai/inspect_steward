@@ -2680,9 +2680,9 @@ def reused_samples(
     """
     flagged = {instance.task for instance in found.instances}
     reused: dict[str, frozenset[str]] = {}
-    for task in observed.counted:
+    for task in observed.tasks:
         current = task.current
-        if current is None:
+        if task.task is None or current is None:
             continue
         entry = classed.get(current.location)
         if entry is not None:
@@ -2717,8 +2717,8 @@ def scan_coverage(
     found = scan_findings(scan_dir, scanners=scanners, attempts=scan_attempts(observed))
     current = {
         task.identifier: task.current
-        for task in observed.counted
-        if task.current is not None
+        for task in observed.tasks
+        if task.task is not None and task.current is not None
     }
     kept = {
         attempt.location: entry

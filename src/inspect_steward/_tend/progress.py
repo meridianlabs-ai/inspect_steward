@@ -181,14 +181,6 @@ class TaskProgress:
     def fraction(self) -> float:
         return self.completed / self.total if self.total else 0.0
 
-    @property
-    def counted(self) -> bool:
-        """Whether this row's samples are the run's results: the row of a task in the manifest (`TaskObservation.counted`).
-
-        Read off the state, which is `DYNAMIC` or `ORPHANED` for exactly the rows with no manifest task. Such a row is shown in every table, and its samples are left out of every figure about the run as a whole (`Progress`).
-        """
-        return self.state not in (TaskState.DYNAMIC, TaskState.ORPHANED)
-
 
 def task_progress(
     observed: ObservedTasks,
@@ -454,11 +446,11 @@ def _queued(
 
     **Derived where no worker is answering, rather than left at zero.** A worker reports its own queue and is the better source while there is one, but most of a sweep is not running at any moment — and a table where the queue column appears only for the tasks that happen to have a live worker is a column that comes and goes between one post and the next. What a reader wants from it is the same either way: how much of this is still to come.
 
-    A task nothing will run has no queue. That is a finished task, or a task that is not counted (an orphan or a dynamic task).
+    A task nothing will run has no queue. That is a finished task, or a task that is not in the manifest (an orphan or a dynamic task).
     """
     if live is not None:
         return live.samples.queued
-    if task.state is TaskState.COMPLETE or not task.counted:
+    if task.state is TaskState.COMPLETE or task.task is None:
         return 0
     return max(0, total - completed - errored)
 
@@ -552,8 +544,12 @@ class Progress:
 
     @property
     def counted(self) -> list[TaskProgress]:
-        """The rows of the run's own tasks, which every total below is over."""
-        return [row for row in self.rows if row.counted]
+        """The rows of the manifest's tasks, which every total below is over. A row with no manifest task has the state `DYNAMIC` or `ORPHANED`."""
+        return [
+            row
+            for row in self.rows
+            if row.state not in (TaskState.DYNAMIC, TaskState.ORPHANED)
+        ]
 
     @property
     def dynamic(self) -> list[TaskProgress]:

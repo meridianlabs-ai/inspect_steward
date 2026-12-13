@@ -259,7 +259,7 @@ def test_the_model_every_row_ran_under_is_named_with_a_dynamic_task_in_the_table
     ]
     assert said == [named] * 3
     if added is not None:
-        (dynamic,) = [row for row in result.progress.rows if not row.counted]
+        (dynamic,) = result.progress.dynamic
         assert (dynamic.name, dynamic.model) == ("rollouts", added)
 
 
