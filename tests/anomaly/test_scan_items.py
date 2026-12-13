@@ -740,7 +740,11 @@ class TestCoverage:
         workspace = scanning(tmp_path, land=False)
         samples = self.whole()
         self.scanned(workspace, self.landed(workspace, samples), samples[:3])
-        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", lambda _: None)
+
+        def unreadable(location: str) -> frozenset[str] | None:
+            return None
+
+        monkeypatch.setattr("inspect_steward._tend.turn.sample_uuids", unreadable)
 
         counts = [
             turn(workspace).coverage.by_task[TASK.identifier],

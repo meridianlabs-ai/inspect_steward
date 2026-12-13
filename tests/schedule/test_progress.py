@@ -486,7 +486,7 @@ FED = SynthTask("rollouts", samples=3, fed=True)
         pytest.param(
             SynthTask("dropped", samples=6),
             {},
-            None,
+            LiveFleet(),
             "10/10 samples · 100%",
             id="a_dropped_task",
         ),
@@ -496,7 +496,7 @@ FED = SynthTask("rollouts", samples=3, fed=True)
         pytest.param(
             FED,
             {"total": 3, "completed": 2},
-            None,
+            LiveFleet(),
             "mockllm/model · 10/10 samples · 100% · "
             "plus 2/3 in 1 dynamic task, 1 errored",
             id="a_dynamic_task",
@@ -504,7 +504,7 @@ FED = SynthTask("rollouts", samples=3, fed=True)
         pytest.param(
             FED,
             {"status": "started"},
-            {"completed": 1, "total": 6, "in_flight": 2, "queued": 3},
+            live(FED, completed=1, total=6, in_flight=2, queued=3),
             "mockllm/model · 10/10 samples · 100% · "
             "plus 1/6 in 1 dynamic task, 2 running, 3 queued",
             id="a_dynamic_task_still_running",
@@ -515,14 +515,13 @@ def test_the_totals_are_over_the_run_s_own_tasks(
     tmp_path: Path,
     other: SynthTask,
     log: dict[str, Any],
-    reported: dict[str, int] | None,
+    reported: LiveFleet,
     totals: str,
 ) -> None:
     write_log(tmp_path, TASK, run_id="run-1")
     write_log(tmp_path, other, run_id="run-1", **log)
-    fleet = live(other, **reported) if reported is not None else LiveFleet()
 
-    lines = progress_table(rows(tmp_path, [TASK], fleet))
+    lines = progress_table(rows(tmp_path, [TASK], reported))
 
     assert lines[-1].strip() == totals
 
