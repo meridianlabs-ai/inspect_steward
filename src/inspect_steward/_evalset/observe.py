@@ -33,6 +33,9 @@ from inspect_ai.log import (
     read_eval_log,
     read_eval_log_async,
 )
+
+# the redaction a log applies to the URL it records
+from inspect_ai.model._model_config import base_url_for_log
 from inspect_ai.util._sandbox.environment import resolve_sandbox_environment
 
 from .manifest import SELECTION, Manifest, ManifestTask
@@ -571,10 +574,12 @@ def _redirected(manifest: Manifest, attempt: LogAttempt) -> IncompleteReason | N
     if overrides is None:
         return None
 
-    if (
-        overrides.model_base_url is not None
-        and overrides.model_base_url != attempt.model_base_url
-    ):
+    # a log records its URL with the credentials redacted, and the override
+    # still holds them, so both are compared as a log would record them. Both,
+    # because a log written before inspect redacted anything holds its URL whole
+    if overrides.model_base_url is not None and base_url_for_log(
+        overrides.model_base_url
+    ) != base_url_for_log(attempt.model_base_url):
         return IncompleteReason.REDIRECTED
 
     # the same normalisation `resolve_task_sandbox` applies, so that the two

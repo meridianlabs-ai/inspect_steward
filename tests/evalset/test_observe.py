@@ -420,6 +420,18 @@ REDIRECTION: list[tuple[str, dict[str, Any], dict[str, Any], bool]] = [
         True,
     ),
     (
+        "a gateway with a credential the log recorded redacted",
+        {"model_base_url": "https://gw.example/v1?api-key=secret"},
+        {"model_base_url": "https://gw.example/v1?api-key=<redacted>"},
+        False,
+    ),
+    (
+        "a gateway that has moved and kept its credential",
+        {"model_base_url": "https://other.example/v1?api-key=secret"},
+        {"model_base_url": "https://gw.example/v1?api-key=<redacted>"},
+        True,
+    ),
+    (
         "a type-only override against the config it resolved to",
         {"sandbox": SandboxEnvironmentSpec("docker")},
         {"sandbox": SandboxEnvironmentSpec("docker", "compose.yaml")},
@@ -480,6 +492,28 @@ def test_an_override_pointing_a_task_elsewhere_makes_its_log_incomplete(
     (only,) = observe_tasks(manifest, observe_logs(tmp_path)).tasks
 
     assert (only.reason is IncompleteReason.REDIRECTED) is reshaped
+
+
+def test_a_credential_logged_before_inspect_redacted_it_is_the_same_gateway(
+    tmp_path: Path,
+) -> None:
+    # a log is redacted when it is written, not when it is read, so one from
+    # before inspect did that still holds the URL whole. Redacting only the
+    # override would call every such log redirected on the day of the upgrade
+    task = SynthTask("probe", samples=3)
+    url = "https://gw.example/v1?api-key=secret"
+    written = write_log(tmp_path, task, total=3, model_base_url=url)
+    text = written.read_text(encoding="utf-8")
+    assert url not in text
+    written.write_text(text.replace("api-key=<redacted>", "api-key=secret"))
+    manifest = synth_manifest([task]).model_copy(
+        update={"overrides": EvalSetOverrides(model_base_url=url)}
+    )
+
+    (only,) = observe_tasks(manifest, observe_logs(tmp_path)).tasks
+
+    assert only.current is not None and only.current.model_base_url == url
+    assert only.state is TaskState.COMPLETE
 
 
 def test_the_definition_s_own_sandbox_is_never_compared(tmp_path: Path) -> None:
