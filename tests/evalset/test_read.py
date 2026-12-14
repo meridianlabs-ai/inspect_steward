@@ -154,7 +154,7 @@ def test_read_eval_set_hawk(tmp_path: Path) -> None:
     # which is the crossing Steward deliberately does not re-derive
     assert len(manifest.tasks) == 2
     assert {task.solver for task in manifest.tasks} == {"generate", "chain_of_thought"}
-    assert {task.name for task in manifest.tasks} == {"hawk/hawk/e2e_hello"}
+    assert {task.name for task in manifest.tasks} == {"hawk/e2e_hello"}
     assert all(task.model == "mockllm/model" for task in manifest.tasks)
     assert len({task.identifier for task in manifest.tasks}) == 2
 

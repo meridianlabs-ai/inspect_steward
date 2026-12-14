@@ -97,9 +97,21 @@ flow = ["inspect_flow>=0.13.1"]
 # names `hawk/e2e_hello`, hawk's own internal smoke-test task, because
 # `--direct` installs nothing new and it is the only registered task available
 # without one. A hawk release that renames or drops it breaks that fixture with
-# no change on our side.
+# no change on our side. The floor is 4.1.0 for that reason: it is the release
+# that dropped the explicit `name="hawk/e2e_hello"` from the task's decorator,
+# so the task registers as `hawk/e2e_hello` rather than `hawk/hawk/e2e_hello`,
+# and the fixture names the newer form.
+#
+# kubernetes-asyncio: hawk's runner requires it since 4.4.0, and its wheels
+#   from 35.0.0 on put their own `pyproject.toml` at the root of site-packages.
+#   Hawk's install detection reads any `pyproject.toml` two levels above its
+#   module as a local hawk checkout, so it asks uv to install site-packages as
+#   hawk and every read fails with "Package metadata name `kubernetes-asyncio`
+#   does not match given name `hawk`". 34.3.3 is the last release whose wheel
+#   carries only the package. Ours to carry until either side is fixed.
 hawk = [
-    "hawk[cli,runner]>=2.4.0; python_version >= '3.13'",
+    "hawk[cli,runner]>=4.1.0; python_version >= '3.13'",
+    "kubernetes-asyncio<35; python_version >= '3.13'",
     "uv>=0.5; python_version >= '3.13'",
 ]
 
@@ -110,11 +122,20 @@ dev = [
     "pytest-xdist",
     "pytest-dotenv",
     "pytest-timeout>=2.4.0",
-    "types-psutil", # psutil ships no inline types and pyright runs strict
-    "types-PyYAML", # likewise for pyyaml; `doc` lists it too, but is not installed by default
+    # psutil ships no inline types and pyright runs strict. Both stub packages
+    # are held below their 2026-11-22 releases, the first to use
+    # `_typeshed.FloatInt`: the typeshed bundled with pyright (1.1.414 at the
+    # time of writing) lacks it, so `psutil.cpu_times()` and `yaml.safe_dump`
+    # come out partially unknown. Lift the bounds once pyright bundles a
+    # typeshed that has it.
+    "types-psutil<7.2.2.20261122",
+    # likewise for pyyaml; `doc` lists it too, but is not installed by default
+    "types-PyYAML<6.0.12.20261122",
     "inspect_flow>=0.13.1", # for the flow definition tests (0.3.266-compatible)
     # for the hawk definition tests; 3.13+ only, so those tests skip on 3.12
-    "hawk[cli,runner]>=2.4.0; python_version >= '3.13'",
+    "hawk[cli,runner]>=4.1.0; python_version >= '3.13'",
+    # see the `hawk` extra: later wheels break hawk's install detection
+    "kubernetes-asyncio<35; python_version >= '3.13'",
     # `uv run` puts this uv first on PATH, so inspect_flow and hawk run it in
     # this checkout, where it must meet `required-version` below.
     "uv>=0.13.4; python_version >= '3.13'",

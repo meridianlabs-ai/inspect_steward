@@ -2022,6 +2022,7 @@ dev = [
     { name = "inspect-flow" },
     { name = "inspect-harbor" },
     { name = "inspect-sandboxes" },
+    { name = "kubernetes-asyncio", marker = "python_full_version >= '3.13'" },
     { name = "openai" },
     { name = "pyright" },
     { name = "pytest" },
@@ -2048,6 +2049,7 @@ flow = [
 ]
 hawk = [
     { name = "hawk", extra = ["cli", "runner"], marker = "python_full_version >= '3.13'" },
+    { name = "kubernetes-asyncio", marker = "python_full_version >= '3.13'" },
     { name = "uv", marker = "python_full_version >= '3.13'" },
 ]
 
@@ -2066,8 +2068,8 @@ requires-dist = [
     { name = "apprise", specifier = ">=2" },
     { name = "click", specifier = ">=8.0" },
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
-    { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=2.4.0" },
-    { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'hawk'", specifier = ">=2.4.0" },
+    { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=4.1.0" },
+    { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'hawk'", specifier = ">=4.1.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "inspect-ai", specifier = ">=0.3.291" },
     { name = "inspect-flow", marker = "extra == 'dev'", specifier = ">=0.13.1" },
@@ -2076,6 +2078,8 @@ requires-dist = [
     { name = "inspect-sandboxes", marker = "extra == 'dev'" },
     { name = "inspect-scout", specifier = ">=0.5.5" },
     { name = "jupyter", marker = "extra == 'doc'" },
+    { name = "kubernetes-asyncio", marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = "<35" },
+    { name = "kubernetes-asyncio", marker = "python_full_version >= '3.13' and extra == 'hawk'", specifier = "<35" },
     { name = "markdown", marker = "extra == 'doc'" },
     { name = "openai", marker = "extra == 'dev'", specifier = ">=3.1.0" },
     { name = "panflute", marker = "extra == 'doc'" },
@@ -2092,8 +2096,8 @@ requires-dist = [
     { name = "quarto-cli", marker = "extra == 'doc'", specifier = ">=1.9.36" },
     { name = "rich", marker = "extra == 'doc'" },
     { name = "ruff", marker = "extra == 'dev'" },
-    { name = "types-psutil", marker = "extra == 'dev'" },
-    { name = "types-pyyaml", marker = "extra == 'dev'" },
+    { name = "types-psutil", marker = "extra == 'dev'", specifier = "<7.2.2.20261122" },
+    { name = "types-pyyaml", marker = "extra == 'dev'", specifier = "<6.0.12.20261122" },
     { name = "types-pyyaml", marker = "extra == 'doc'" },
     { name = "uv", marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=0.13.4" },
     { name = "uv", marker = "python_full_version >= '3.13' and extra == 'hawk'", specifier = ">=0.5" },
@@ -2761,7 +2765,7 @@ wheels = [
 
 [[package]]
 name = "kubernetes-asyncio"
-version = "37.3.0"
+version = "34.3.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2771,9 +2775,9 @@ dependencies = [
     { name = "six" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/56/94/d18c6b379fb7c3f994c26cea12ce32a5f6e8fba48c181797b391b232f0a5/kubernetes_asyncio-37.3.0.tar.gz", hash = "sha256:d6c8f206a36a7d3facdf3739fddc91141c3afcdf369c7afb0ce52a3c4c59148b", size = 1619993, upload-time = "2026-12-06T17:01:40.061Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/34/1f/b4312300a1e38c5896b4f5476a546f4a7c86fdd2d53b404699c3dd578bb0/kubernetes_asyncio-34.3.3.tar.gz", hash = "sha256:9f6f30f9745371b26b0bc922be6a3f81c0d6b3400e9f63d0aa1b92aa49cfcc48", size = 1274583, upload-time = "2026-01-12T23:15:27.78Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1b/b1/fc0dd540bb1f2db993693423b507797d8d97e6b805673ed118cb8e052813/kubernetes_asyncio-37.3.0-py3-none-any.whl", hash = "sha256:e6f6b0b88df799e8b9aadbe16720256323c89d3fc6fee8e4e9c567eb9f72d459", size = 3349655, upload-time = "2026-12-06T17:01:38.206Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/52/17b69f2212110e0be7a7edb9193e4d371465ed7db2ac3b1cfaa4e41d411f/kubernetes_asyncio-34.3.3-py3-none-any.whl", hash = "sha256:0701ec26da9c552c51db756653e3a408f4e9e34dc5873c4f0ed3a2942612cd90", size = 2664447, upload-time = "2026-01-12T23:15:25.721Z" },
 ]
 
 [[package]]
@@ -5689,20 +5693,20 @@ wheels = [
 
 [[package]]
 name = "types-psutil"
-version = "7.2.2.20261206"
+version = "7.2.2.20261111"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a5/8f/0c4152199af64069de1d2ff8d45f7b5833190216535a20136ce31265e72d/types_psutil-7.2.2.20261206.tar.gz", hash = "sha256:a65f97235ac33751c85cee0c5679f6aa4e70fb874b2913f6ded27e44a8b0c6b7", size = 27694, upload-time = "2026-12-06T09:35:58.279Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/30/9eb9f10b074aa0cb3456ad3469716169d0af6de58096719f31cb065aac68/types_psutil-7.2.2.20261111.tar.gz", hash = "sha256:d677119c44fb80cc9be41d8ac731f08bf89974bb1daa49b6688665a9d7224f42", size = 27439, upload-time = "2026-11-11T08:32:33.155Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f9/cd/e16fe171243bc3b1a6dbbeb9feb1ad841ce56a8ed07cf6fb28d0a0e57ca2/types_psutil-7.2.2.20261206-py3-none-any.whl", hash = "sha256:fbcc8aae1e196d4c46d6f71d65af7a43b457be92fe51fb5360d72794c648c4e5", size = 33478, upload-time = "2026-12-06T09:35:57.358Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/c2/6a9d0b3e4f55ad008891dda1f9316b077f28c22274c58869f8047f7d6b74/types_psutil-7.2.2.20261111-py3-none-any.whl", hash = "sha256:054f7b635fc908d3d27e49e8d274fbfed115a1a859f2edeae17519c0238286a1", size = 33394, upload-time = "2026-11-11T08:32:32.097Z" },
 ]
 
 [[package]]
 name = "types-pyyaml"
-version = "6.0.12.20261206"
+version = "6.0.12.20261113"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/31/dd/e2571f7849bb0c7f9ce9f0808cce71474d88a270d9144096acb060102c11/types_pyyaml-6.0.12.20261206.tar.gz", hash = "sha256:1acf26554738b7149f32e6ee4337cbee0ac2223d385f8369fdfb0c2c6b70a44e", size = 19114, upload-time = "2026-12-06T09:35:27.316Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/8b/ba599d956693dbc98e170f32097128bdea0a17f9d42b0b490fa749c12b1a/types_pyyaml-6.0.12.20261113.tar.gz", hash = "sha256:0828be2580fd94151182364f4d0158e4de62fdbeeb8d4296f7f7d2b6c22bb640", size = 19017, upload-time = "2026-11-13T08:51:21.488Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/99/a59d343930592abb2e520c22d5c4538e71f62772cfe0f94b8d9061ffed9d/types_pyyaml-6.0.12.20261206-py3-none-any.whl", hash = "sha256:ff9edf01ca2e513a10bfee745e6be045dc4e835491ecb4b2c55b583bfc6675a6", size = 21375, upload-time = "2026-12-06T09:35:26.401Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/2e/36fc0941a40ef066dbc8abac41bbbefb41389f547c779aef832aea6b873d/types_pyyaml-6.0.12.20261113-py3-none-any.whl", hash = "sha256:3600749e613748afdc4327f0b17c3296cf880cdbc7335f320007abd9dd815f67", size = 21321, upload-time = "2026-11-13T08:51:20.417Z" },
 ]
 
 [[package]]
