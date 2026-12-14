@@ -1945,7 +1945,7 @@ requires-dist = [
     { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=2.4.0" },
     { name = "hawk", extras = ["cli", "runner"], marker = "python_full_version >= '3.13' and extra == 'hawk'", specifier = ">=2.4.0" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "inspect-ai", specifier = ">=0.3.291" },
+    { name = "inspect-ai", specifier = ">=0.3.295" },
     { name = "inspect-flow", marker = "extra == 'dev'", specifier = ">=0.13.1" },
     { name = "inspect-flow", marker = "extra == 'flow'", specifier = ">=0.13.1" },
     { name = "inspect-harbor", marker = "extra == 'dev'", specifier = ">=1.0.0" },

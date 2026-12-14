@@ -27,6 +27,7 @@ from typing import Any, Literal, Sequence, cast
 
 from inspect_ai._eval.eval_set_manifest import task_args_hash
 from inspect_ai._eval.evalset import TASK_IDENTIFIER_VERSION, task_identifier
+from inspect_ai._eval.task.sample_source import HANDLE_DATASET_NAME
 from inspect_ai._util.file import clean_filename_component
 from inspect_ai.log import (
     EvalConfig,
@@ -90,6 +91,14 @@ class SynthTask:
     On the task rather than on `write_log`, because `task_identifier` hashes the
     eval config: a log carrying a limit its manifest row does not would compute
     a different identifier and read as an orphan.
+    """
+
+    fed: bool = False
+    """Whether the task is a fed task (its dataset is `samples_from_handle()`).
+
+    A fed task is added to a running eval by its creator, which sends it its
+    samples. It is never in the manifest. Its log is matched to its creator's
+    log by the `run_id` both are written with.
     """
 
     @property
@@ -185,6 +194,7 @@ def _eval_spec(
     sandbox: SandboxEnvironmentSpec | None = None,
     model_base_url: str | None = None,
     scorers: Sequence[str] | None = None,
+    run_id: str = "",
 ) -> EvalSpec:
     """The one place a synthetic task becomes an `EvalSpec`.
 
@@ -205,7 +215,10 @@ def _eval_spec(
         task_file=task.file,
         task_args=task.args,
         task_args_passed=task.args,
-        dataset=EvalDataset(samples=task.samples),
+        run_id=run_id,
+        dataset=EvalDataset(
+            name=HANDLE_DATASET_NAME if task.fed else None, samples=task.samples
+        ),
         model=task.model,
         sandbox=sandbox,
         model_base_url=model_base_url,
@@ -291,6 +304,7 @@ def write_log(
     samples: Sequence[SynthSample] | None = None,
     error_traceback: str | None = None,
     scorers: Sequence[str] | None = None,
+    run_id: str = "",
 ) -> Path:
     """Write one log for a task.
 
@@ -314,6 +328,7 @@ def write_log(
         samples: Sample records to embed, for readers that go below the header — anomaly classification's summaries and single-sample reads.
         error_traceback: Traceback for `error`, when a test cares what it parses to.
         scorers: Scorer names the log declares in its header, for a reader that recomputes its metrics. Defaults to the names in `scores`, or to `exact` — the one name `SynthSample` scores under — so a synthetic log declares a scorer the way a real one does; an empty sequence declares none.
+        run_id: The `eval()` call that wrote the log. A fed task's log has the same one as its creator's log.
 
     Returns:
         Path the log was written to.
@@ -353,6 +368,7 @@ def write_log(
             sandbox=sandbox,
             model_base_url=model_base_url,
             scorers=scorers,
+            run_id=run_id,
         ),
         plan=EvalPlan(),
         results=results,
@@ -382,7 +398,7 @@ def write_log(
 
 
 def write_running_eval(
-    log_dir: Path, task: SynthTask, *, created: str = CREATED
+    log_dir: Path, task: SynthTask, *, created: str = CREATED, run_id: str = ""
 ) -> Path:
     """Write an `.eval` that is still being written.
 
@@ -395,13 +411,16 @@ def write_running_eval(
         log_dir: Directory to write into (created if absent).
         task: Task the log is for.
         created: `eval.created`.
+        run_id: The `eval()` writing the log.
 
     Returns:
         Path the log was written to.
     """
     start = {
         "version": 2,
-        "eval": json.loads(_eval_spec(task, created=created).model_dump_json()),
+        "eval": json.loads(
+            _eval_spec(task, created=created, run_id=run_id).model_dump_json()
+        ),
         "plan": json.loads(EvalPlan().model_dump_json()),
     }
     location = log_dir / f"{_file_stem(task, created)}.eval"

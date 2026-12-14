@@ -32,11 +32,11 @@ from .anomalies import (
     listed,
     match_class,
     match_task,
-    open_classes,
+    open_class,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
-    settled_ruling,
+    refuse_for_dynamic_tasks,
 )
 from .turn import TURN_ERRORS, decided_by, find_workspace
 
@@ -121,6 +121,7 @@ def rule_command(
         ]
         _refuse_agent(decider, decided, keys)
         refuse_dishonest(keys, decided)
+        refuse_for_dynamic_tasks(anomalies, named, keys, decided)
         effects.update(
             _effects(anomalies, keys, decided, effect, result.dispositions.affected)
         )
@@ -208,7 +209,16 @@ def _targets(
     for token in tokens:
         task = match_task(named, token)
         if task is None:
-            keys = [_matched(anomalies, token)]
+            keys = [
+                open_class(
+                    anomalies,
+                    token,
+                    lambda ruling: (
+                        f": {ruling.reason}. Recurrence opens a new window; "
+                        f"nothing is open now"
+                    ),
+                )
+            ]
         else:
             keys = _proposed_for(anomalies, task)
             if not keys:
@@ -320,22 +330,6 @@ def _from_proposal(
     return targets, (
         Disposition(disposition) if disposition is not None else proposal.action
     )
-
-
-def _matched(anomalies: Anomalies, token: str) -> str:
-    matched = match_class(open_classes(anomalies), token)
-    if matched is not None:
-        return matched
-    settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}: {settled.reason}. Recurrence "
-            f"opens a new window; nothing is open now"
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
 
 
 def _effects(

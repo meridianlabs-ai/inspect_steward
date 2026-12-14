@@ -6,6 +6,7 @@ Optional ceremony, never a gate: with no agent, classes stand alone and `steward
 """
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 import click
@@ -21,13 +22,11 @@ from .._tend.items import (
 from .._tend.progress import display_keys
 from .._workspace import PROPOSAL, append_event
 from .anomalies import (
-    listed,
-    match_class,
-    open_classes,
+    open_class,
     persist_windows,
     precedent_lines,
     refuse_dishonest,
-    settled_ruling,
+    refuse_for_dynamic_tasks,
 )
 from .turn import TURN_ERRORS, find_workspace
 
@@ -79,8 +78,14 @@ def propose_command(
     decided = Disposition(action)
     # deduped, because two prefixes naming one class are one covered class --
     # and because duplicates would shift the id's digest
-    targets = list(dict.fromkeys(_matched(anomalies, token) for token in classes))
-    _refused(anomalies, targets, decided)
+    targets = list(
+        dict.fromkeys(
+            open_class(anomalies, token, lambda _: ". There is nothing to propose")
+            for token in classes
+        )
+    )
+    named = display_keys(result.progress)
+    _refused(anomalies, named, targets, decided)
     _cautioned(targets, decided)
 
     # the generation is digest material: the same classes re-proposed after a
@@ -106,7 +111,6 @@ def propose_command(
     # the sentence and the answer, in the same words the operator's item will
     # carry -- so what the agent says and what it types are settled here, and
     # the proposal id never has to travel from the question to the answer
-    named = display_keys(result.progress)
     windows = [anomaly for anomaly in anomalies.open if anomaly.class_key in targets]
     summary = proposal_summary(
         Proposal(
@@ -154,27 +158,18 @@ def _generation(anomalies: Anomalies, key: str) -> int:
     )
 
 
-def _matched(anomalies: Anomalies, token: str) -> str:
-    matched = match_class(open_classes(anomalies), token)
-    if matched is not None:
-        return matched
-    settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}. There is nothing to propose"
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")
-
-
-def _refused(anomalies: Anomalies, targets: list[str], decided: Disposition) -> None:
+def _refused(
+    anomalies: Anomalies,
+    named: Mapping[str, str],
+    targets: list[str],
+    decided: Disposition,
+) -> None:
     """What may not even be proposed.
 
-    The same disposition matrix `rule` applies — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
+    The same disposition matrix `rule` applies, and the same refusal of a `rerun`, an `exclude` or a `zero` for samples of a dynamic task — proposing what cannot be ruled would put an unanswerable question in front of an operator — plus the substrate gate: a substrate-flagged class gets no re-run proposal until an operator has looked, because re-running into broken machinery burns the work twice (execution.md §9.1). An operator's direct `rule rerun` *is* that look; an agent's proposal is not.
     """
     refuse_dishonest(targets, decided)
+    refuse_for_dynamic_tasks(anomalies, named, targets, decided)
     if decided is Disposition.RERUN:
         flagged = sorted(
             {

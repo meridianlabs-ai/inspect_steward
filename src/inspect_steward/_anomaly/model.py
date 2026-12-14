@@ -244,6 +244,11 @@ class Anomaly:
     substrate: bool = False
     """Whether the failure is the machinery under the run. A substrate class gets no re-run proposal until an operator has looked (execution.md §9.1)."""
 
+    dynamic: bool = False
+    """Whether this is a class of dynamic tasks' samples, as detection recorded when the window opened.
+
+    A dynamic task is one a running task added to the eval, so it is not in the manifest. Detection keeps the samples of dynamic tasks in classes of their own (`_evalset.classify.dynamic_class`), so this is a fact about the whole class and every sample in it, and `needs_manifest_task` refuses on it."""
+
     generation: int = 1
     """Which window this is, 1-based. A ruling closes a window; recurrence opens the next generation."""
 
@@ -285,6 +290,30 @@ class Anomaly:
     @property
     def open(self) -> bool:
         return self.state not in TERMINAL
+
+
+NEEDS_MANIFEST_TASK = frozenset(
+    {Disposition.RERUN, Disposition.EXCLUDE, Disposition.ZERO}
+)
+"""The dispositions Steward carries out only for a task of the manifest, because carrying them out depends on running the task.
+
+A `rerun` runs the samples again in the worker Steward launched for their task. A `zero` runs the task's scorer on an empty attempt. An `exclude` is written into the task's finished log, and a log that is not finished is finished by running its task again. A dynamic task (one added to the running eval with `enqueue_task()`) is not in the manifest, so Steward has no worker for it, cannot construct it to run its scorer, and never starts it again: a log its worker left unfinished stays unfinished. If one of these were recorded for a sample of a dynamic task, the ruling could stay unapplied for good: a `rerun` invalidates the sample and waits for a result that never arrives, a `zero` fails every time it is tried, and an `exclude` of a sample in an unfinished log waits for a log that never finishes, with the run refused a signature while it waits.
+"""
+
+
+def needs_manifest_task(anomaly: Anomaly, disposition: Disposition) -> bool:
+    """Whether a disposition cannot be carried out for a class because its samples are in dynamic tasks.
+
+    `steward rule`, `steward propose` and pre-authorized patterns refuse a disposition this is true for. It reads the class's own record (`Anomaly.dynamic`), so the answer is the same wherever it is asked and does not depend on which logs are in the directory now. The same failure in manifest tasks is a different class, and this is never true for it.
+
+    Args:
+        anomaly: The window a disposition would be recorded against.
+        disposition: The answer being considered.
+
+    Returns:
+        Whether carrying it out depends on running a manifest task, and the class has none.
+    """
+    return anomaly.dynamic and disposition in NEEDS_MANIFEST_TASK
 
 
 @dataclass(frozen=True)
@@ -406,4 +435,5 @@ __all__ = [
     "Ruling",
     "composed_effect",
     "honest",
+    "needs_manifest_task",
 ]

@@ -7,16 +7,12 @@ from typing import Any
 
 import click
 
-from .._anomaly.model import Anomalies
 from .._tend import status
 from .._tend.items import finding_label
 from .._workspace import INVESTIGATING, append_event
 from .anomalies import (
-    listed,
-    match_class,
-    open_classes,
+    open_class,
     persist_windows,
-    settled_ruling,
 )
 from .turn import TURN_ERRORS, find_workspace
 
@@ -45,24 +41,11 @@ def investigate_command(class_key: str, note: str, by: str) -> None:
     except TURN_ERRORS as ex:
         raise click.ClickException(str(ex)) from ex
 
-    matched = _matched(result.anomalies, class_key)
+    matched = open_class(
+        result.anomalies, class_key, lambda _: ". There is nothing to investigate"
+    )
     persist_windows(workspace.journal, result.anomaly_pending, [matched])
     fields: dict[str, Any] = {"class": matched, "by": by, "note": note}
     append_event(workspace.journal, INVESTIGATING, **fields)
     click.echo(f"investigating {finding_label(matched)} · `{matched}`")
     click.echo(f"  {note}")
-
-
-def _matched(anomalies: Anomalies, token: str) -> str:
-    matched = match_class(open_classes(anomalies), token)
-    if matched is not None:
-        return matched
-    settled = settled_ruling(anomalies, token)
-    if settled is not None:
-        raise click.ClickException(
-            f"'{token}' is already settled — ruled {settled.disposition.value} "
-            f"by {settled.by} at {settled.ts}. There is nothing to investigate"
-        )
-    keys = open_classes(anomalies)
-    shown = "\n".join(listed(keys)) if keys else "  (none are open)"
-    raise click.ClickException(f"no open class matches '{token}' — open now:\n{shown}")

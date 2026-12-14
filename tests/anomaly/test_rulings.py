@@ -19,7 +19,11 @@ from inspect_steward._anomaly.model import (
     Evidence,
     Ruling,
 )
-from inspect_steward._evalset.classify import kind_of
+from inspect_steward._evalset.classify import (
+    OPERATOR_LIMIT,
+    dynamic_class,
+    kind_of,
+)
 from inspect_steward._evalset.instances import Instance, InstanceBatch
 from inspect_steward._evalset.observe import (
     LogAttempt,
@@ -73,6 +77,7 @@ def window(
     generation: int = 1,
     failed_resolutions: int = 0,
     refs: frozenset[str] = frozenset(),
+    dynamic: bool = False,
 ) -> Anomaly:
     return Anomaly(
         class_key=CLASS,
@@ -80,6 +85,7 @@ def window(
         state=state,
         evidence=Evidence(count=1, tasks=tasks),
         substrate=substrate,
+        dynamic=dynamic,
         generation=generation,
         failed_resolutions=failed_resolutions,
         refs=refs,
@@ -534,6 +540,56 @@ def test_a_substrate_class_is_never_rerun_by_a_standing_grant() -> None:
     assert pending == []
     (note,) = notes
     assert "machinery" in note
+
+
+@pytest.mark.parametrize(
+    ("action", "dynamic", "granted"),
+    [
+        # Steward runs a re-run and a zero's scorer through a manifest task, and
+        # writes an exclusion into a log it can run to its finish, so none of
+        # the three is granted for a class of dynamic tasks' samples
+        ("rerun", True, False),
+        ("zero", True, False),
+        ("exclude", True, False),
+        ("score", True, True),
+        # the same failure in manifest tasks is another class
+        ("rerun", False, True),
+        ("exclude", False, True),
+    ],
+)
+def test_a_standing_grant_is_declined_where_steward_cannot_run_a_dynamic_task(
+    action: str, dynamic: bool, granted: bool
+) -> None:
+    pending, notes = policy_rulings(
+        absorbing(tasks=("rollouts",), dynamic=dynamic), {"error:*": action}
+    )
+
+    assert [entry.fields["disposition"] for entry in pending] == [action] * granted
+    assert ["rollouts" in note for note in notes] == [True] * (not granted)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "matched"),
+    [
+        # a class of dynamic tasks' samples is matched by its own key, as any
+        # class is
+        (dynamic_class(OPERATOR_LIMIT), True),
+        ("limit:operator*", True),
+        # the key the same failure has in a manifest task names another class
+        (OPERATOR_LIMIT, False),
+    ],
+)
+def test_a_pattern_matches_a_class_of_dynamic_tasks_by_its_own_key(
+    pattern: str, matched: bool
+) -> None:
+    key = dynamic_class(OPERATOR_LIMIT)
+    one = replace(
+        window(state=AnomalyState.OPEN, kind="limit"), class_key=key, dynamic=True
+    )
+
+    pending, _ = policy_rulings(Anomalies(open=(one,)), {pattern: "score"})
+
+    assert [entry.fields["class"] for entry in pending] == [key] * matched
 
 
 def test_a_failed_rerun_precedent_stops_the_pattern() -> None:
@@ -1024,6 +1080,15 @@ def folded(windows: tuple[Anomaly, ...]) -> Anomalies:
             True,
             Disposition.EXCLUDE,
             "excluded",
+        ),
+        # the operator limits of dynamic tasks are a class of their own, and
+        # land in the same cells
+        (
+            dynamic_class(OPERATOR),
+            "Tool call approver requested termination.",
+            True,
+            None,
+            "approver",
         ),
         (SCAN, "", False, None, None),
         (SCAN, "", False, Disposition.DISMISS, None),

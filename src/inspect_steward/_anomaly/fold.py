@@ -55,6 +55,7 @@ class _Window:
     class_key: str
     kind: str
     substrate: bool
+    dynamic: bool
     generation: int
     opened_ts: str
     state: AnomalyState = AnomalyState.OPEN
@@ -125,6 +126,7 @@ def _open_window(
         class_key=class_key,
         kind=kind if isinstance(kind, str) and kind else kind_of(class_key),
         substrate=event.payload.get("substrate") is True,
+        dynamic=event.payload.get("dynamic") is True,
         generation=len(listed) + 1,
         opened_ts=event.ts,
     )
@@ -463,6 +465,7 @@ def _anomaly(window: _Window, precedent: tuple[Ruling, ...]) -> Anomaly:
             last_ts=window.last_ts,
         ),
         substrate=window.substrate,
+        dynamic=window.dynamic,
         generation=window.generation,
         opened_ts=window.opened_ts,
         note=window.note,
@@ -538,6 +541,7 @@ def absorb(
                             "class": batch.class_key,
                             "kind": batch.kind,
                             "substrate": batch.substrate,
+                            "dynamic": batch.dynamic,
                         },
                     )
                 )
@@ -671,6 +675,7 @@ def _instance_pending(batch: InstanceBatch, new: list[Instance]) -> Pending:
         "class": batch.class_key,
         "kind": batch.kind,
         "substrate": batch.substrate,
+        "dynamic": batch.dynamic,
         "count": len(new),
     }
     fields.update(_ledger_fields(new))

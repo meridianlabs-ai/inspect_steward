@@ -1,5 +1,6 @@
 from .curate import Curated, Superseded, curate, plan
 from .gate import (
+    DYNAMIC_WRITING,
     EMPTY,
     FAILED,
     OPEN_WINDOW,
@@ -17,6 +18,7 @@ from .gate import (
 from .sign import Signoff, SignoffError, committed_manifest, signoff
 
 __all__ = [
+    "DYNAMIC_WRITING",
     "EMPTY",
     "FAILED",
     "OPEN_WINDOW",

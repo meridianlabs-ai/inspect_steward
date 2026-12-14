@@ -57,11 +57,13 @@ def opened(
     kind: str = "error",
     refs: list[str] | None = None,
     tasks: list[str] | None = None,
+    dynamic: bool = False,
 ) -> None:
     window: dict[str, Any] = {
         "class": class_key,
         "kind": kind,
         "substrate": substrate,
+        "dynamic": dynamic,
     }
     append_event(workspace.journal, OPENED, **window)
     instances: dict[str, Any] = {
@@ -350,6 +352,129 @@ class TestRule:
 
         assert code == 0
         assert [entry["disposition"] for entry in rulings(workspace)] == [disposition]
+
+    FED_ERROR = "error:ValueError@evals/rollouts.py:solve:dynamic"
+    FED_LIMIT = "limit:operator:dynamic"
+    NAMED_DYNAMIC = "error:ValueError@evals/scorer.py:dynamic"
+
+    @pytest.mark.parametrize(
+        ("verb", "disposition", "key", "refused"),
+        [
+            # Steward runs a re-run and a zero's scorer through a manifest
+            # task, and writes an exclusion into a log it can run to its
+            # finish, so both commands refuse them for a class of dynamic
+            # tasks' samples. The other dispositions that fit the kind of the
+            # class are recorded
+            ("rule", "rerun", FED_ERROR, True),
+            ("propose", "rerun", FED_ERROR, True),
+            ("rule", "zero", FED_ERROR, True),
+            ("rule", "exclude", FED_ERROR, True),
+            ("propose", "exclude", FED_ERROR, True),
+            ("rule", "score", FED_ERROR, False),
+            ("rule", "dismiss", FED_ERROR, False),
+            ("rule", "accept", FED_LIMIT, False),
+            # what is refused is the class the window was opened as, not the
+            # ending of its key: a manifest task's error raised in a function
+            # named `dynamic` has such a key, and is re-run, with the classes
+            # of dynamic tasks' samples open beside it
+            ("rule", "rerun", NAMED_DYNAMIC, False),
+        ],
+    )
+    def test_rerun_exclude_and_zero_are_refused_for_a_dynamic_task(
+        self,
+        verb: str,
+        disposition: str,
+        key: str,
+        refused: bool,
+        workspace: Workspace,
+    ) -> None:
+        rollouts = SynthTask("rollouts", fed=True)
+        write_log(workspace.logs, rollouts)
+        fed = [rollouts.identifier]
+        opened(workspace, self.FED_ERROR, count=2, tasks=fed, dynamic=True)
+        opened(
+            workspace, self.FED_LIMIT, count=2, kind="limit", tasks=fed, dynamic=True
+        )
+        opened(workspace, self.NAMED_DYNAMIC, count=2, tasks=[DONE.identifier])
+
+        code, output = run(
+            verb,
+            key,
+            *(
+                ["--disposition", disposition, "--by", "kaia"]
+                if verb == "rule"
+                else ["--action", disposition]
+            ),
+            *(["--effect", "two rollouts short"] if disposition == "accept" else []),
+            "--reason",
+            "the search went on without these two",
+        )
+
+        recorded = [
+            event
+            for event in read_journal(workspace.journal).events
+            if event.type == (RULING if verb == "rule" else PROPOSAL)
+        ]
+        if refused:
+            said = " ".join(output.split())
+            assert code != 0
+            assert "its samples are in a dynamic task (rollouts)" in said
+            assert said.endswith("— score and dismiss are answers that fit")
+            assert recorded == []
+        else:
+            assert code == 0, output
+            assert len(recorded) == 1
+
+    def test_a_refusal_for_an_operator_limit_names_accept_among_the_answers(
+        self, workspace: Workspace
+    ) -> None:
+        rollouts = SynthTask("rollouts", fed=True)
+        write_log(workspace.logs, rollouts)
+        key = "limit:operator:dynamic"
+        opened(
+            workspace,
+            key,
+            count=1,
+            kind="limit",
+            tasks=[rollouts.identifier],
+            dynamic=True,
+        )
+
+        code, output = run(
+            "rule", key, "--disposition", "exclude", "--by", "kaia", "--reason", "x"
+        )
+
+        assert code != 0
+        assert " ".join(output.split()).endswith(
+            "— score, accept (with --effect) and dismiss are answers that fit"
+        )
+
+    def test_a_refusal_names_three_dynamic_tasks_and_counts_the_rest(
+        self, workspace: Workspace
+    ) -> None:
+        # a creator that adds a task for each of its samples gives a class
+        # across as many dynamic tasks as it has samples
+        fed = [SynthTask(f"rollouts-{n}", fed=True) for n in range(1, 6)]
+        for task in fed:
+            write_log(workspace.logs, task)
+        key = "error:ValueError@evals/rollouts.py:solve:dynamic"
+        opened(
+            workspace,
+            key,
+            count=5,
+            tasks=[task.identifier for task in fed],
+            dynamic=True,
+        )
+
+        code, output = run(
+            "rule", key, "--disposition", "rerun", "--by", "kaia", "--reason", "again"
+        )
+
+        assert code != 0
+        assert (
+            "in a dynamic task (rollouts-1, rollouts-2, rollouts-3 and 2 more),"
+            in " ".join(output.split())
+        )
 
     def test_duplicate_arguments_land_one_ruling(self, workspace: Workspace) -> None:
         # two prefixes naming the same class are one decision, not a ruling
@@ -987,6 +1112,51 @@ def test_a_ruling_on_a_freshly_detected_class_survives_the_next_tend(
     (settled,) = result.anomalies.settled
     assert settled.ruling is not None
     assert settled.ruling.disposition.value == "dismiss"
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        ["rule", "--disposition", "exclude", "--by", "kaia", "--reason", "why"],
+        ["propose", "--action", "exclude", "--reason", "why"],
+        ["investigate", "--note", "looking"],
+    ],
+    ids=lambda verb: verb[0],
+)
+def test_a_settled_class_named_by_its_whole_key_is_not_read_as_another_class(
+    verb: list[str], workspace: Workspace
+) -> None:
+    """`limit:operator` is the manifest tasks' class and the start of the dynamic tasks' key. Once it is settled, typing the same command again must say so, and must not act on the dynamic tasks' class."""
+    opened(workspace, "limit:operator", kind="limit", count=1)
+    opened(workspace, "limit:operator:dynamic", kind="limit", count=1, dynamic=True)
+    settled, _ = run(
+        "rule", "limit:operator", "--disposition", "score", "--reason", "why"
+    )
+    assert settled == 0
+    before = read_journal(workspace.journal).events
+
+    code, output = run(verb[0], "limit:operator", *verb[1:])
+
+    said = " ".join(output.split())
+    assert code != 0
+    assert "'limit:operator' is already settled" in said
+    assert "limit:operator:dynamic" in said
+    assert read_journal(workspace.journal).events == before
+
+
+def test_a_class_that_opened_again_is_ruled_by_its_whole_key(
+    workspace: Workspace,
+) -> None:
+    # a class that recurs has a settled window and an open one under the one
+    # key, and the whole key names the open one
+    first, _ = run("rule", CLASS_A, "--disposition", "dismiss", "--reason", "one-off")
+    assert first == 0
+    opened(workspace, CLASS_A, count=1, refs=["ev2:s9:1:u9"])
+
+    code, output = run("rule", CLASS_A, "--disposition", "dismiss", "--reason", "again")
+
+    assert code == 0, output
+    assert len(rulings(workspace)) == 2
 
 
 class TestWhatAnAgentMayDecideAlone:

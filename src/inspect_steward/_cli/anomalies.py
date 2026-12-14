@@ -2,12 +2,12 @@
 
 Three verbs take class keys — `rule` decides them, `propose` groups them, `investigate` holds one — and all three match the same way `ack` matches items: an exact key wins outright, then any unambiguous prefix, and guessing between two classes somebody is about to record a decision against is the one outcome worth refusing.
 
-The failure messages are composed per verb, because the three ways a token can fail to name a class say different things depending on the act attempted — except the two shared here, which mean the same thing everywhere: *ambiguous* and *already settled*.
+The three ways a token can fail to name a class are told apart in one place (`open_class`). *Ambiguous* and *no such class* mean the same thing for every verb, and *already settled* ends with what the verb says of it, because that depends on the act attempted.
 
 The disposition matrix is shared too, because `propose` must not put in front of an operator a question `rule` would refuse to answer. And so is `persist_windows`, the step every deciding verb takes first: a `status` computes newly detected windows without writing them, so the fold a verb consulted can be ahead of the journal — and a decision recorded against a window the journal does not hold would be skipped by the next fold, reported successful, and ignored.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import click
@@ -20,9 +20,10 @@ from .._anomaly.model import (
     Disposition,
     Ruling,
     honest,
+    needs_manifest_task,
 )
 from .._evalset.classify import kind_of, matching_keys
-from .._tend.items import finding_label, precedent_line
+from .._tend.items import finding_label, precedent_line, some_tasks
 from .._workspace import INSTANCE, OPENED, append_event
 
 DOCTRINE = (
@@ -59,6 +60,49 @@ def refuse_dishonest(targets: list[str], decided: Disposition) -> None:
         f"behind {kinds} — rerun, accept (with --effect), "
         f"and dismiss are the answers that fit"
     )
+
+
+def refuse_for_dynamic_tasks(
+    anomalies: Anomalies,
+    named: Mapping[str, str],
+    targets: list[str],
+    decided: Disposition,
+) -> None:
+    """Refuse a disposition that Steward cannot carry out for a class of dynamic tasks' samples.
+
+    `refuse_dishonest` checks a disposition against the kind of the class; this checks it against the tasks the samples of the class are in (`needs_manifest_task`).
+
+    Args:
+        anomalies: The run's anomalies.
+        named: Task identifier to the display key an operator reads.
+        targets: The class keys the disposition is about to be recorded for.
+        decided: The disposition.
+
+    Raises:
+        click.ClickException: Naming the first class the disposition cannot be carried out for, and the tasks its samples are in.
+    """
+    only = {
+        Disposition.RERUN: "re-runs samples only",
+        Disposition.ZERO: "runs the scorer for a zero only",
+        Disposition.EXCLUDE: "writes an exclusion only into the log",
+    }
+    for anomaly in anomalies.open:
+        if anomaly.class_key in targets and needs_manifest_task(anomaly, decided):
+            tasks = some_tasks(
+                [named.get(task, task) for task in anomaly.evidence.tasks]
+            )
+            fit = (
+                "score, accept (with --effect) and dismiss"
+                if anomaly.kind == "limit"
+                else "score and dismiss"
+            )
+            raise click.ClickException(
+                f"{decided.value} is refused for {anomaly.class_key}: its "
+                f"samples are in a dynamic task ({tasks}), which was added "
+                f"while the run was running and is not in the run's "
+                f"definition, and Steward {only[decided]} of a task in the "
+                f"definition — {fit} are answers that fit"
+            )
 
 
 def persist_windows(
@@ -141,6 +185,49 @@ def settled_ruling(anomalies: Anomalies, token: str) -> Ruling | None:
     return max(matched, key=lambda anomaly: anomaly.generation).ruling
 
 
+def open_class(
+    anomalies: Anomalies, token: str, settled: Callable[[Ruling], str]
+) -> str:
+    """The one open class a token names, for a verb that acts on an open class.
+
+    A token that is a class's whole key names that class, open or settled, so that is asked first. Matched against the open classes alone, a settled class's key would be read as the start of a longer open key (`limit:operator` settled, `limit:operator:dynamic` open), and a verb typed a second time would act on a class nobody named. Any other token is matched against the open classes (`match_class`).
+
+    Args:
+        anomalies: The run's anomalies.
+        token: What names the class (`match_class`).
+        settled: What the verb says of a class that is already settled, given the ruling in force on it. It follows the sentence that says who ruled.
+
+    Returns:
+        The key of the open class.
+
+    Raises:
+        click.ClickException: If the token names a settled class, saying who ruled it and listing the open classes whose key begins with its key; if it names no class, listing the open ones; or if it names more than one (`match_class`).
+    """
+    keys = open_classes(anomalies)
+    ruled = {one.class_key for one in anomalies.settled if one.ruling is not None}
+    if token in keys or token not in ruled:
+        matched = match_class(keys, token)
+        if matched is not None:
+            return matched
+    ruling = settled_ruling(anomalies, token)
+    if ruling is None:
+        shown = "\n".join(listed(keys)) if keys else "  (none are open)"
+        raise click.ClickException(
+            f"no open class matches '{token}' — open now:\n{shown}"
+        )
+    longer = [key for key in keys if key.startswith(token)]
+    raise click.ClickException(
+        f"'{token}' is already settled — ruled {ruling.disposition.value} "
+        f"by {ruling.by} at {ruling.ts}{settled(ruling)}"
+        + (
+            "\nThese open classes are different classes whose key begins with "
+            "it; name one by its whole key:\n" + "\n".join(listed(longer))
+            if longer
+            else ""
+        )
+    )
+
+
 def precedent_lines(anomaly: Anomaly) -> list[str]:
     """Prior rulings on this class, as the short lines a decision is shown beside."""
     return [precedent_line(ruling, anomaly.class_key) for ruling in anomaly.precedent]
@@ -152,9 +239,9 @@ __all__ = [
     "listed",
     "match_class",
     "match_task",
-    "open_classes",
+    "open_class",
     "persist_windows",
     "precedent_lines",
     "refuse_dishonest",
-    "settled_ruling",
+    "refuse_for_dynamic_tasks",
 ]

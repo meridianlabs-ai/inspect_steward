@@ -129,6 +129,26 @@ def test_a_healthy_running_log_costs_no_reads(tmp_path: Path) -> None:
     assert cache.running == {}
 
 
+def test_an_abandoned_log_is_read_once_like_a_settled_one(tmp_path: Path) -> None:
+    """A `started` log that nothing will write again needs no live worker to gate it open, and is served from the cache afterwards."""
+    write_log(tmp_path, TASK, status="started", samples=[errored("s1")])
+    cache = ClassedCache()
+    logs = observe_logs(tmp_path)
+    abandoned = locations(logs)
+
+    first = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=abandoned
+    )
+    again = classed_instances(
+        logs, errored_running=set(), cache=cache, abandoned=abandoned
+    )
+
+    assert [i.class_key for i in first.instances] == [TIMEOUT_KEY]
+    assert again == first
+    assert cache.hits == 1
+    assert cache.running == {}
+
+
 def test_a_running_log_with_errors_is_read_and_memoized(tmp_path: Path) -> None:
     write_log(tmp_path, TASK, status="started", samples=[errored("s1")])
     cache = ClassedCache()
@@ -230,7 +250,8 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     tmp_path: Path,
 ) -> None:
     log_dir = tmp_path / "logs"
-    write_log(log_dir, TASK, completed=2, samples=[errored("s1")])
+    samples = [errored("s1"), SynthSample(id="s2", score=1.0)]
+    write_log(log_dir, TASK, completed=2, samples=samples)
     cache = ClassedCache()
     classed_instances(observe_logs(log_dir), errored_running=set(), cache=cache)
     path = tmp_path / "classed.json"
@@ -241,11 +262,18 @@ def test_the_cache_survives_a_round_trip_and_discards_other_versions(
     assert set(loaded.logs) == set(cache.logs)
     entry, original = next(iter(loaded.logs.values())), next(iter(cache.logs.values()))
     assert entry == original
-
-    stamped = path.read_text(encoding="utf-8").replace(
-        f'"version": {CLASSED_VERSION}', '"version": 0'
+    # how many samples the read found and how many of them errored, which the
+    # row of a dynamic task's log shows where its header has no counts
+    served = classed_instances(
+        observe_logs(log_dir), errored_running=set(), cache=loaded
     )
-    path.write_text(stamped, encoding="utf-8")
+    assert list(served.counts.values()) == [(2, 1)]
+
+    written = path.read_text(encoding="utf-8")
+    path.write_text(
+        written.replace(f'"version": {CLASSED_VERSION}', '"version": 0'),
+        encoding="utf-8",
+    )
     assert read_classed_cache(path).logs == {}
 
 

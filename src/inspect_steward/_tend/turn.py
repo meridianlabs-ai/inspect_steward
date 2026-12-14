@@ -37,6 +37,7 @@ from .._evalset.instances import (
     sample_uuids,
     write_classed_cache,
 )
+from .._evalset.logkey import TasksByLog
 from .._evalset.manifest import (
     Manifest,
     ManifestScan,
@@ -285,6 +286,9 @@ class TendResult:
     spawned: list[str] = field(default_factory=list[str])
     reaped: list[str] = field(default_factory=list[str])
     archived: list[str] = field(default_factory=list[str])
+
+    dynamic_writing: list[str] = field(default_factory=list[str])
+    """Identifiers of the dynamic tasks with an unfinished log that a running worker can still be writing (`Detection.writing`). An unfinished log that its worker left for good is not among them."""
 
     failures: list[str] = field(default_factory=list[str])
     """Actions that could not be carried out. One failing action does not fail the turn — the rest still run, and the next turn decides again from what it finds."""
@@ -1268,7 +1272,7 @@ def _turn(
             ]
         )
     progress = Progress(
-        rows=task_progress(observed, fleet, scanned.by_task),
+        rows=task_progress(observed, fleet, scanned.by_task, detection.counts),
         # the pids come from the in-flight record rather than from the fleet,
         # because they answer a different question: a worker too busy to serve
         # its socket, and one that has not bound one yet, are both costing the
@@ -1290,18 +1294,19 @@ def _turn(
         if progress.live is not None
         else None
     )
-    answered = _signals(observed, fleet)
+    answered = _signals(observed, fleet, inflight)
     plan = plan_tuning(
         answered,
         ramp=resolve_samples_ramp(manifest, settings.pool),
-        budget=_positive(manifest.options.get("max_sandboxes")),
+        budget=_positive(manifest.options.get("max_sandboxes"))
+        or _reported_budget(fleet, inflight),
         baseline=history.baseline,
         holds=history.ramp_holds,
         last_step=history.last_step,
         last_conn_step=history.last_conn_step,
         cpu=progress.live.usage.seconds if progress.live is not None else {},
         now=now,
-        absent=inflight.running_identifiers - {task.identifier for task in answered},
+        absent=_absent(inflight, fleet, answered),
         memory=memory,
     )
     if history.paused is not None:
@@ -1343,6 +1348,7 @@ def _turn(
             since_armed=history.since_armed,
         ),
         executed=execute,
+        dynamic_writing=detection.writing,
         progress=progress,
         tuning=plan,
         memory=memory,
@@ -1576,18 +1582,49 @@ def _turn(
     return result
 
 
-def _signals(observed: ObservedTasks, fleet: LiveFleet) -> list[TaskSignals]:
+def _signals(
+    observed: ObservedTasks, fleet: LiveFleet, inflight: InFlight
+) -> list[TaskSignals]:
     """The tuning policy's per-task inputs, in table order.
 
-    Only the rows a worker answered for, because everything the policy gates on is a live reading — a task whose worker is busy simply contributes no window this turn, which the gates read as *not known to be clean* and wait out.
+    The tasks a running worker was given (`InFlight.running_identifiers`) and reports as running (`LiveTask.running`). A dynamic task has a row and was given to no worker, so it is not tuned (scheduling.md §3.6). A task its worker has finished holds no sandbox, so it leaves the sum when it ends and not when the worker exits (§3.7). A task whose worker is busy contributes no window this turn, which the gates read as *not known to be clean* and wait out.
     """
+    given = inflight.running_identifiers
     rows: list[TaskSignals] = []
     for task in observed.tasks:
+        if task.identifier not in given:
+            continue
         live = fleet.tasks.get(task.identifier)
-        if live is None or live.unavailable is not None or not live.task_id:
+        if live is None or not live.running or not live.task_id:
             continue
         rows.append(signals(task.key, live))
     return rows
+
+
+def _reported_budget(fleet: LiveFleet, inflight: InFlight) -> int | None:
+    """The sandbox limit the workers report, or `None` where none reports one.
+
+    Read from every task a running worker was given and answered for, finished or not. The limit is a statement about the host, so it does not leave the tuning loop with a task that has finished (`_signals`), and the next turn's spawns are still divided against it.
+    """
+    given = inflight.running_identifiers
+    limits = [
+        task.sandboxes[1]
+        for identifier, task in fleet.tasks.items()
+        if identifier in given and task.sandboxes is not None
+    ]
+    return max(limits) if limits else None
+
+
+def _absent(
+    inflight: InFlight, fleet: LiveFleet, answered: list[TaskSignals]
+) -> set[str]:
+    """The running tasks with no window this turn that still hold their last setpoint: a worker was given the task and did not report it.
+
+    A task its worker reports as finished is not one of them. It has no window because it has nothing left to run, so it is charged nothing.
+    """
+    read = {task.identifier for task in answered}
+    finished = {task.identifier for task in fleet.tasks.values() if task.finished}
+    return inflight.running_identifiers - read - finished
 
 
 def _retune(workspace: Workspace, plan: TuningPlan, acted: "_Acted") -> list[Move]:
@@ -2474,14 +2511,16 @@ def _live(
 
     **Only the ones that are running, and only when some are.** The in-flight record already answers *is anything alive* for free, so a finished campaign — the common shape late on — pays nothing at all for the live columns. A worker that has not yet bound its control socket has no entry here either; it is in the window before its `eval_set()` boundary, where there is genuinely nothing to ask.
 
-    The observation comes along because a packed worker reports a row per task and names each one only by the log it is writing. That mapping is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary; without it every row of a packed worker is unnameable, and each of its tasks reads `finished` while it is still running.
+    The observation comes along because a worker reports a row per task, a dynamic task's included, and names each one only by the log it is writing. Which task each observed log belongs to is a by-product of a read this turn has already done, so correlation costs nothing beyond the dictionary (`TasksByLog`); without it no row of a packed worker can be named, and each of its tasks reads `finished` while it is still running.
     """
     targets = [
         LiveTarget(identifiers=worker.identifiers, pid=worker.pid, socket=worker.socket)
         for worker in inflight.running
         if worker.socket is not None
     ]
-    return read_fleet(targets, _locations(logs), known=known, stuck_after=stuck_after)
+    return read_fleet(
+        targets, TasksByLog.observed(logs), known=known, stuck_after=stuck_after
+    )
 
 
 def _fold_due(
@@ -2705,18 +2744,6 @@ def _cancel_authority(
     if isinstance(stuck_cancel, list):
         return tuple(stuck_cancel)
     return None
-
-
-def _locations(logs: ObservedLogs) -> dict[str, str]:
-    """Log location to task identifier, for naming a packed worker's rows.
-
-    Every attempt rather than the current one: a worker resuming a task writes to the log it was handed, which is the newest attempt but not necessarily the one `current` elects — that rule prefers the latest *success*, and a task being resumed has none.
-    """
-    return {
-        attempt.location: identifier
-        for identifier, attempts in logs.attempts.items()
-        for attempt in attempts
-    }
 
 
 def _definition(workspace: Workspace, manifest: Manifest) -> Path:

@@ -259,7 +259,7 @@ def plan_tuning(
     """Decide this turn's retunes.
 
     Args:
-        tasks: The running tasks whose workers answered, in table order.
+        tasks: The tasks a worker was given and reports running, in table order. The tasks of the manifest, and a task of an earlier manifest that a relaunch dropped whose worker is still running; never a dynamic task, and never a task its worker has finished and still lists.
         ramp: The authorized range, or `None` where an explicit `max_samples` pinned the setpoint (`resolve_samples_ramp`).
         budget: The definition's `max_sandboxes`, or `None` to fall back to the limit the workers themselves report — the provider default, which is a statement about the host.
         baseline: What the previous turn recorded.

@@ -178,6 +178,83 @@ def test_an_orphan_keeps_its_attempts(tmp_path: Path) -> None:
     assert orphan.current is not None and len(orphan.superseded) == 1
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A fed task, the kind of dynamic task Steward recognises: it is not in the manifest, and its creator sends it its samples."""
+
+
+@pytest.mark.parametrize(
+    ("other", "other_run", "fed", "expected", "call_logs"),
+    [
+        pytest.param(
+            TASK,
+            "run-1",
+            FED,
+            TaskState.DYNAMIC,
+            [TASK.identifier],
+            id="a_task_of_its_eval_call_in_the_manifest",
+        ),
+        pytest.param(
+            TASK, "run-1", SynthTask("added"), TaskState.ORPHANED, [], id="not_fed"
+        ),
+        pytest.param(
+            TASK, "run-2", FED, TaskState.ORPHANED, [], id="no_log_with_its_run_id"
+        ),
+        pytest.param(
+            SynthTask("removed"),
+            "run-1",
+            FED,
+            TaskState.ORPHANED,
+            [SynthTask("removed").identifier],
+            id="no_task_of_its_eval_call_in_the_manifest",
+        ),
+    ],
+)
+def test_a_fed_task_s_log_is_dynamic_only_while_a_task_of_its_eval_call_is_in_the_manifest(
+    tmp_path: Path,
+    other: SynthTask,
+    other_run: str,
+    fed: SynthTask,
+    expected: TaskState,
+    call_logs: list[str],
+) -> None:
+    """A fed task's log matches no manifest task, so it is matched to the other logs of its `eval()` call by the `run_id` they share, its creator's among them.
+
+    The observation carries the logs it was matched to. A task that was dropped from the definition is still named, which is what lets a tend leave the fed log alone while that task's worker is alive.
+
+    The fed dataset name is required: a task added during a run with a dataset of its own has the same `run_id` and is still an orphan.
+    """
+    write_log(tmp_path, other, run_id=other_run)
+    write_log(tmp_path, fed, run_id="run-1")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+    added = next(task for task in observed.tasks if task.identifier == fed.identifier)
+
+    assert added.state is expected
+    assert [log.identifier for log in added.call_logs] == call_logs
+    # a fed task is named with the start of its task id, which Inspect gives each
+    # added task afresh, whether its log is kept or on its way to the archive
+    assert added.key == (f"rollouts (task {fed.task_id[:12]})" if fed.fed else fed.name)
+
+
+def test_each_attempt_of_the_creator_keeps_its_own_dynamic_task_logs(
+    tmp_path: Path,
+) -> None:
+    """A task killed and resumed gets a new `run_id`, and the fed logs of each attempt stay `DYNAMIC` for as long as that attempt's log is in the directory."""
+    write_log(tmp_path, TASK, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, FED, status="error", error="killed", run_id="run-1")
+    write_log(tmp_path, TASK, created=LATER, run_id="run-2")
+    again = SynthTask("rollouts", args={"n": 2}, fed=True)
+    write_log(tmp_path, again, created=LATER, run_id="run-2")
+
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(tmp_path))
+
+    assert [task.state for task in observed.tasks] == [
+        TaskState.COMPLETE,
+        TaskState.DYNAMIC,
+        TaskState.DYNAMIC,
+    ]
+
+
 def test_an_unreadable_log_costs_one_log(tmp_path: Path) -> None:
     # the journal's rule, applied to the other thing Steward reads on a
     # schedule: a tend that raised on a half-written file is a tend that never

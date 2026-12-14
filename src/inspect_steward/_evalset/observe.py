@@ -1,11 +1,13 @@
 """Reading a log directory as structured state.
 
-Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
+Steward converges a log directory toward a manifest. This module is the read half of that: a directory of eval logs becomes an observation, and an observation plus a manifest becomes a per-task verdict — complete, incomplete, missing, dynamic, or orphaned. `reconcile` turns those verdicts into actions; nothing here decides anything.
 
 The work splits at the filesystem boundary rather than at the manifest:
 
 - `observe_logs` does the I/O. It groups attempts by `task_identifier` and knows nothing about what was *supposed* to run — which is what lets it serve `logs-archive/` and any other directory where there is no manifest to compare against (workflow.md, *Steward never destroys a result, but it does curate the directory*).
 - `observe_tasks` is pure. It answers completeness, which needs the manifest's per-task sample and epoch counts, and it names identifiers present in the directory but absent from the definition.
+
+**A dynamic task is not in the manifest, but its log belongs to the run.** A task can add another task to the running eval (`enqueue_task()`). Here the added task is called a dynamic task, and the task that added it its creator. A dynamic task's log matches no manifest task and does not record its creator, but Inspect writes it with the same `eval.run_id` as every other log of the same `eval()` call. So a dynamic task whose log has the `run_id` of a manifest task's log is `DYNAMIC`, not `ORPHANED`, and its observation carries the logs of its call (`TaskObservation.call_logs`), which archiving and signoff read. A worker that runs several tasks makes one call for all of them, so a dynamic task's log then stays while any of those tasks is in the manifest with its log in the directory. One kind of dynamic task can be recognised today: a fed task, which gets its samples one at a time from its creator through a handle (`samples_from_handle()`), for example the task that runs a search's rollouts. Inspect writes a fed task's log with the reserved dataset name `samples_from_handle`. A task added with a dataset of its own has no marker in its log, so it cannot be told apart from a stray log or from a task that was dropped from the definition, and it is still an orphan.
 
 Two properties are borrowed from the journal, because they are properties of anything Steward reads on a schedule and cannot afford to choke on:
 
@@ -22,6 +24,10 @@ from typing import TYPE_CHECKING, Any, cast
 # task_identifier is the pairing mechanism eval_set() itself uses; it is
 # versioned rather than public, which is why the manifest records its version
 from inspect_ai._eval.evalset import task_identifier
+
+# the dataset name Inspect gives a fed task. Inspect's own `eval_set()` uses
+# the same check to keep fed logs out of results and retries
+from inspect_ai._eval.task.sample_source import HANDLE_DATASET_NAME
 
 # the same per-task narrowing `eval_run` applies before a log records what ran
 from inspect_ai._eval.task.util import resolve_task_sample_ids
@@ -44,6 +50,12 @@ if TYPE_CHECKING:
 
 DEFAULT_READ_CONCURRENCY = 20
 """Headers read at once. A ceiling against file descriptors and connection pools rather than a tuned number."""
+
+TASK_ID_SHOWN = 12
+"""How much of a task id a dynamic task's display key carries (`TaskObservation.key`).
+
+The length `inspect ctl task` cuts a task id to when it lists the running tasks, and `inspect ctl` takes the start of an id as `TASK`. So the id in a key is the id an operator sees there, and can be typed back.
+"""
 
 
 @dataclass(frozen=True)
@@ -137,6 +149,18 @@ class LogAttempt:
 
     Beside `error` because the two answer different questions: the message is display, the traceback is identity — a task that finished `status="error"` classes on its exception's type and raising frame (`classify.task_error_class`) with no read beyond the header this record already came from.
     """
+
+    run_id: str = ""
+    """The `eval()` call that wrote this log (`eval.run_id`). A dynamic task's log has the same `run_id` as the log of every other task of that call, its creator's among them, which is how it is tied to the run (`TaskObservation.call_logs`)."""
+
+    dynamic: bool = False
+    """Whether this is the log of a dynamic task: a task that was added to a running eval (`enqueue_task()`) and so is not in the definition.
+
+    Set for fed tasks only, by the dataset name `samples_from_handle`, because a fed task is the only kind of dynamic task Inspect marks in the log. A fed task gets each sample from its creator through a handle, so only the creator can run one of its samples again, and the number of samples is not known in advance.
+    """
+
+    model: str = ""
+    """The model the log's task ran under (`eval.model`). A dynamic task has no manifest row to say which, so its row shows this one."""
 
     @property
     def errored_samples(self) -> int:
@@ -235,6 +259,9 @@ class TaskState(StrEnum):
     MISSING = "missing"
     """No log at all. Spawn it fresh."""
 
+    DYNAMIC = "dynamic"
+    """The log of a dynamic task that belongs to the run: a log of the same `eval()` call is the log of a manifest task. Keep it: it is never scheduled, and never archived while that log is in the directory."""
+
     ORPHANED = "orphaned"
     """A log whose identifier is not in the current definition. Archive it."""
 
@@ -286,7 +313,7 @@ class TaskObservation:
     state: TaskState
 
     task: ManifestTask | None
-    """The manifest row, or `None` for an orphan."""
+    """The manifest row, or `None` for a dynamic task and for an orphan."""
 
     reason: IncompleteReason | None = None
 
@@ -294,14 +321,40 @@ class TaskObservation:
     superseded: list[LogAttempt] = field(default_factory=list[LogAttempt])
 
     required_samples: int | None = None
-    """Samples × epochs the manifest calls for (`None` for an orphan)."""
+    """Samples × epochs the manifest calls for (`None` for a dynamic task and for an orphan)."""
+
+    call_logs: tuple[LogAttempt, ...] = ()
+    """For a dynamic task, every log of a task that is not dynamic that the same `eval()` call wrote. Its creator's log is one of them while that log can be read. Empty for any other task.
+
+    A dynamic task's log is kept while one of these is a manifest task's log, and each of them that is a superseded attempt stays in the signed directory with it (`_signoff.curate`).
+    """
+
+    @property
+    def dynamic(self) -> bool:
+        """Whether these are the logs of a dynamic task, whatever its state: it stays true when a relaunch drops the task's creator and the state goes from `DYNAMIC` to `ORPHANED`."""
+        return any(attempt.dynamic for attempt in self.attempts)
+
+    @property
+    def attempts(self) -> list[LogAttempt]:
+        """Every log of this task, oldest first."""
+        attempts = list(self.superseded)
+        if self.current is not None:
+            attempts.append(self.current)
+        return sorted(attempts, key=lambda attempt: attempt.created)
 
     @property
     def key(self) -> str:
-        """Human-facing display key, falling back to the log's task name for an orphan."""
+        """Human-facing display key, falling back to the log's task name where there is no manifest row.
+
+        A dynamic task is named by its task name and the start of its task id (`rollouts (task kZq8NHWLUE3U)`), because a creator can add any number of tasks under one name. A table shows the bare name where no other row has it (`_tend.progress.short_keys`).
+        """
         if self.task is not None:
             return self.task.key
-        return self.current.task if self.current is not None else self.identifier
+        if self.current is None:
+            return self.identifier
+        if self.dynamic:
+            return f"{self.current.task} (task {self.current.task_id[:TASK_ID_SHOWN]})"
+        return self.current.task
 
     @property
     def observed_samples(self) -> int:
@@ -317,7 +370,7 @@ class ObservedTasks:
     """A manifest read against a log directory."""
 
     tasks: list[TaskObservation]
-    """One per manifest task, in manifest order, followed by orphans."""
+    """One per manifest task, in manifest order, followed by the dynamic tasks and the orphans."""
 
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
 
@@ -422,19 +475,44 @@ def observe_tasks(manifest: Manifest, logs: ObservedLogs) -> ObservedTasks:
     tasks = [_observe_task(manifest, task, logs) for task in manifest.tasks]
 
     named = {task.identifier for task in manifest.tasks}
+    # every log that is not a dynamic task's, by the `eval()` call that wrote it
+    by_run: dict[str, list[LogAttempt]] = {}
+    for attempts in logs.attempts.values():
+        for attempt in attempts:
+            if not attempt.dynamic:
+                by_run.setdefault(attempt.run_id, []).append(attempt)
     tasks.extend(
-        TaskObservation(
-            identifier=identifier,
-            state=TaskState.ORPHANED,
-            task=None,
-            current=logs.current(identifier),
-            superseded=logs.superseded(identifier),
-        )
+        _observe_unnamed(identifier, logs, named, by_run)
         for identifier in sorted(logs.attempts)
         if identifier not in named
     )
 
     return ObservedTasks(tasks=tasks, unreadable=logs.unreadable)
+
+
+def _observe_unnamed(
+    identifier: str,
+    logs: ObservedLogs,
+    named: set[str],
+    by_run: dict[str, list[LogAttempt]],
+) -> TaskObservation:
+    """The verdict on an identifier the manifest does not name: `DYNAMIC` for a dynamic task while a log of its `eval()` call is a manifest task's log, and `ORPHANED` otherwise."""
+    run_ids = {
+        attempt.run_id for attempt in logs.attempts[identifier] if attempt.dynamic
+    }
+    call_logs = [log for run_id in sorted(run_ids) for log in by_run.get(run_id, ())]
+    return TaskObservation(
+        identifier=identifier,
+        state=(
+            TaskState.DYNAMIC
+            if any(log.identifier in named for log in call_logs)
+            else TaskState.ORPHANED
+        ),
+        task=None,
+        current=logs.current(identifier),
+        superseded=logs.superseded(identifier),
+        call_logs=tuple(call_logs),
+    )
 
 
 def _observe_task(
@@ -682,6 +760,10 @@ def _attempt(location: str, mtime: float | None, header: EvalLog) -> LogAttempt:
         sandbox=_sandbox(header),
         model_base_url=header.eval.model_base_url,
         limits=_limits(header),
+        run_id=header.eval.run_id,
+        # a fed task is the only kind of dynamic task Inspect marks in the log
+        dynamic=header.eval.dataset.name == HANDLE_DATASET_NAME,
+        model=header.eval.model,
     )
 
 

@@ -128,6 +128,12 @@ class RunningWorker:
     `None` means the process exists but has not reached its `eval_set()` boundary yet — the window where it has no log and no discovery entry either. That makes the window a state a summary can report rather than something inferred from absence (execution.md, *The in-flight record is an accelerator*).
     """
 
+    started: str = ""
+    """When the spawn began, from the in-flight record, or empty for a worker the record does not hold.
+
+    What says which logs this process can have written: every log an attempt starts is created after the process that runs it was spawned, and the copy Inspect writes when it recovers a crashed log keeps that log's creation time. A worker respawned for a task therefore did not write the logs its predecessor left, however new they are (`_tend.detect`).
+    """
+
 
 @dataclass(frozen=True)
 class DepartedWorker:
@@ -292,7 +298,7 @@ class Summary:
     """Identifiers left alone because respawning them has stopped accomplishing anything (`_stalled`). Work that needs an operator, and the one thing in this summary nothing mechanical will resolve."""
 
     orphans: list[str]
-    """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running."""
+    """Identifiers in the log directory that the manifest does not name. Archived as the manifest converges, except for any still running and any dynamic task's log that waits (`_waits`)."""
 
     orphans_running: list[str]
     """Orphaned identifiers that still have a live worker. Left alone entirely — neither archived nor stopped, since stopping a worker is not a mechanical act."""
@@ -601,24 +607,30 @@ def pour(
 
 
 def _archiving(observed: ObservedTasks, running: set[str]) -> list[ArchiveLog]:
-    """Every log of every orphan, except the orphans something is still running.
+    """Every log of every orphan, except the orphans that are not archived yet (`_waits`).
 
     All of an orphan's attempts rather than only its current one: the identifier has left the definition entirely, so there is no attempt history left to reason about and leaving the superseded ones behind would defeat the point, which is that `logs/` holds the current definition's results and nothing else.
     """
     return [
         ArchiveLog(location=attempt.location, identifier=task.identifier)
         for task in observed.tasks
-        if task.state == TaskState.ORPHANED and task.identifier not in running
-        for attempt in _attempts(task)
+        if task.state == TaskState.ORPHANED and not _waits(task, observed, running)
+        for attempt in task.attempts
     ]
 
 
-def _attempts(observation: TaskObservation) -> list[LogAttempt]:
-    """Every log for a task, oldest first."""
-    attempts = list(observation.superseded)
-    if observation.current is not None:
-        attempts.append(observation.current)
-    return sorted(attempts, key=lambda attempt: attempt.created)
+def _waits(task: TaskObservation, observed: ObservedTasks, running: set[str]) -> bool:
+    """Whether an orphan's logs stay in the directory this turn.
+
+    An orphan something is still running is left alone. A dynamic task is given to no worker: its log is written by the worker running a task of its `eval()` call (`TaskObservation.call_logs`), so it waits for as long as that worker runs and leaves with the logs it was written with. It also waits while any file in the directory cannot be read, because that file may be the log of a manifest task of its call, and one failed read is an ordinary event.
+    """
+    return task.identifier in running or (
+        task.dynamic
+        and (
+            bool(observed.unreadable)
+            or any(log.identifier in running for log in task.call_logs)
+        )
+    )
 
 
 def _stalled(
@@ -644,7 +656,7 @@ def _stalled(
 
     **An instant that will not read is reported, never counted.** Every unparseable time here weakens the guard in the lenient direction — losing a stall rather than inventing one — and that used to be silent, so a task whose record was damaged looked exactly like one converging. `warnings` collects one line per skipped instant, for the executing turn to log.
     """
-    attempts = _attempts(observation)
+    attempts = observation.attempts
     spent = inflight.spent.get(observation.identifier, [])
 
     if ruled_ts is not None:
@@ -1044,7 +1056,7 @@ def _summarize(
             orphans.append(task.identifier)
 
     return Summary(
-        tasks=sum(1 for task in observed.tasks if task.state != TaskState.ORPHANED),
+        tasks=sum(1 for task in observed.tasks if task.task is not None),
         states=states,
         reasons=reasons,
         running=len(running),

@@ -15,6 +15,7 @@ neither depends on nor observes anything here. Everything above it is real.
 from typing import Any
 
 import pytest
+from inspect_steward._evalset.logkey import TasksByLog
 from inspect_steward._schedule import RunningWorker
 from inspect_steward._worker import Stopped, StopRequest, stop_workers
 from inspect_steward._worker.ctl import TaskRow, Unavailable
@@ -26,7 +27,13 @@ WORKER = RunningWorker(
     host="host",
 )
 
-LOCATIONS = {"logs/leaving.eval": "leaving", "logs/staying.eval": "staying"}
+LOCATIONS = TasksByLog(
+    {
+        "file:///runs/logs/leaving.eval": "leaving",
+        "file:///runs/logs/staying.eval": "staying",
+    }
+)
+"""The worker's two logs as an observation of a local directory holds them: `file://` URIs, where the control channel reports bare paths."""
 
 
 def rows(*identifiers: str) -> list[TaskRow]:
@@ -72,7 +79,7 @@ def test_a_partial_stop_cancels_only_its_own_task(
     fake_listing(monkeypatch, rows("leaving", "staying"))
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))], logs=LOCATIONS
     )
 
     assert cancelled == ["id-leaving"]
@@ -114,7 +121,7 @@ def test_an_uncorrelated_partial_stop_leaves_the_process_alone_and_says_so(
     fake_listing(monkeypatch, listing)
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))], logs=LOCATIONS
     )
 
     assert cancelled == []
@@ -141,7 +148,7 @@ def test_a_refused_cancel_on_a_partial_stop_is_not_escalated(
     monkeypatch.setattr("inspect_steward._worker.stop.os.kill", kill)
 
     (stop,) = stop_workers(
-        [StopRequest(worker=WORKER, identifiers=("leaving",))], locations=LOCATIONS
+        [StopRequest(worker=WORKER, identifiers=("leaving",))], logs=LOCATIONS
     )
 
     assert signalled == []

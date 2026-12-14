@@ -6,11 +6,12 @@ Sample-level classification is `test_instances.py`'s subject; here the claims ar
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from inspect_steward._anomaly.fold import TaskHealth
 from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import ClassedCache, Instance
+from inspect_steward._evalset.logkey import log_key
 from inspect_steward._evalset.observe import UnreadableLog, observe_logs, observe_tasks
-from inspect_steward._scan.findings import log_key
 from inspect_steward._schedule.reconcile import (
     DepartedWorker,
     InFlight,
@@ -524,3 +525,177 @@ class TestScanAttempts:
 
         wanted = SynthTask("wanted")
         assert scan_attempts(observe_tasks(synth_manifest([wanted]), logs), logs) == {}
+
+
+class TestDynamic:
+    """A dynamic task (a fed task, the kind Steward recognises): its errored samples are classed, and nothing else about its log is reported."""
+
+    CREATOR = SynthTask("search", samples=1)
+    FED = SynthTask("rollouts", fed=True)
+
+    def test_a_failure_in_a_dynamic_task_s_sample_gets_a_class_of_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """The same failure in a sample of a manifest task and in a sample of a fed task is two classes, whatever its kind: only the first can be re-run, and a ruling applies to a whole class. So one rollout its approver ended does not put the run's own operator-limited samples beyond a re-run."""
+        samples = [
+            SynthSample(1, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK),
+            SynthSample(2, limit="operator", limit_reason="killed", score=0.0),
+        ]
+        write_log(tmp_path, self.CREATOR, run_id="run-1", samples=samples, total=2)
+        write_log(tmp_path, self.FED, run_id="run-1", samples=samples, total=2)
+
+        detection = run(tmp_path, [self.CREATOR])
+
+        error = "error:evals.scorer.ScorerError@evals/scorer.py:score"
+        creator, fed = self.CREATOR.identifier, self.FED.identifier
+        assert {
+            (batch.class_key, batch.kind, batch.dynamic): {
+                (one.task, one.sample_id) for one in batch.instances
+            }
+            for batch in detection.batches
+        } == {
+            (error, "error", False): {(creator, "1")},
+            (f"{error}:dynamic", "error", True): {(fed, "1")},
+            ("limit:operator", "limit", False): {(creator, "2")},
+            ("limit:operator:dynamic", "limit", True): {(fed, "2")},
+        }
+
+    def test_a_task_level_failure_of_a_dynamic_task_is_not_reported(
+        self, tmp_path: Path
+    ) -> None:
+        """A fed log that ended in an error, and one whose worker is gone, open no class: a fed task is started and stopped by its creator, and Steward cannot relaunch it."""
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
+        write_log(
+            tmp_path,
+            self.FED,
+            run_id="run-1",
+            error="ScorerError('no grade')",
+            error_traceback=SCORER_TRACEBACK,
+        )
+        write_log(
+            tmp_path,
+            SynthTask("rollouts", args={"n": 2}, fed=True),
+            run_id="run-1",
+            status="started",
+        )
+
+        assert census(tmp_path, [self.CREATOR]) == []
+
+    def test_a_scan_row_on_a_dynamic_task_s_log_is_dropped(
+        self, tmp_path: Path
+    ) -> None:
+        write_log(tmp_path, self.CREATOR, run_id="run-1")
+        fed = write_log(tmp_path, self.FED, run_id="run-1")
+
+        logs = observe_logs(tmp_path)
+        attempts = scan_attempts(
+            observe_tasks(synth_manifest([self.CREATOR]), logs), logs
+        )
+
+        assert log_key(str(fed)) not in attempts
+        assert len(attempts) == 1
+
+
+class TestAbandoned:
+    """A dynamic task's log that its eval left unfinished is read like a finished one.
+
+    A dynamic task is never relaunched, and a resumed creator adds a fresh dynamic task with a new identifier, so the dead worker's log stays `started` for good. Nothing writes it again and no later attempt replaces it, so its errored samples are the record of those samples.
+    """
+
+    CREATOR = SynthTask("search", samples=2)
+    OTHER = SynthTask("other")
+    FED = SynthTask("rollouts", samples=8, fed=True)
+    EARLY, LATER = "2026-08-23T19:00:00+00:00", "2026-08-23T21:00:00+00:00"
+    KEY = "error:evals.scorer.ScorerError@evals/scorer.py:score:dynamic"
+
+    def killed(self, log_dir: Path) -> None:
+        """Both logs of the first `eval()` call, as a killed worker leaves them."""
+        write_log(
+            log_dir, self.CREATOR, status="started", run_id="run-1", created=self.EARLY
+        )
+        write_log(
+            log_dir,
+            self.FED,
+            status="started",
+            run_id="run-1",
+            created=self.EARLY,
+            samples=[
+                SynthSample(
+                    n, error="ScorerError('no grade')", traceback=SCORER_TRACEBACK
+                )
+                for n in range(1, 6)
+            ]
+            + [SynthSample(n, score=1.0) for n in range(6, 9)],
+        )
+
+    BEFORE, BETWEEN = "2026-08-23T18:59:58.250Z", "2026-08-23T20:00:00.000Z"
+    """Spawn instants as the in-flight record writes them: before the first call's logs were created, and after."""
+
+    def worker(self, started: str, given: SynthTask) -> InFlight:
+        return InFlight(
+            running=[
+                RunningWorker(
+                    worker="w1",
+                    identifiers=(given.identifier,),
+                    pid=4242,
+                    host="here",
+                    started=started,
+                )
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        ("started", "given", "resumed", "abandoned"),
+        [
+            pytest.param(None, CREATOR, False, True, id="no worker"),
+            # the worker that was spawned before the logs were created wrote them
+            pytest.param(BEFORE, CREATOR, False, False, id="its own worker"),
+            # a worker that was given another task made another `eval()` call,
+            # however early it was spawned
+            pytest.param(BEFORE, OTHER, False, True, id="another task's worker"),
+            # a log's creation instant is kept to the second, so a worker spawned
+            # within that second can have written it
+            pytest.param(
+                "2026-08-23T19:00:00.900Z", CREATOR, False, False, id="the same second"
+            ),
+            # a worker the record lost has no spawn instant to compare
+            pytest.param("", CREATOR, False, False, id="spawn instant unknown"),
+            # a worker spawned after the log was created is a respawn, and it
+            # did not write its predecessor's logs, whether or not it has
+            # created its own yet
+            pytest.param(BETWEEN, CREATOR, False, True, id="respawned, no log yet"),
+            pytest.param(BETWEEN, CREATOR, True, True, id="respawned, new log"),
+        ],
+    )
+    def test_a_log_is_abandoned_unless_a_running_worker_can_have_written_it(
+        self,
+        tmp_path: Path,
+        started: str | None,
+        given: SynthTask,
+        resumed: bool,
+        abandoned: bool,
+    ) -> None:
+        """What keeps an unfinished dynamic log from being abandoned is a running worker that can have written its creator's log. A log that is not abandoned is reported as one a worker can still be writing, and is read as a running log is, so its errors are not classed."""
+        self.killed(tmp_path)
+        if resumed:
+            write_log(
+                tmp_path,
+                self.CREATOR,
+                status="started",
+                run_id="run-2",
+                created=self.LATER,
+            )
+
+        detection = run(
+            tmp_path,
+            [self.CREATOR, self.OTHER],
+            inflight=self.worker(started, given) if started is not None else None,
+        )
+
+        errors = [
+            (batch.class_key, len(batch.instances))
+            for batch in detection.batches
+            if batch.kind == "error"
+        ]
+        assert detection.writing == ([] if abandoned else [self.FED.identifier])
+        assert errors == ([(self.KEY, 5)] if abandoned else [])

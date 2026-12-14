@@ -15,9 +15,9 @@ import pyarrow as pa  # pyright: ignore[reportMissingTypeStubs]
 import pyarrow.parquet as pq  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from inspect_steward._evalset.classify import scan_class
+from inspect_steward._evalset.logkey import log_key
 from inspect_steward._evalset.observe import LogAttempt
 from inspect_steward._scan import scan_findings
-from inspect_steward._scan.findings import log_key
 
 SCANNERS = ("scoring_integrity", "quiet")
 

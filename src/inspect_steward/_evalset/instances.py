@@ -3,7 +3,7 @@
 Observation reads headers; classification needs more — an errored sample's traceback lives in the sample, and operator-limit terminations appear only in the sample summaries. This module is the amended read discipline, stated once (it also amends `observe.py`'s "only headers are ever read"):
 
 - **Headers**: every log, every turn, cached by mtime+size (unchanged, `cache.py`).
-- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist.
+- **Sample summaries** (`read_eval_log_sample_summaries` — one cheap read per log): once per *settled* log, cached; per turn for a *running* log only when its worker's live read says errors exist. A dynamic task's log that its eval left unfinished (an *abandoned* log) is settled: nothing writes it again and no later attempt replaces it, so it is read once like a finished one.
 - **Single samples** (`read_eval_log_sample(..., exclude_fields=...)`): only for errored samples not already classed, once each.
 - **Never** transcripts, events, or whole logs — the expensive read the old rule always existed for survives intact.
 
@@ -15,7 +15,7 @@ The cache (`.steward/classed.json`) follows `cache.py`'s discipline exactly: ver
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -90,6 +90,9 @@ class InstanceBatch:
     substrate: bool
     instances: tuple[Instance, ...]
 
+    dynamic: bool = False
+    """Whether this is a class of dynamic tasks' samples (`classify.dynamic_class`). Steward cannot re-run, zero or exclude a sample of a dynamic task, so a class holds the samples of dynamic tasks or of manifest tasks, never both."""
+
 
 SCAN_SHAPED = frozenset({"scan", "scanerror"})
 """The kinds whose instances are composed from a scan row rather than from a log read, and so are the ones a resume can strand.
@@ -137,6 +140,12 @@ class _LogEntry:
     instances: tuple[Instance, ...]
     zero: bool
     """Whether every score in it converts to zero — the uniform-zero detector's confirming read, taken during the one summaries pass this log ever gets."""
+
+    samples: int
+    """How many samples the read found. `total` and `completed` above are the header's, which has none where the eval did not finish."""
+
+    errored: int
+    """How many of those samples ended with an error."""
 
 
 @dataclass
@@ -194,6 +203,11 @@ class ClassedLogs:
     zero: dict[str, bool] = field(default_factory=dict[str, bool])
     """Per settled log location: whether every score in it converts to zero. What the uniform-zero detector reads."""
 
+    counts: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]]
+    )
+    """Per settled log location: how many samples the read found, and how many of them ended with an error. What the row of a dynamic task's log shows where its header has no counts (`_tend.progress`)."""
+
     unreadable: list[UnreadableLog] = field(default_factory=list[UnreadableLog])
     """Settled logs whose summaries could not be read — real damage, routed to the existing `unreadable` item path. A *running* log that will not read yet is skipped silently instead: it is being written."""
 
@@ -203,6 +217,7 @@ def classed_instances(
     *,
     errored_running: set[str],
     cache: ClassedCache,
+    abandoned: Set[str] = frozenset(),
 ) -> ClassedLogs:
     """Classify every log's errored and operator-limited samples.
 
@@ -210,14 +225,15 @@ def classed_instances(
         logs: The directory, as observation read it.
         errored_running: Locations of running logs whose worker reports errored samples — the gate that keeps a healthy fleet from paying per-turn summaries reads.
         cache: What previous turns classified. Filled in as this turn reads; the caller prunes and writes it back.
+        abandoned: Locations of `started` logs that nothing will write again. Each is read as a settled log is: once, and cached.
 
     Returns:
-        The instances observed, the per-log zero flags, and what could not be read.
+        The instances observed, the per-log zero flags and sample counts, and what could not be read.
     """
     out = ClassedLogs()
     for attempts in logs.attempts.values():
         for attempt in attempts:
-            if attempt.status == "started":
+            if attempt.status == "started" and attempt.location not in abandoned:
                 if attempt.location in errored_running:
                     out.instances.extend(_running(attempt, cache))
                 continue
@@ -235,6 +251,7 @@ def classed_instances(
                 cache.running.pop(attempt.eval_id, None)
             out.instances.extend(entry.instances)
             out.zero[attempt.location] = entry.zero
+            out.counts[attempt.location] = (entry.samples, entry.errored)
     return out
 
 
@@ -280,6 +297,12 @@ def _settled(attempt: LogAttempt) -> tuple[_LogEntry, bool] | UnreadableLog:
             completed=attempt.completed_samples,
             instances=tuple(instances),
             zero=_all_zero(summaries),
+            samples=len(summaries),
+            errored=sum(
+                1
+                for summary in summaries
+                if isinstance(summary.error, str) and summary.error
+            ),
         ),
         complete,
     )
@@ -472,6 +495,7 @@ def _log_entry(raw: object) -> _LogEntry | None:
         record.get("total"),
         record.get("completed"),
     )
+    samples, errored = record.get("samples"), record.get("errored")
     listed = record.get("instances")
     if not isinstance(total, int) or not isinstance(completed, int):
         return None
@@ -488,6 +512,10 @@ def _log_entry(raw: object) -> _LogEntry | None:
         completed=completed,
         instances=tuple(instances),
         zero=record.get("zero") is True,
+        # the read's counts are shown for a dynamic task's log alone, and an
+        # entry written without them is a manifest task's
+        samples=samples if isinstance(samples, int) else 0,
+        errored=errored if isinstance(errored, int) else 0,
     )
 
 
@@ -515,6 +543,8 @@ def write_classed_cache(path: Path, cache: ClassedCache) -> None:
                 "total": entry.total,
                 "completed": entry.completed,
                 "zero": entry.zero,
+                "samples": entry.samples,
+                "errored": entry.errored,
                 "instances": [asdict(instance) for instance in entry.instances],
             }
             for location, entry in cache.logs.items()

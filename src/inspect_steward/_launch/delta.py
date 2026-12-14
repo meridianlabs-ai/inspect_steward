@@ -117,7 +117,7 @@ class TaskChange:
     """Samples the row is about: what the new manifest asks for, or for an archiving row what the old one asked for — the work being set aside, which is also the work an `ADD` beside it will redo."""
 
     logs: tuple[str, ...] = ()
-    """Logs this row would move. In `logs/` for the archiving rows, in `logs-archive/` for a restore. Empty where a task has no results yet, which is the common case for `ADD`."""
+    """Logs this row would move. In `logs/` for the archiving rows, in `logs-archive/` for a restore, where the logs of dynamic tasks written with the task's own are among them (`_restorable`). Empty where a task has no results yet, which is the common case for `ADD`."""
 
     worker: str | None = None
     """A worker still running this task, which archiving it would have to stop first. `None` when nothing is running it."""
@@ -417,25 +417,38 @@ def _restorable(
     **What is consulted is `logs/`.** A task already holding an attempt in the run's own directory is satisfied, and pulling a second copy back from the archive would add an attempt nobody asked for — which `observe_logs` would then have to arbitrate between, for no gain. The archive is a fallback for results the directory does not have.
 
     **And the shape, which is what makes the row's sentence true.** An archived attempt is a result from some earlier era of this workspace, and nothing about being asked for by identifier says it was produced under the slice, sandbox and gateway the run is now asking for — the two manifests a reshape compares are the last two, where the archive can be from any of them. Restoring one that answers a different question would move a log into `logs/` and say *that work does not run again* about work the very next tend re-runs, from nothing where it was redirected. So only the attempts that answer are moved, and a task with none stays where it is: a cache entry for a different question is a miss.
+
+    **A dynamic task's log comes back with the attempt it was written with.** A dynamic task (one a running task added to its eval) is in no manifest, so nothing asks for its log by identifier. It belongs in the run's directory while a log of the same `eval()` call is there as a manifest task's log (`_evalset.observe.observe_tasks`). So a row also moves the archived logs of dynamic tasks that have the `run_id` of an attempt it restores, each on the first row that restores an attempt of its call.
     """
+    dynamic: dict[str, list[str]] = {}
+    for attempts in archived.attempts.values():
+        for attempt in attempts:
+            if attempt.dynamic:
+                dynamic.setdefault(attempt.run_id, []).append(attempt.location)
+
     rows: list[TaskChange] = []
     for identifier, task in wanted.items():
         if logs.attempts.get(identifier):
             continue
-        answering = tuple(
-            attempt.location
+        answering = [
+            attempt
             for attempt in archived.attempts.get(identifier, [])
             if answers_shape(new, task, attempt)
-        )
+        ]
         if not answering:
             continue
+        written_with = [
+            location
+            for attempt in answering
+            for location in dynamic.pop(attempt.run_id, ())
+        ]
         rows.append(
             TaskChange(
                 change=Change.RESTORE,
                 identifier=identifier,
                 key=task.key,
                 samples=task.samples * task.epochs,
-                logs=answering,
+                logs=(*(attempt.location for attempt in answering), *written_with),
             )
         )
     return rows

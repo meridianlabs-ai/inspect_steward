@@ -238,6 +238,80 @@ def test_an_archiving_row_names_the_logs_and_the_worker_it_would_stop(
     assert delta.stopping == ["echo_abc_1"]
 
 
+FED = SynthTask("rollouts", fed=True)
+"""A fed task, the kind of dynamic task Steward recognises. It is in no manifest, and its log has the `run_id` of the `eval()` call its creator ran in."""
+
+SLICED_CALL = "run-0"
+"""An earlier `eval()` call, made under a slice the manifests here do not ask for, so its logs answer nothing the run wants."""
+
+
+@pytest.mark.parametrize(
+    ("in_archive", "restored"),
+    [
+        pytest.param(
+            [(ECHO, "run-1"), (FED, "run-1")],
+            {ECHO.identifier: ["echo", "rollouts"]},
+            id="with_a_log_of_its_eval_call",
+        ),
+        pytest.param(
+            [(ECHO, "run-1"), (FED, "run-2")],
+            {ECHO.identifier: ["echo"]},
+            id="not_with_a_log_of_another_eval_call",
+        ),
+        pytest.param(
+            [(ECHO, "run-1"), (OTHER_MODEL, "run-1"), (FED, "run-1")],
+            {
+                ECHO.identifier: ["echo", "rollouts"],
+                OTHER_MODEL.identifier: ["addition"],
+            },
+            id="once_where_two_tasks_of_its_eval_call_are_restored",
+        ),
+        # an attempt that does not answer stays in the archive, and the
+        # dynamic task's log of its call stays with it
+        pytest.param(
+            [(ECHO, "run-1"), (FED, "run-1"), (ECHO, SLICED_CALL), (FED, SLICED_CALL)],
+            {ECHO.identifier: ["echo", "rollouts"]},
+            id="not_with_an_attempt_that_is_not_restored",
+        ),
+    ],
+)
+def test_a_restore_row_names_the_dynamic_task_logs_written_with_its_logs(
+    tmp_path: Path,
+    in_archive: list[tuple[SynthTask, str]],
+    restored: dict[str, list[str]],
+) -> None:
+    """A restored log counts as its task's result, and the samples that task sent to a fed task are only in the fed log, so the fed log comes back with it.
+
+    A fed task is in no manifest, so nothing asks for its log by identifier. It is restored because a log of the same `eval()` call is, on the first row that restores one.
+    """
+    archive = tmp_path / "logs-archive"
+    for task, run_id in in_archive:
+        if run_id == SLICED_CALL:
+            write_log(
+                archive,
+                task,
+                run_id=run_id,
+                selection={"limit": (0, 5)},
+                created=EARLIER,
+            )
+        else:
+            write_log(archive, task, run_id=run_id)
+
+    delta = compute_delta(
+        synth_manifest([ADDITION, ECHO, OTHER_MODEL]),
+        synth_manifest([ADDITION]),
+        logs=empty(),
+        archived=observe_logs(str(archive)),
+        running=[],
+    )
+
+    # each log by the name of its task, which is the second part of its file name
+    assert {
+        row.identifier: sorted(Path(log).name.split("_")[1] for log in row.logs)
+        for row in delta.of(Change.RESTORE)
+    } == restored
+
+
 def test_an_extend_says_what_the_epochs_became(tmp_path: Path) -> None:
     """`epochs 1 → 3` is what a reader can act on; a sample count only says it grew."""
     delta = compute_delta(

@@ -3,6 +3,7 @@
 The claims worth defending: the gate names *every* reason at once and each one names the act that answers it; a hole that was ruled on is signed over and one nobody named refuses; curation moves rather than deletes, and moves the superseded attempt rather than the one the run reports; a signature is keyed to the results it covered, so a relaunch un-signs and an unlaunched edit does not; a filesystem that will not cooperate cannot unmake a decision an operator made; and the timer comes down, because a signed run that goes on tending is spending money against an explicit instruction.
 """
 
+import os
 import shutil
 import subprocess
 from dataclasses import replace
@@ -14,8 +15,9 @@ from click.testing import CliRunner
 from inspect_steward._cli.main import steward
 from inspect_steward._evalset.archive import archive_dir
 from inspect_steward._evalset.manifest import write_manifest
-from inspect_steward._scan import initialize_scan, scan_dir_location
+from inspect_steward._scan import initialize_scan, scan_dir_location, sync_scan
 from inspect_steward._signoff import (
+    DYNAMIC_WRITING,
     EMPTY,
     FAILED,
     OPEN_WINDOW,
@@ -31,8 +33,10 @@ from inspect_steward._signoff import (
     signoff,
 )
 from inspect_steward._tend import Verdict, collect_markdown, status
-from inspect_steward._tend.items import UNREADABLE
+from inspect_steward._tend.coverage import TaskCoverage
+from inspect_steward._tend.items import SIGNOFF_READY, UNREADABLE
 from inspect_steward._tend.turn import SCAN_FOLD_FAILED
+from inspect_steward._worker import LiveFleet, LiveSamples, LiveTask
 from inspect_steward._workspace import (
     ACKNOWLEDGED,
     ACTION,
@@ -49,8 +53,9 @@ from inspect_steward._workspace import (
 )
 
 from .._logs import SynthSample, SynthTask, write_log
-from ..anomaly.test_items import CLASS, erroring
+from ..anomaly.test_items import CLASS, errored, erroring
 from ..marks._runner import apply_marks
+from ..schedule.test_live_rows import reporting, working
 from ..schedule.test_tend import prepared, turn
 
 TASK = SynthTask("probe", samples=4)
@@ -227,6 +232,93 @@ def test_an_exclusion_not_yet_in_the_log_refuses_until_the_runner_lands_it(
 
     assert signed.blockers == []
     assert signed.signature is not None
+
+
+CREATOR = SynthTask("search", samples=2)
+ROLLOUTS = SynthTask("rollouts", samples=8, fed=True)
+DYNAMIC_CLASS = f"{CLASS}:dynamic"
+
+
+def unfinished_rollouts(root: Path) -> tuple[Workspace, Path]:
+    """A run whose one task finished and left the log of a dynamic task it added unfinished, with five errored samples in it. Returns the workspace and that log."""
+    create_workspace(root, git=False)
+    workspace, _ = prepared(root, [CREATOR])
+    write_log(workspace.logs, CREATOR, run_id="run-1")
+    unfinished = write_log(
+        workspace.logs,
+        ROLLOUTS,
+        status="started",
+        run_id="run-1",
+        samples=[
+            *(errored(f"r{n}") for n in range(5)),
+            *(SynthSample(f"r{n}", score=1.0) for n in range(5, 8)),
+        ],
+    )
+    return workspace, unfinished
+
+
+def test_failures_a_dead_worker_left_in_a_dynamic_log_refuse_until_they_are_ruled(
+    tmp_path: Path,
+) -> None:
+    """No worker is running, so nothing will write the unfinished log again: the tend raises its errored samples, and they refuse the signoff until they are ruled. Ruled `score`, the run signs with the log kept where it is."""
+    workspace, unfinished = unfinished_rollouts(tmp_path)
+
+    refused = sign(workspace)
+    ruling(workspace, "score", **{"class": DYNAMIC_CLASS})
+    signed = sign(workspace)
+
+    assert kinds(refused) == [OPEN_WINDOW, UNDECIDED]
+    assert [
+        (window.class_key, window.evidence.count)
+        for window in refused.turn.anomalies.open
+    ] == [(DYNAMIC_CLASS, 5)]
+    assert signed.signature is not None
+    assert signed.signature.exceptions == (DYNAMIC_CLASS,)
+    assert unfinished.exists()
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [True, False],
+    ids=["its_worker_reports_it", "its_worker_could_not_be_read"],
+)
+def test_a_dynamic_log_a_running_worker_can_still_be_writing_refuses(
+    answers: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task of the definition finishes before the tasks it added, so every task of the definition can be complete while a worker is still writing a dynamic task's log. Whatever fails in that log is not raised yet, so the run is not signed and is not offered for signing. A worker whose live read failed for one tend is still in the worker record, and holds the signature back all the same."""
+    workspace, _ = unfinished_rollouts(tmp_path)
+    # spawned before the logs were created, so it is the worker that wrote them
+    working(monkeypatch, (CREATOR,), started="2026-08-23T18:59:58.250Z")
+    pid = os.getpid()
+    creator, rollouts = CREATOR.identifier, ROLLOUTS.identifier
+    reporting(
+        monkeypatch,
+        LiveFleet(
+            tasks={
+                creator: LiveTask(pid=pid, identifier=creator, finished=True),
+                rollouts: LiveTask(
+                    pid=pid,
+                    identifier=rollouts,
+                    samples=LiveSamples(total=8, in_flight=3),
+                ),
+            }
+            if answers
+            else {creator: LiveTask(pid=pid, identifier=creator, unavailable="gone")}
+        ),
+    )
+
+    offered = SIGNOFF_READY in {item.kind for item in status(workspace).items}
+    result = sign(workspace)
+
+    assert not offered
+    assert result.signature is None
+    (blocker,) = result.blockers
+    assert blocker.kind == DYNAMIC_WRITING
+    assert str(blocker) == (
+        "the log of 1 dynamic task has not finished and a running worker can "
+        "still be writing it, so the results are not yet settled — wait for "
+        "it to finish, or for its worker to exit"
+    )
 
 
 def test_a_log_that_will_not_read_is_refused_until_somebody_names_it(
@@ -414,6 +506,61 @@ def test_curation_archives_the_superseded_attempt_and_keeps_the_current_one(
     archived = list(Path(archive_dir(str(workspace.logs))).iterdir())
     assert len(archived) == 1
     assert logs(workspace) == [current]
+
+
+def test_curation_keeps_a_superseded_attempt_a_dynamic_task_s_log_depends_on(
+    tmp_path: Path,
+) -> None:
+    """A dynamic task's log is matched to the run by the `run_id` of its creator's attempt, so that attempt stays in the signed directory with it.
+
+    Archiving the attempt would make the dynamic task's log an orphan, which the next tend archives after the signature is recorded.
+    """
+    workspace, _ = prepared(tmp_path, [TASK])
+    first = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-01-01T00:00:00Z",
+        completed=2,
+        run_id="run-1",
+    )
+    rollouts = write_log(
+        workspace.logs,
+        SynthTask("rollouts", fed=True),
+        created="2026-01-01T00:00:00Z",
+        run_id="run-1",
+    )
+    current = write_log(
+        workspace.logs, TASK, created="2026-01-02T00:00:00Z", run_id="run-2"
+    )
+
+    result = sign(workspace)
+    turn(workspace)
+
+    assert result.signature is not None
+    assert result.curated is not None and not result.curated.moved
+    assert sorted(logs(workspace)) == sorted([first, rollouts, current])
+
+
+def test_curation_keeps_every_log_of_a_dynamic_task(tmp_path: Path) -> None:
+    """A dynamic task is never retried, so no log of it is superseded: every log under its identifier stays in the directory the signature covers."""
+    workspace, _ = prepared(tmp_path, [TASK])
+    creator = write_log(workspace.logs, TASK, run_id="run-1")
+    copies = [
+        write_log(
+            workspace.logs,
+            SynthTask("rollouts", fed=True),
+            created=created,
+            run_id="run-1",
+        )
+        for created in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z")
+    ]
+
+    result = sign(workspace)
+    turn(workspace)
+
+    assert result.signature is not None
+    assert result.curated is not None and not result.curated.moved
+    assert sorted(logs(workspace)) == sorted([creator, *copies])
 
 
 def test_an_accepted_short_task_keeps_its_errored_current_log(
@@ -751,16 +898,9 @@ def test_an_ack_recorded_before_the_verb_existed_no_longer_silences_it(
 # --- the scan bracket's terminal half ---------------------------------------
 
 
-def scanned(root: Path) -> Workspace:
-    """A signed-off-ready run whose scan directory holds one dismissed finding."""
-    from ..anomaly.test_scan_items import (
-        CLASS as SCAN_CLASS,
-    )
-    from ..anomaly.test_scan_items import (
-        MATERIAL,
-        SCAN_ID,
-        land_it,
-    )
+def scanning(root: Path) -> Workspace:
+    """A run of `TASK` that scans, with its scan directory initialized and no log yet."""
+    from ..anomaly.test_scan_items import MATERIAL, SCAN_ID
 
     create_workspace(root, git=False)
     workspace, manifest = prepared(root, [TASK])
@@ -769,9 +909,71 @@ def scanned(root: Path) -> Workspace:
         workspace.manifest,
     )
     initialize_scan(MATERIAL, log_dir=str(workspace.logs), scan_id=SCAN_ID)
+    return workspace
+
+
+def scanned(root: Path) -> Workspace:
+    """A signed-off-ready run whose scan directory holds one dismissed finding."""
+    from ..anomaly.test_scan_items import (
+        CLASS as SCAN_CLASS,
+    )
+    from ..anomaly.test_scan_items import (
+        land_it,
+    )
+
+    workspace = scanning(root)
     land_it(workspace)
     turn(workspace)
     ruling(workspace, "dismiss", **{"class": SCAN_CLASS})
+    return workspace
+
+
+def scanned_run(
+    root: Path, *, scanned: int = 4, retry: str | None = None, fed: str | None = None
+) -> Workspace:
+    """A finished scanning run of `TASK` with its scan rows folded: four samples in the task's first log, the first `scanned` of them answered for by the scanner.
+
+    Args:
+        root: Where the workspace goes.
+        scanned: How many of the first log's samples have a scan row, which names that log.
+        retry: A later log of the task: `reused` holds the same four samples under their uuids, `reran` four fresh attempts at them.
+        fed: A dynamic task's log written with the first log: `scanned` has a row for each of its samples, `unscanned` has none.
+    """
+    from ..anomaly.test_scan_items import SCAN_ID, record
+
+    workspace = scanning(root)
+    samples = [SynthSample(id=f"s{n}") for n in range(4)]
+    first = write_log(
+        workspace.logs,
+        TASK,
+        created="2026-01-01T00:00:00+00:00",
+        samples=samples,
+        run_id="run-1",
+    )
+    for sample in samples[:scanned]:
+        record(workspace, str(first), uuid=sample.uuid, value=False, label=None)
+    if fed is not None:
+        rollouts = [SynthSample(id=f"r{n}") for n in range(4)]
+        log = write_log(
+            workspace.logs,
+            SynthTask("rollouts", samples=4, fed=True),
+            created="2026-01-01T00:00:00+00:00",
+            samples=rollouts,
+            run_id="run-1",
+        )
+        for sample in rollouts if fed == "scanned" else []:
+            record(workspace, str(log), uuid=sample.uuid, value=False, label=None)
+    if retry is not None:
+        write_log(
+            workspace.logs,
+            TASK,
+            created="2026-01-02T00:00:00+00:00",
+            samples=samples
+            if retry == "reused"
+            else [replace(sample, attempt=2) for sample in samples],
+            run_id="run-2",
+        )
+    sync_scan(log_dir=str(workspace.logs), scan_id=SCAN_ID)
     return workspace
 
 
@@ -1057,6 +1259,23 @@ class TestNothingToSign:
         assert kinds(result) == [EMPTY]
         assert "not one sample" in result.blockers[0].summary
 
+    def test_samples_in_a_dynamic_task_s_log_alone_are_not_results(
+        self, tmp_path: Path
+    ) -> None:
+        # a dynamic task's log is signed over and is not a result, so its
+        # samples do not give a run whose own tasks produced none a subject
+        create_workspace(tmp_path, git=False)
+        workspace, _ = prepared(tmp_path, [EMPTY_TASK])
+        write_log(workspace.logs, EMPTY_TASK, samples=[], run_id="run-1")
+        write_log(
+            workspace.logs, SynthTask("rollouts", samples=3, fed=True), run_id="run-1"
+        )
+
+        result = sign(workspace)
+
+        assert kinds(result) == [EMPTY]
+        assert "not one sample" in result.blockers[0].summary
+
     def test_a_run_that_has_not_started_is_unsettled_rather_than_empty(
         self, tmp_path: Path
     ) -> None:
@@ -1117,6 +1336,91 @@ class TestTheCoverageTheSignatureWasTakenOver:
 
         assert result.signature is not None
         assert result.signature.exceptions == ()
+
+    NOTHING_REVIEWED = (
+        "scan coverage: of 4 transcripts, scoring_integrity reviewed 0",
+    )
+
+    READ_COLUMNS = "inspect_steward._signoff.sign.read_columns"
+    """The read of the scanner's rows that the signature's count by sample uuid makes."""
+
+    @staticmethod
+    def times_out(parquet: Any, wanted: Any) -> Any:
+        raise TimeoutError("the object store timed out reading one file")
+
+    @pytest.mark.parametrize(
+        ("retry", "fed", "exceptions"),
+        [
+            # a retry ran every sample again, so nothing in the current log is
+            # scanned. The first attempt stays in the directory beside the
+            # dynamic task's log, and so do its scan rows
+            pytest.param("reran", "unscanned", NOTHING_REVIEWED, id="kept_attempt"),
+            # a retry reused every sample: each row names the kept first
+            # attempt and is about a sample the current log holds
+            pytest.param("reused", "scanned", (), id="kept_attempt_reused"),
+            # the only scan rows are on the dynamic task's own samples
+            pytest.param(None, "scanned", NOTHING_REVIEWED, id="dynamic_samples"),
+            # no dynamic task: the signoff archives the first attempt, whose
+            # samples the retry reused under their own uuids
+            pytest.param("reused", None, (), id="reused_samples"),
+        ],
+    )
+    def test_only_samples_in_the_run_s_results_count_as_reviewed(
+        self,
+        tmp_path: Path,
+        retry: str | None,
+        fed: str | None,
+        exceptions: tuple[str, ...],
+    ) -> None:
+        """The signature records what the scanner reviewed of the samples in the current log of each of the run's tasks, however many other logs and scan rows stay in the directory. A second signature records the same, and before either the task table shows that figure for the task and none for a dynamic task."""
+        workspace = scanned_run(
+            tmp_path, scanned=4 if retry is not None else 0, retry=retry, fed=fed
+        )
+
+        before = status(workspace).coverage
+        signed = sign(workspace)
+        again = sign(workspace, again=True)
+
+        reviewed = 0 if exceptions else 4
+        assert before.by_task == {
+            TASK.identifier: TaskCoverage(scanned=reviewed, landed=4)
+        }
+        assert signed.signature is not None and again.signature is not None
+        assert signed.signature.exceptions == exceptions
+        assert again.signature.exceptions == exceptions
+
+    def test_beside_a_dynamic_task_a_count_that_cannot_be_read_is_not_signed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count by sample uuid reads the scanner's rows after the fold. A
+        # read that fails leaves the number unknown: nothing is signed, and the
+        # signoff run again records what an untroubled one would have
+        workspace = scanned_run(tmp_path, retry="reran", fed="scanned")
+
+        with monkeypatch.context() as failing:
+            failing.setattr(self.READ_COLUMNS, self.times_out)
+            refused = sign(workspace)
+        recorded = read_signoff(read_journal(workspace.journal).events)
+        signed = sign(workspace)
+
+        assert kinds(refused) == [UNFINALIZED]
+        assert refused.signature is None and recorded is None
+        assert signed.signature is not None
+        assert signed.signature.exceptions == self.NOTHING_REVIEWED
+
+    def test_a_run_with_no_dynamic_task_signs_the_count_the_fold_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count by sample uuid is made beside a dynamic task alone, so in
+        # every other run a read of the scanner's rows that would fail is not
+        # made and cannot refuse the signoff
+        workspace = scanned_run(tmp_path, retry="reused")
+        monkeypatch.setattr(self.READ_COLUMNS, self.times_out)
+
+        signed = sign(workspace)
+
+        assert signed.signature is not None
+        assert signed.signature.exceptions == ()
 
 
 def test_the_command_prints_the_by_task_table_it_is_signing_over(

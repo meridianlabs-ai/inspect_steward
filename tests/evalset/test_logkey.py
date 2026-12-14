@@ -1,0 +1,35 @@
+"""When a location a worker reports and a location Steward observed are the same log.
+
+The two sides here are the real ones. The observed side is `observe_logs` over a directory on disk, which holds a local log as a `file://` URI. The reported side is composed the way Inspect composes it: the eval resolves the log directory it was handed (`absolute_file_path`), the recorder appends the file name, and the control channel applies `local_path` to the result before it reports it.
+"""
+
+from pathlib import Path
+
+from inspect_ai._util.file import absolute_file_path, local_path
+from inspect_steward._evalset.logkey import TasksByLog, log_key
+from inspect_steward._evalset.observe import observe_logs
+
+from .._logs import SynthTask, write_log, write_running_eval
+
+RESUMED = SynthTask("resumed")
+
+
+def reported(log_dir: str, name: str) -> str:
+    """The location a worker handed `log_dir` reports for the log `name` in it."""
+    return local_path(f"{absolute_file_path(log_dir).rstrip('/')}/{name}")
+
+
+def test_every_attempt_names_its_task_and_not_only_the_current_one(
+    tmp_path: Path,
+) -> None:
+    """A worker resuming a task writes the newest attempt, which is not the one a finished earlier attempt leaves current."""
+    write_log(tmp_path, RESUMED, created="2026-08-23T19:00:00+00:00")
+    resuming = write_running_eval(
+        tmp_path, RESUMED, created="2026-08-23T20:00:00+00:00"
+    )
+    logs = observe_logs(tmp_path)
+
+    current = logs.current(RESUMED.identifier)
+    assert current is not None and log_key(current.location) != resuming.name
+    tasks = TasksByLog.observed(logs)
+    assert tasks.task(reported(str(tmp_path), resuming.name)) == RESUMED.identifier

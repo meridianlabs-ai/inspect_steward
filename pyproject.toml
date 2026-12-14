@@ -28,9 +28,12 @@ dependencies = [
     # `_worker/interim.py`). 0.3.291 is where an eval-set selection can run
     # its tasks with `empty_attempt()` (UKGovernmentBEIS/inspect_ai#6605),
     # which a zero's side run uses before `zero_samples` copies the verdicts
-    # in (see `_marks/run.py`). So this floor is the whole story for
-    # inspect-ai.
-    "inspect-ai>=0.3.291",
+    # in (see `_marks/run.py`). 0.3.295 is the first release where a fed task's
+    # log (dataset `samples_from_handle()`) has a `task_identifier` that
+    # includes its task id, so the logs of two fed tasks are never read as
+    # attempts of one task (see `_evalset/observe.py`). So this floor is the
+    # whole story for inspect-ai.
+    "inspect-ai>=0.3.295",
     # inspect-scout 0.5.1 (2026-09-07) is the first release carrying what this
     # project needs, so this is a plain PyPI floor. It was a git direct
     # reference before that; if scout ever needs tracking ahead of a release

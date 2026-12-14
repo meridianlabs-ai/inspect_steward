@@ -18,12 +18,13 @@ That is harmless for the one caller there is today, because a launch only stops 
 import os
 import signal
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 import psutil
 
+from .._evalset.logkey import TasksByLog
 from .._schedule import RunningWorker
 from .._util.process import UNREADABLE
 from .ctl import TaskRow, Unavailable, cancel_task, list_tasks
@@ -100,7 +101,7 @@ class StopRequest:
 
 
 def stop_workers(
-    requests: Sequence[StopRequest], *, locations: Mapping[str, str] | None = None
+    requests: Sequence[StopRequest], *, logs: TasksByLog | None = None
 ) -> list[Stop]:
     """Stop the named tasks, preferring to ask over to signal.
 
@@ -112,7 +113,7 @@ def stop_workers(
 
     Args:
         requests: What to stop, as `resolve_inflight` reported the workers running.
-        locations: Log location to task identifier, from the caller's observation of the log directory. Only consulted for a partial stop, which is the one case that has to tell a process's tasks apart; the control channel names the log a task is writing, and this is what turns that into an identifier Steward knows.
+        logs: The task writing each observed log, from the caller's observation of the log directory. Only consulted for a partial stop, which is the one case that has to tell a process's tasks apart; the control channel names the log a task is writing, and this is what turns that into an identifier Steward knows. Omitted, no row can be placed and a partial stop leaves its worker alone.
 
     Returns:
         One entry per request, in the order given. Never raises: a worker that could not be stopped is a fact to report, and one failure must not leave the rest of the set running.
@@ -127,8 +128,9 @@ def stop_workers(
             rows.setdefault(row.pid, []).append(row)
     unreadable = listing.detail if isinstance(listing, Unavailable) else ""
 
+    placed = logs if logs is not None else TasksByLog({})
     return [
-        _stop(request, rows.get(request.worker.pid, []), unreadable, locations or {})
+        _stop(request, rows.get(request.worker.pid, []), unreadable, placed)
         for request in requests
     ]
 
@@ -137,7 +139,7 @@ def _stop(
     request: StopRequest,
     rows: list[TaskRow],
     unreadable: str,
-    locations: Mapping[str, str],
+    logs: TasksByLog,
 ) -> Stop:
     """Stop one worker's share, asking first and signalling only if there is nobody to ask."""
     worker = request.worker
@@ -150,7 +152,7 @@ def _stop(
         matched = [
             row
             for row in rows
-            if row.log_location and locations.get(row.log_location) in wanted
+            if row.log_location and logs.task(row.log_location) in wanted
         ]
         if len(matched) != len(wanted):
             return Stop(

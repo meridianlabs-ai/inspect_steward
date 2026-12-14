@@ -76,7 +76,7 @@ def _args_suffixes(args: list[dict[str, Any]]) -> list[str] | None:
 class KeyParts:
     """One row's display key, still in pieces.
 
-    `full` is the manifest's own key — unique within the manifest by construction, and therefore the terminating fallback when nothing shorter distinguishes two rows.
+    `full` is the row's own full key, and therefore the terminating fallback when nothing shorter distinguishes two rows: the manifest's, unique within the manifest by construction, or a dynamic task's, which carries its task id.
     """
 
     name: str
@@ -115,7 +115,7 @@ def shorten_keys(parts: Sequence[KeyParts]) -> ShortKeys:
     **Expanding rather than eliding**, so the result is the shortest thing that still works: every row starts at its task name and gains `@model`, then `[solver]`, then its full key, only where a name collides — and **per colliding group**, so one row can read `alpha` while two others read `beta@gpt-5` and `beta@claude`.
 
     Args:
-        parts: One entry per row being rendered, in render order. An orphan has no manifest row, so it carries a bare name and sits out every expansion.
+        parts: One entry per row being rendered, in render order. A dynamic task's row carries the name and model of its log and no solver. An orphan has no manifest row, so it carries a bare name and sits out every expansion.
 
     Returns:
         The keys, and the model they all share if they do and none of them shows it.
@@ -148,8 +148,8 @@ def shorten_keys(parts: Sequence[KeyParts]) -> ShortKeys:
         part.rendered(model=model, solver=solver)
         for part, (model, solver) in zip(parts, shown, strict=True)
     ]
-    # whatever two rows still share cannot be shortened at all, and the manifest
-    # already computed a key that is unique across every task in the run
+    # whatever two rows still share cannot be shortened at all, and each has a
+    # full key that is unique across every task in the run
     duplicated = {key for key, count in Counter(keys).items() if count > 1}
     keys = [
         (part.full or key) if key in duplicated else key

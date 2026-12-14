@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from inspect_steward._evalset.logkey import TasksByLog
 from inspect_steward._worker import (
     Interim,
     InterimEntry,
@@ -115,10 +116,10 @@ WORKER: Routes = {
 FINISHED: Routes = {**WORKER, "/tasks": []}
 """A worker whose eval ended between the scan that found its socket and the read."""
 
-NO_PACKING: dict[str, str] = {}
-"""No log locations to correlate, which is every worker holding one task.
+NO_PACKING = TasksByLog({})
+"""No logs to correlate, which is every worker holding one task.
 
-Spelled out at each call rather than defaulted, because it is exactly what a packed worker must not be given by accident: a correlation map that is missing rather than empty costs every row its identity and reports a running task as finished.
+Spelled out at each call rather than defaulted, because it is exactly what a packed worker must not be given by accident: a correlation that is missing rather than empty costs every row its identity.
 """
 
 
@@ -585,19 +586,23 @@ PACKED: Routes = {
 }
 """Two tasks in one process, each writing its own log — the whole run under `max_workers: 1`."""
 
-CORRELATION = {"logs/one.eval": "task-1", "logs/two.eval": "task-2"}
+CORRELATION = {
+    "file:///runs/logs/one.eval": "task-1",
+    "file:///runs/logs/two.eval": "task-2",
+}
+"""The two logs as an observation of a local directory holds them: `file://` URIs, where the worker's rows report bare paths."""
 
 
 def read_packed(socket: Path, locations: dict[str, str]) -> LiveFleet:
     """Read a worker holding both tasks."""
     target = LiveTarget(identifiers=("task-1", "task-2"), pid=1, socket=socket)
-    return read_fleet([target], locations)
+    return read_fleet([target], TasksByLog(locations))
 
 
 def test_each_task_of_a_packed_worker_is_named_by_the_log_it_is_writing(
     sockets: Path,
 ) -> None:
-    """The join is the log location, which is the only field the control channel and Steward's observation both hold."""
+    """The join is the log, which is the only thing the control channel and Steward's observation both name."""
     with worker(sockets / "w.sock", PACKED) as target:
         fleet = read_packed(target.socket, CORRELATION)
 
@@ -612,7 +617,7 @@ def test_a_packed_worker_read_without_the_correlation_reports_nothing(
 ) -> None:
     """The failure the required argument exists to make impossible.
 
-    Asserted rather than left implicit because the wrong answer here is a quiet one: every row is dropped, both tasks read `finished`, and a run busy generating looks converged. If `locations` is ever made optional again, this is the test that says what that costs.
+    Asserted rather than left implicit because the wrong answer here is a quiet one: every row is dropped, both tasks read `finished`, and a run busy generating looks converged. If `logs` is ever made optional again, this is the test that says what that costs.
     """
     with worker(sockets / "w.sock", PACKED) as target:
         fleet = read_packed(target.socket, {})
@@ -629,6 +634,85 @@ def test_one_uncorrelated_row_costs_its_own_task_and_no_other(
 
     assert fleet.tasks["task-1"].unavailable is None
     assert fleet.tasks["task-2"].unavailable == "finished"
+
+
+def test_a_task_its_worker_finished_is_still_listed_and_says_so(
+    sockets: Path,
+) -> None:
+    """A worker lists a task until its whole `eval()` call ends, so a packed worker that has finished one task still reports its row, with the status `completed`.
+
+    The row is read like any other, and its counts are the task's final ones. What it is not is running: nothing reads a finished task as one more task at work.
+    """
+    finished = {**cast(dict[str, object], PACKED_ROWS[1]), "status": "completed"}
+    running = {**cast(dict[str, object], PACKED_ROWS[0]), "status": "running"}
+    listed: Routes = {**PACKED, "/tasks": [running, finished]}
+    with worker(sockets / "w.sock", listed) as target:
+        fleet = read_packed(target.socket, CORRELATION)
+
+    assert fleet.unavailable == []
+    assert {name: task.running for name, task in fleet.tasks.items()} == {
+        "task-1": True,
+        "task-2": False,
+    }
+    assert fleet.tasks["task-2"].finished is True
+    assert fleet.tasks["task-2"].samples.completed == 5
+
+
+@pytest.mark.parametrize(
+    ("locations", "named"),
+    [
+        pytest.param(
+            {"logs/one.eval": "task-1", "logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
+            id="both_logs_read",
+        ),
+        pytest.param(
+            {"logs/two.eval": "dynamic-1"},
+            {"task-1": 4096, "dynamic-1": 8192},
+            id="its_own_log_not_read_yet",
+        ),
+        # the row that matches no log is dropped, and is not taken for the
+        # worker's own task, which has its row already
+        pytest.param(
+            {"logs/one.eval": "task-1"},
+            {"task-1": 4096},
+            id="the_dynamic_task_s_log_not_read_yet",
+        ),
+        pytest.param({}, {"task-1": 4096}, id="neither_log_read_yet"),
+    ],
+)
+def test_a_dynamic_task_is_reported_on_its_own_row(
+    sockets: Path, locations: dict[str, str], named: dict[str, int]
+) -> None:
+    """A worker given one task reports a second row for a fed task that task created, and that row is not taken for the worker's own task.
+
+    The worker's own task still needs no matching log: if no row's log matches it, it is the first row that matched nothing.
+    """
+    with worker(sockets / "w.sock", PACKED) as target:
+        creator = LiveTarget(identifiers=("task-1",), pid=1, socket=target.socket)
+        fleet = read_fleet([creator], TasksByLog(locations))
+
+    assert {
+        identifier: task.total_tokens for identifier, task in fleet.tasks.items()
+    } == named
+
+
+def test_a_dynamic_task_with_no_log_yet_is_not_taken_for_its_creator(
+    sockets: Path,
+) -> None:
+    """A fed task is listed from the moment it is added and writes no log until its first sample arrives.
+
+    The fed task's row is listed first here, which can happen because it has no start time yet. The row that is writing a log is still the one taken for the worker's own task.
+    """
+    queued = {**TASK, "eval_id": "E2", "task_id": "T2", "log_location": ""}
+    rows = [{**queued, "total_tokens": 0}, {**TASK, "log_location": "logs/one.eval"}]
+    routes: Routes = {**PACKED, "/tasks": rows}
+    with worker(sockets / "w.sock", routes) as target:
+        fleet = read_fleet([target], NO_PACKING)
+
+    assert {
+        identifier: task.total_tokens for identifier, task in fleet.tasks.items()
+    } == {"task-1": 4096}
 
 
 def test_a_packed_row_reports_its_own_model_s_pool_and_not_the_process_s(
@@ -815,21 +899,46 @@ ROLE_CUT: dict[str, object] = {
 """A packed process whose third controller belongs to a role model no row names."""
 
 
-def test_pushback_no_row_can_claim_is_charged_to_every_row(sockets: Path) -> None:
+@pytest.mark.parametrize(
+    ("third_row", "its_log", "charged"),
+    [
+        pytest.param(False, {}, True, id="a_role_model"),
+        pytest.param(
+            True, {"logs/three.eval": "dynamic-1"}, True, id="a_dynamic_task_s_model"
+        ),
+        # a row whose log is not read yet is dropped for the turn, and still
+        # claims its model: the cut is its own and no sibling's
+        pytest.param(True, {}, False, id="a_task_whose_log_is_not_read_yet"),
+    ],
+)
+def test_pushback_no_row_can_claim_is_charged_to_every_row(
+    sockets: Path, third_row: bool, its_log: dict[str, str], charged: bool
+) -> None:
     """The gate this feeds must fail closed, which narrowing on the primary model alone does not.
 
     A packed task's role models are invisible from its row, so the grader's cut belongs to nobody and — narrowed — is seen by nobody, leaving every sibling reading clean while the process is being rate-limited. A named sibling's cut still does not leak, which is the precision the narrowing was for.
+
+    A dynamic task's row claims nothing either: a dynamic task is not tuned, so a controller only its row names has nobody to read its cut.
     """
     routes: Routes = {
         **PACKED,
         "/tasks/T1/config": ROLE_CUT,
         "/tasks/T2/config": ROLE_CUT,
     }
+    if third_row:
+        grading = {**TASK, "eval_id": "E3", "task_id": "T3", "model": "openai/grader"}
+        routes |= {
+            "/tasks": [*PACKED_ROWS, {**grading, "log_location": "logs/three.eval"}],
+            "/tasks/T3/config": ROLE_CUT,
+            "/evals/E3/samples": SAMPLES,
+        }
     with worker(sockets / "w.sock", routes) as target:
-        fleet = read_packed(target.socket, CORRELATION)
+        fleet = read_packed(target.socket, {**CORRELATION, **its_log})
 
-    assert fleet.tasks["task-1"].scale_downs == (300.0, 400.0)
-    assert fleet.tasks["task-2"].scale_downs == (400.0,)
+    assert fleet.tasks["task-1"].scale_downs == (
+        (300.0, 400.0) if charged else (300.0,)
+    )
+    assert fleet.tasks["task-2"].scale_downs == ((400.0,) if charged else ())
 
 
 def test_a_knob_the_loop_cannot_turn_is_no_level(sockets: Path) -> None:

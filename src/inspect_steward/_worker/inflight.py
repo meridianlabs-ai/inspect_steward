@@ -188,6 +188,7 @@ def resolve_inflight(
                     pid=found.pid,
                     host=host,
                     socket=sockets.get(found.pid),
+                    started=entry.started,
                 )
             )
         else:

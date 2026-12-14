@@ -35,15 +35,20 @@ from .._anomaly.model import (
     Ruling,
     composed_effect,
     honest,
+    needs_manifest_task,
 )
-from .._evalset.classify import OPERATOR_LIMIT, task_error_class
+from .._evalset.classify import (
+    OPERATOR_LIMIT,
+    dynamic_class,
+    task_error_class,
+)
 from .._evalset.instances import Instance, InstanceBatch, in_results
 from .._evalset.observe import ObservedTasks, TaskObservation
 from .._marks import MARK_ATTEMPTS, MarkRun, Runs, Target, resolve_runs, spawn_runner
 from .._schedule import InFlight
 from .._worker import LiveFleet, Unavailable, requeue_sample
 from .._workspace import ACTION, RULING, Workspace, append_event, steward_log
-from .items import finding_label
+from .items import finding_label, some_tasks
 
 ACCEPTANCE_KEY = "steward_accepted"
 """The log-metadata key one acceptance writes. A fixed name rather than one composed from the class, because the reader who wants it months later is grepping for a word, and a key assembled per class would be unfindable."""
@@ -147,7 +152,7 @@ def policy_rulings(
 
     One pending `ruling` per absorbing window whose class matches a pattern — first match wins, in file order — worded `by: policy` with the pattern named in the reason and the effect composed exactly as `steward rule` would compose it. Once per generation by construction: the ruling closes the window, and a recurrence opens the next generation to be matched afresh, precedent accumulating.
 
-    Three grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
+    Four grants are declined with a note rather than recorded. A disposition the class's kind cannot honestly carry (the `honest` matrix — a pattern must not grant what an operator could not type). A `rerun`, an `exclude` or a `zero` of a class of dynamic tasks' samples, because Steward carries those out only for a task of the manifest (`needs_manifest_task`). A `rerun` of a substrate-flagged class (a standing pattern is not the operator look §9.1 requires before re-running into broken machinery). And a `rerun` of a class whose earlier re-run already failed — after a `reran_failed` an operator must look, or policy re-runs every fresh generation forever.
 
     Returns:
         The pending ruling events, and one note per declined grant for `steward.log`.
@@ -181,6 +186,14 @@ def policy_rulings(
             notes.append(
                 f"preauthorized pattern '{pattern}' grants {decided.value}, "
                 f"which cannot mark {key} (a {anomaly.kind} class) — skipped"
+            )
+            continue
+        if needs_manifest_task(anomaly, decided):
+            notes.append(
+                f"preauthorized pattern '{pattern}' grants {decided.value}, "
+                f"and the samples of {key} are in a dynamic task "
+                f"({some_tasks(anomaly.evidence.tasks)}), for which Steward "
+                f"does not carry it out (skipped)"
             )
             continue
         if decided is Disposition.RERUN:
@@ -1086,7 +1099,7 @@ def _outcome(kind: str, bucket: str, instance: Instance) -> str | None:
         return bucket
     if kind == "error":
         return "terminated" if OPERATOR_INTERRUPT in instance.message else "errored"
-    if kind == "limit" and instance.class_key == OPERATOR_LIMIT:
+    if instance.class_key in (OPERATOR_LIMIT, dynamic_class(OPERATOR_LIMIT)):
         if APPROVER_TERMINATION in instance.message.lower():
             return "approver"
         return "scored_early" if instance.scored else "terminated"

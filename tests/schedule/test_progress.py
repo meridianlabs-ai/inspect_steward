@@ -14,12 +14,19 @@ import os
 import re
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
-from inspect_ai.log import HeadlineMetric
+from inspect_ai.log import HeadlineMetric, read_eval_log, write_eval_log
 from inspect_steward._evalset.observe import TaskState, observe_logs, observe_tasks
 from inspect_steward._tend import Progress, progress_table, task_progress
-from inspect_steward._tend.progress import LIVE_ONLY, Live, TaskResources, live_totals
+from inspect_steward._tend.progress import (
+    LIVE_ONLY,
+    Live,
+    TaskResources,
+    display_keys,
+    live_totals,
+)
 from inspect_steward._tend.table import clip, resources_cells
 from inspect_steward._worker import (
     Interim,
@@ -34,7 +41,7 @@ from inspect_steward._worker import (
     write_interim,
 )
 
-from .._logs import SynthTask, synth_manifest, write_log
+from .._logs import SynthSample, SynthTask, synth_manifest, write_log
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -96,6 +103,27 @@ def test_a_task_that_has_never_run_still_knows_how_big_it_is(tmp_path: Path) -> 
     assert (row.completed, row.total) == (0, 10)
     assert row.state == TaskState.MISSING
     assert row.live is False
+
+
+def test_a_task_its_worker_still_lists_as_finished_keeps_its_final_counts(
+    tmp_path: Path,
+) -> None:
+    # the worker's counts are ahead of a log whose last write has not been
+    # read yet, so they are still the row's; what the row no longer has is
+    # anything moving -- no budget in flight, no connections held
+    write_log(tmp_path, TASK, status="started")
+    fleet = live(
+        TASK, completed=10, total=10, turns=40, token_limit=100, connections=(0, 80)
+    )
+    (finished,) = fleet.tasks.values()
+    fleet = LiveFleet(tasks={TASK.identifier: replace(finished, finished=True)})
+
+    (row,) = rows(tmp_path, [TASK], fleet).rows
+
+    assert (row.completed, row.total, row.live) == (10, 10, True)
+    assert (row.running, row.queued) == (0, 0)
+    assert row.budget is None
+    assert row.connections is None
 
 
 def test_a_settled_task_is_described_entirely_by_its_log(tmp_path: Path) -> None:
@@ -446,6 +474,112 @@ def test_the_totals_appear_only_when_there_is_more_than_one_row(
     assert "16/16 samples" in lines[-1]
 
 
+FED = SynthTask("rollouts", samples=3, fed=True)
+
+
+@pytest.mark.parametrize(
+    ("other", "log", "totals"),
+    [
+        # a task dropped from the definition keeps its row until its log
+        # leaves. That is a second row, so the line is printed, and it is what
+        # says the dropped task's samples are not the run's
+        pytest.param(
+            SynthTask("dropped", samples=6),
+            {},
+            "10/10 samples · 100%",
+            id="a_dropped_task",
+        ),
+        # one creator and the task it added is the ordinary shape of a run
+        # with dynamic tasks. Their samples follow the run's as a clause of
+        # their own, and are in no figure of the run's
+        pytest.param(
+            FED,
+            {"total": 3, "completed": 2},
+            "mockllm/model · 10/10 samples · 100% · plus 2/3 in 1 dynamic task",
+            id="a_dynamic_task",
+        ),
+    ],
+)
+def test_the_totals_are_over_the_run_s_own_tasks(
+    tmp_path: Path,
+    other: SynthTask,
+    log: dict[str, Any],
+    totals: str,
+) -> None:
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, other, run_id="run-1", **log)
+
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
+
+    assert lines[-1].strip() == totals
+
+
+def test_dynamic_tasks_with_one_name_are_told_apart_by_task_id(tmp_path: Path) -> None:
+    # a creator can add any number of tasks under one name. The only row of
+    # its name is called by the name, and two that share it by the start of
+    # their task ids as well, which is the id `inspect ctl` lists
+    first, second = (SynthTask("rollouts", args={"n": n}, fed=True) for n in (1, 2))
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, first, run_id="run-1")
+    alone = display_keys(rows(tmp_path, [TASK], LiveFleet()))
+    write_log(tmp_path, second, run_id="run-1")
+
+    lines = progress_table(rows(tmp_path, [TASK], LiveFleet()))
+
+    assert alone[first.identifier] == "rollouts"
+    assert sorted(line.split("  ")[0] for line in lines[1:3]) == sorted(
+        f"↳ rollouts (task {task.task_id[:12]})" for task in (first, second)
+    )
+    assert lines[-1].endswith("plus 20/20 in 2 dynamic tasks")
+
+
+@pytest.mark.parametrize(
+    ("model", "shared"),
+    [
+        pytest.param("mockllm/model", True, id="its_creator_s_model"),
+        pytest.param("mockllm/other", False, id="a_model_of_its_own"),
+    ],
+)
+def test_a_dynamic_task_s_row_has_the_model_its_log_records(
+    tmp_path: Path, model: str, shared: bool
+) -> None:
+    # a dynamic task has no manifest row to say which model it ran under. With
+    # its log's model on its row, a run whose every row ran under one model
+    # still names it under the table, and a dynamic task that ran under a
+    # model of its own is a row that does not share it
+    write_log(tmp_path, TASK, run_id="run-1")
+    write_log(tmp_path, SynthTask("rollouts", model=model, fed=True), run_id="run-1")
+
+    progress = rows(tmp_path, [TASK], LiveFleet())
+
+    assert (progress.rows[-1].name, progress.rows[-1].model) == ("rollouts", model)
+    assert progress_table(progress)[-1].startswith("  mockllm/model ·") is shared
+
+
+def test_a_stopped_log_of_a_task_in_the_definition_keeps_its_header_s_counts(
+    tmp_path: Path,
+) -> None:
+    # an eval that is stopped writes its samples and no results. Only a
+    # dynamic task's row takes the counts of the samples read instead: a task
+    # in the definition is run again, and its required count is its total
+    left = write_log(
+        tmp_path,
+        TASK,
+        status="cancelled",
+        samples=[SynthSample(f"s{n}", score=1.0) for n in range(4)],
+    )
+    log = read_eval_log(str(left))
+    log.results = None
+    write_eval_log(log, str(left))
+    logs = observe_logs(tmp_path)
+    (attempt,) = logs.attempts[TASK.identifier]
+    observed = observe_tasks(synth_manifest([TASK]), logs)
+
+    (row,) = task_progress(observed, LiveFleet(), read={attempt.location: (4, 0)})
+
+    assert (row.completed, row.total, row.errored) == (0, 10, 0)
+
+
 def test_one_task_still_says_which_model_it_ran(tmp_path: Path) -> None:
     # the model is elided from a key that has nobody to be compared against,
     # so the footer is the only place left for it -- and a row that names
@@ -598,6 +732,30 @@ def test_the_block_is_per_task_for_tallies_and_per_process_for_cost() -> None:
     assert block.tasks == 4
     assert block.usage.processes == 1
     assert (block.refusals, block.http_retries) == (6, 12)
+
+
+def test_a_task_its_worker_has_finished_is_not_in_the_block() -> None:
+    """A worker lists a task until its whole `eval()` call ends, long after the task has finished.
+
+    The block is about what is running now. A finished task still listed is not running and is not unanswered either, and the process's memory belongs to the tasks still running in it.
+    """
+    pid = os.getpid()
+    listed = LiveFleet(
+        tasks={
+            "running": LiveTask(pid=pid, identifier="running", refusals=2),
+            "finished": LiveTask(
+                pid=pid, identifier="finished", refusals=5, finished=True
+            ),
+        }
+    )
+
+    block = live_totals(listed)
+
+    assert block is not None
+    assert (block.tasks, block.unavailable, block.refusals) == (1, 0, 2)
+    (resources,) = block.resources
+    assert resources.identifier == "running"
+    assert resources.rss == block.usage.rss
 
 
 def test_a_busy_worker_costs_its_tallies_and_not_its_memory() -> None:

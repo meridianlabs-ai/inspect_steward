@@ -119,13 +119,16 @@ def inst(
     )
 
 
-def batch(*instances: Instance, substrate: bool = False) -> InstanceBatch:
+def batch(
+    *instances: Instance, substrate: bool = False, dynamic: bool = False
+) -> InstanceBatch:
     one = instances[0]
     return InstanceBatch(
         class_key=one.class_key,
         kind=one.kind,
         substrate=substrate,
         instances=instances,
+        dynamic=dynamic,
     )
 
 
@@ -473,6 +476,17 @@ class TestAbsorb:
         state = folded([], absorb(read_anomalies([]), census, {}))
 
         assert state.open[0].substrate is True
+
+    def test_a_class_of_dynamic_tasks_samples_says_so_on_its_window(self) -> None:
+        dynamic = "limit:operator:dynamic"
+        census = [batch(inst(dynamic), dynamic=True), batch(inst(CLASS))]
+
+        state = folded([], absorb(read_anomalies([]), census, {}))
+
+        assert {one.class_key: one.dynamic for one in state.open} == {
+            dynamic: True,
+            CLASS: False,
+        }
 
 
 class TestRoutingAfterARuling:
