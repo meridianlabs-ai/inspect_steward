@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+# the rule `LogAttempt.identifier` was computed under, which inspect versions
+from inspect_ai._eval.evalset import TASK_IDENTIFIER_VERSION
 from inspect_ai.log import EvalLogInfo
 
 from .observe import LogAttempt
@@ -106,7 +108,7 @@ def read_attempt_cache(path: Path) -> AttemptCache:
         path: `.steward/observed.json`.
 
     Returns:
-        What it held, or an empty cache when it is absent, unreadable, or from another version.
+        What it held, or an empty cache when it is absent, unreadable, from another version, or holds identifiers computed under another inspect's rule.
     """
     try:
         loaded: object = json.loads(path.read_bytes())
@@ -117,6 +119,11 @@ def read_attempt_cache(path: Path) -> AttemptCache:
         return AttemptCache()
     document = cast(dict[str, object], loaded)
     if document.get("version") != CACHE_VERSION:
+        return AttemptCache()
+    # an identifier is computed from the header, so the key cannot see it go
+    # stale: the file is the same file and inspect would now name it otherwise.
+    # A cache that does not say which rule it used predates the question
+    if document.get("identifier_version") != TASK_IDENTIFIER_VERSION:
         return AttemptCache()
 
     logs = document.get("logs")
@@ -157,6 +164,7 @@ def write_attempt_cache(path: Path, cache: AttemptCache) -> None:
     """
     document: dict[str, Any] = {
         "version": CACHE_VERSION,
+        "identifier_version": TASK_IDENTIFIER_VERSION,
         "logs": {
             location: {
                 "mtime": entry.mtime,

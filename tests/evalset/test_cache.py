@@ -9,11 +9,13 @@ directory — and the claim is that each one is noticed.
 No processes and no evals: every log here is a file `tests/_logs.py` wrote.
 """
 
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from inspect_ai._eval.evalset import TASK_IDENTIFIER_VERSION
 from inspect_ai.log import HeadlineMetric
 from inspect_steward._evalset.cache import (
     CACHE_VERSION,
@@ -21,9 +23,9 @@ from inspect_steward._evalset.cache import (
     read_attempt_cache,
     write_attempt_cache,
 )
-from inspect_steward._evalset.observe import observe_logs
+from inspect_steward._evalset.observe import TaskState, observe_logs, observe_tasks
 
-from .._logs import SynthTask, write_log, write_unreadable
+from .._logs import SynthTask, synth_manifest, write_log, write_unreadable
 
 TASK = SynthTask("probe", samples=10, epochs=1)
 
@@ -174,6 +176,48 @@ def test_a_missing_cache_is_an_empty_one(tmp_path: Path) -> None:
     assert read_attempt_cache(tmp_path / "never-written.json").entries == {}
 
 
+PRE_UPGRADE: list[tuple[str, dict[str, int]]] = [
+    ("a cache that never said which rule it used", {}),
+    (
+        "a cache written under the previous rule",
+        {"identifier_version": TASK_IDENTIFIER_VERSION - 1},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    [provenance for _, provenance in PRE_UPGRADE],
+    ids=[case for case, _ in PRE_UPGRADE],
+)
+def test_an_identifier_computed_under_another_rule_is_computed_again(
+    provenance: dict[str, int], tmp_path: Path
+) -> None:
+    # an inspect upgrade can change what `task_identifier` returns for a log
+    # that has not moved, and a re-captured manifest then names the task by the
+    # new answer. A cache still serving the old one would call the finished
+    # task missing and its log an orphan, and the turn would archive a result
+    # to run it again
+    logs = tmp_path / "logs"
+    write_log(logs, TASK, total=10, completed=10)
+    cache = AttemptCache()
+    observe_logs(logs, cache=cache)
+    path = tmp_path / "observed.json"
+    write_attempt_cache(path, cache)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document.pop("identifier_version", None)
+    for record in document["logs"].values():
+        record["attempt"]["identifier"] = "as-the-previous-inspect-computed-it"
+    path.write_text(json.dumps(document | provenance), encoding="utf-8")
+
+    restored = read_attempt_cache(path)
+    observed = observe_tasks(synth_manifest([TASK]), observe_logs(logs, cache=restored))
+
+    # one row, and not a missing task followed by an orphan
+    (only,) = observed.tasks
+    assert only.state is TaskState.COMPLETE
+
+
 def test_one_damaged_record_costs_one_header_read(tmp_path: Path) -> None:
     logs = tmp_path / "logs"
     write_log(logs, TASK)
@@ -206,8 +250,6 @@ def test_an_unwritable_destination_is_swallowed(tmp_path: Path) -> None:
 def test_the_version_is_written(tmp_path: Path) -> None:
     # a reader from another version discards rather than migrates, which only
     # works if the writer says which version it was
-    import json
-
     path = tmp_path / "observed.json"
     write_attempt_cache(path, AttemptCache())
 
