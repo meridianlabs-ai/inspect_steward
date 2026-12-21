@@ -10,6 +10,7 @@
 - Error handling: do not use Exceptions gratuitously, unless an error is expected in a context and needs to be computed on it should be allowed to propagate.
 - Respect existing patterns
 - Before committing, run the appropriate checks for code you touched (lint, typecheck, test)
+- **Tests run.** Before opening any PR, run the tests that cover your change, including `make test-network` if the `network`-marked Hawk tests cover it (`make test` and CI deselect them; they need network access and Python 3.13+). The PR description must state that you ran them, name them, and give their results. A PR without that statement is not ready for review.
 
 ### Testing
 - Test observable behavior, not internal implementation details
@@ -51,6 +52,7 @@ Directory: `src/inspect_steward/`
 
 ### Common Pitfalls
 - Use the venv for all Python commands: either reference `.venv/bin/` directly or run `source .venv/bin/activate`
+- Set up the venv with `uv sync --locked --extra dev`. How dependencies are installed and changed (the lock file, the cooldown) is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions
 
 ## Reviewing other people's pull requests
 
