@@ -61,7 +61,14 @@ from .stop import (
     StopRequest,
     stop_workers,
 )
-from .usage import HostMemory, ProcessUsage, host_memory, process_usage
+from .usage import (
+    HostDisk,
+    HostMemory,
+    ProcessUsage,
+    host_disk,
+    host_memory,
+    process_usage,
+)
 
 __all__ = [
     "ABSENT",
@@ -79,6 +86,7 @@ __all__ = [
     "TERM_GRACE",
     "ConfigView",
     "Fleet",
+    "HostDisk",
     "HostMemory",
     "Interim",
     "InterimEntry",
@@ -106,6 +114,7 @@ __all__ = [
     "acp_sockets",
     "list_tasks",
     "cancel_task",
+    "host_disk",
     "host_memory",
     "process_usage",
     "read_fleet",
