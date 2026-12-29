@@ -18,7 +18,7 @@ jobs:
       - uses: meridianlabs-ai/actions/slack-approval-ping@ac865ef14d0e81d47748b1399bf8a7b5cee99a64 # main
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
-          approvers: "jjallaire dragonstyle epatey"
+          approvers: "dragonstyle epatey"
           message: ":rocket: *${{ github.repository }}* ${{ github.ref_name }} — PyPI publish is *awaiting approval*."
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
