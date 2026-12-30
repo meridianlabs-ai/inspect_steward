@@ -200,10 +200,12 @@ def test_scanning_rides_the_workers_and_a_relaunch_attaches(
 
     # record-only workers wrote one buffer row per transcript per scanner (2
     # addition samples + 1 echo sample × 2 epochs), from two concurrent writers
-    # — read before the fold, because the fold then drains what it compacts
+    # — read before the fold, because the fold then drains what it compacts.
+    # Scout names a scanner's buffer dir `scanner=<name>~<hash>` from 0.7.4 and
+    # `scanner=<name>` before, so the glob takes the name as a prefix
     def stems(scanner: str) -> set[str]:
-        sdir = RecorderBuffer.buffer_dir(str(scan_dir)) / f"scanner={scanner}"
-        return {p.stem for p in sdir.glob("*.parquet")} if sdir.exists() else set()
+        buffer = RecorderBuffer.buffer_dir(str(scan_dir))
+        return {p.stem for p in buffer.glob(f"scanner={scanner}*/*.parquet")}
 
     echoed = stems("transcript_echo")
     assert len(echoed) == 4

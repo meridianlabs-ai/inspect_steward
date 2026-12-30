@@ -83,7 +83,7 @@ def buffer_files(
 ) -> list[UPath]:
     """Snapshot the scan buffer's per-transcript parquet files.
 
-    Scout's online recorder writes one file per transcript per scanner into a local buffer (`scanner=<name>/<transcript_id>.parquet`). Resolved through scout's own `RecorderBuffer.buffer_dir` so the location — `$SCOUT_SCANBUFFER_DIR` or the data dir, hashed by scan location — is exactly the one scout writes to, never a path reconstructed here.
+    Scout's online recorder writes one file per transcript per scanner into a local buffer (`scanner=<name>~<hash>/<transcript_id>.parquet` from scout 0.7.4, `scanner=<name>/…` before; the glob matches both). Resolved through scout's own `RecorderBuffer.buffer_dir` so the location — `$SCOUT_SCANBUFFER_DIR` or the data dir, hashed by scan location — is exactly the one scout writes to, never a path reconstructed here.
 
     Taken **before** a fold so the caller can drain precisely what the fold compacts: a file present now is folded by a `sync_scan` that starts after this returns (its glob is a superset of this one), while a file a worker writes during or after the fold is not in this list and survives to the next fold.
 

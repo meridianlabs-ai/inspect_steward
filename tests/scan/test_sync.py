@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from inspect_ai._util._async import run_coroutine
 from inspect_scout import Result
-from inspect_scout._recorder.buffer import RecorderBuffer
 from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._scanner.result import ResultReport
 from inspect_scout._transcript.types import TranscriptInfo
@@ -19,6 +18,7 @@ from inspect_steward._evalset.classify import scan_class
 from inspect_steward._evalset.instances import Instance
 from inspect_steward._evalset.manifest import ManifestScan
 from inspect_steward._scan import (
+    buffer_files,
     initialize_scan,
     scan_dir_location,
     scan_findings,
@@ -121,8 +121,8 @@ def test_the_fold_leaves_the_buffer_where_the_workers_are_still_writing(
 
     sync_scan(log_dir=log_dir, scan_id=SCAN_ID)
 
-    buffered = RecorderBuffer.buffer_dir(scan_dir) / f"scanner={SCANNER}"
-    assert {path.stem for path in buffered.glob("*.parquet")} == {"u1"}
+    buffered = buffer_files(log_dir=log_dir, scan_id=SCAN_ID)
+    assert {path.stem for path in buffered} == {"u1"}
     # and the scan is not claimed complete, so a crash leaves it resumable
     summary = json.loads((Path(scan_dir) / "_summary.json").read_text())
     assert summary["complete"] is False
